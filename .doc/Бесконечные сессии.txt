@@ -1,0 +1,202 @@
+
+### ASSISTANT
+# Session Memory для Hermes / Claude Code / OpenClaw: разбор референсов + что допилить
+
+## 0. Главная проблема, которую надо решить первой
+
+**MCP не передаёт identity агентской сессии в tool-вызовах.** Это надо принять как факт и проектировать вокруг.
+
+Что реально есть в протоколе:
+
+| Что | Что идентифицирует | Пригодность |
+|---|---|---|
+| `Mcp-Session-Id` (Streamable HTTP) | **транспортное соединение**, выдаётся сервером при `initialize` | ❌ Не равно сессии агента. Реконнект → новый id |
+| `initialize.clientInfo{name,version}` | тип клиента («claude-code», «opencode») | ⚠️ Только для телеметрии |
+| `roots/list` | файловые корни проекта | ⚠️ Проект, не сессия. Параллельные сессии в одном repo не различит |
+| Аргумент `session_id` в tool-схеме | то, что **сгенерила модель** | ❌ Галлюцинации на слабых моделях. Никогда не использовать для авторизации |
+| `_meta` в запросе | произвольные поля, если клиент их шлёт | ❌ Харнессы не шлют conversation id |
+
+**Вывод:** привязка сессии делается **out-of-band, в момент запуска**, а не внутри MCP-вызова.
+
+---
+
+## 1. Способы привязки — ранжирование
+
+| # | Способ | Как | Надёжность |
+|---|---|---|---|
+| **A** | **Matrix-комната = сессия** | Hermes/OpenClaw (по твоему ресёрчу — Matrix-native) пишут сессию в комнату → sink принимает appservice → `session_id = room_id` | ✅ **Лучший для твоей архитектуры.** Ноль доп. кода: identity приходит вместе с событием |
+| **B** | **Per-session HTTP endpoint + токен** | лаунчер регистрирует сессию → `http://127.0.0.1:8090/mcp/s/{token}` → токен сервером маппится в session_id | ✅ Детерминированно, изоляция на сервере |
+| **C** | **stdio + env от лаунчера** | wrapper генерирует `--mcp-config` на сессию, в `env` кладёт `CHATSINK_SESSION_ID` | ✅ Детерминированно, но нужен wrapper |
+| **D** | **SessionStart hook + корреляция** | hook получает `session_id`, `transcript_path`, `cwd` → регистрирует; MCP-процесс коррелирует по cwd/PID/времени | ⚠️ Ломается на параллельных сессиях в одном repo |
+| **E** | **Модель передаёт session_id** | system-prompt инструкция | ❌ Только как hint, никогда как auth |
+
+Для Claude Code практично: **C** (wrapper) или **B**. Для Hermes/OpenClaw — **A**, если они действительно пишут сессию в комнату (это надо проверить по их коду, я не берусь утверждать детали их API).
+
+---
+
+## 2. Сравнение с существующими механизмами «бесконечной сессии»
+
+| Механизм | Identity сессии | Кто сжимает | Lossless? | Скоуп поиска | Слабое место |
+|---|---|---|---|---|---|
+| **Claude Code auto-compact + JSONL** | `sessionId` в `~/.claude/projects/<slug>/*.jsonl` | харнесс | ✅ на диске, ❌ в контексте | нет поиска по архиву из коробки | сжатие лоссовое; архив не индексирован; после compact агент «не помнит», где искать |
+| **Codex CLI rollouts** | `~/.codex/sessions/*.jsonl` | харнесс | ✅ на диске | — | то же |
+| **Cursor** | chat в `state.vscdb` | харнесс | ⚠️ | — | закрытая схема, нет MCP-доступа к архиву |
+| **Kilo / Roo condensing** | task id | харнесс, порог % | ❌ | — | суммаризация без retrieval — теряется детализация |
+| **Letta / MemGPT** ⭐ | `agent_id` + блоки памяти | **сама система** (paging по interrupts) | ✅ archival | core / recall / archival — трёхуровневый | агент сам редактирует память → нужен сильный tool-calling; на слабых моделях деградирует |
+| **Mem0** | `user_id` / `run_id` | пайплайн extract→ADD/UPDATE/DELETE | ⚠️ дедуп/перезапись | по user/run |事实和 чат смешаны; нет сырого lossless-слоя |
+| **Zep / Graphiti** | `session_id` + temporal graph | би-темпоральная инвалидация фактов | ✅ episodes | graph + episodes | тяжёлый стек (Neo4j), не для 32 ГБ рядом с LLM |
+| **LangGraph checkpointer** ⭐ | **`thread_id`** — ровно твой паттерн | внешний | ✅ checkpoint | namespace `(user, thread)` | это фреймворк, не готовый сервис |
+| **matrix-for-ai/appservice** | Matrix identity | не сжимает | ✅ Matrix — store | unread pointers | нет полнотекста/семантики по архиву |
+| **claude-matrix-bridge replay** | room = session | — | ⚠️ лимит 20 пар | — | не bulk, только при attach |
+| **ChatSink (предлагаемое)** | токен/room = session | **харнесс** (не трогаем) | ✅ events+messages | session → project → global каскад | нужно допилить §3 |
+
+**Ключевой вывод из сравнения:** твоя идея的正确ная и совпадает с MemGPT/LangGraph, но с важным отличием — **ты не отбираешь у харнесса управление сжатием**. Харнесс сжимает как умеет, ChatSink гарантирует, что *всё* сохранено и *быстро находится*. Это принципиально надёжнее Letta на слабых локальных моделях: не требуем от агента дисциплины self-editing памяти.
+
+---
+## 3. Что допилить (delta к текущему ТЗ)
+
+### 3.1. Сессионный слой в БД
+
+```sql
+CREATE TABLE agent_sessions (
+  session_id        TEXT PRIMARY KEY,
+  chat_id           TEXT NOT NULL REFERENCES chats(chat_id),  -- сессия = chat(type='session')
+  project_id        TEXT REFERENCES projects(project_id),
+  parent_session_id TEXT,                    -- субагенты / sidechains
+  harness           TEXT NOT NULL,           -- claude_code|hermes|openclaw|opencode|kilo
+  cwd TEXT, repo TEXT, branch TEXT,
+  model             TEXT,
+  context_limit_tokens     INTEGER,          -- напр. 200000
+  compact_threshold_tokens INTEGER,          -- напр. 128000
+  status            TEXT NOT NULL DEFAULT 'active',
+  started_at TEXT NOT NULL, ended_at TEXT
+);
+
+CREATE TABLE session_bindings (
+  binding_id     TEXT PRIMARY KEY,
+  session_id     TEXT NOT NULL REFERENCES agent_sessions(session_id),
+  token_hash     TEXT NOT NULL,              -- серверная изоляция скоупа
+  transport      TEXT NOT NULL,              -- http|stdio|matrix
+  mcp_session_id TEXT,                       -- транспортный, для аудита
+  created_at TEXT NOT NULL, last_seen_at TEXT, revoked_at TEXT
+);
+CREATE UNIQUE INDEX idx_bindings_token ON session_bindings(token_hash);
+
+CREATE TABLE compaction_events (
+  compaction_id TEXT PRIMARY KEY,
+  session_id    TEXT NOT NULL,
+  trigger       TEXT NOT NULL,               -- auto|manual|microcompact
+  from_event_id TEXT, to_event_id TEXT,      -- покрытый диапазон
+  summary_text  TEXT NOT NULL,
+  summary_tokens INTEGER,
+  pre_tokens INTEGER, post_tokens INTEGER,
+  created_at TEXT NOT NULL
+);
+
+-- «Ядро памяти» à la MemGPT: всегда-в-контексте блок
+CREATE TABLE session_state (
+  session_id    TEXT PRIMARY KEY,
+  brief_md      TEXT NOT NULL,               -- ≤2000 токенов, детерминированная сборка
+  current_task  TEXT,
+  decisions     TEXT,                        -- JSON[]
+  constraints   TEXT,                        -- JSON[]
+  files_touched TEXT,                        -- JSON[]
+  version       INTEGER NOT NULL DEFAULT 0,
+  updated_at    TEXT NOT NULL
+);
+
+-- токены per message (для бюджетной упаковки)
+ALTER TABLE messages ADD COLUMN token_count INTEGER;
+ALTER TABLE messages ADD COLUMN salience    REAL;   -- decision>tool_noise
+```
+
+### 3.2. Ingest транскриптов — **JSONL-tailer, а не Matrix replay**
+
+Matrix-replay ограничен 20 парами и срабатывает только при attach. Для lossless нужен прямой watcher:
+
+- `notify` crate → watch `~/.claude/projects/**/*.jsonl` (и аналоги Codex/Cursor).
+- Инкрементальный offset-чекпоинт per file, идемпотентный `event_id = hash(session_id, uuid)`.
+- Парсить: user/assistant/tool_use/tool_result, **sidechains субагентов** (`parent_session_id`), compaction-записи.
+- **Tool-outputs хранить полностью, но индексировать нормализованно** (обрезка до N токенов + дедуп повторяющихся дампов файлов) — иначе поиск утонет в логах тестов.
+
+### 3.3. Протокол вокруг сжатия (самое важное)
+
+```
+1. PreCompact hook  → POST /sessions/{id}/checkpoint
+      ↳ синхронно дотянуть хвост транскрипта ДО сжатия (гарантия lossless)
+2. харнесс сжимает (мы не вмешиваемся)
+3. SessionStart(source=compact) → POST /sessions/{id}/compaction
+      ↳ {summary, covered_range, pre/post tokens}
+4. AI-очередь (async) → пересобрать session_state.brief_md
+5. SessionStart hook инжектит additionalContext:
+      "Сессия {id}. После сжатия вызови session_brief() + session_recall(<текущая задача>)"
+6. Агент вызывает → получает брифинг + релевантные куски архива
+```
+
+Шаг 5 критичен: **слабая модель сама не догадается искать**. Инструкция должна прилетать hook-ом, а не надеждой на system prompt.
+
+### 3.4. Новые MCP-tools (session-scoped, серверный скоуп по токену)
+
+| Tool | Params | Возврат |
+|---|---|---|
+| `session_whoami` | — | session_id, project, harness, coverage, last_compaction |
+| **`session_brief`** | `budget_tokens=1500` | детерминированный блок: задача, решения, ограничения, файлы |
+| **`session_recall`** | `query, budget_tokens=8000, kinds?, from?, to?` | упакованные hits: event_id, ts, snippet, score |
+| `session_timeline` | `cursor, limit, budget_tokens` | lossless-пейджинг ленты |
+| `session_expand` | `event_id, before≤20, after≤20` | оригинал вокруг hit (drill-down) |
+| **`session_note`** | `text, kind=decision\|constraint\|todo` | write-back, пиннинг в brief |
+| `session_status` | — | оценка заполнения окна, дыры покрытия |
+| `project_recall` | `query, budget_tokens` | fallback за пределы сессии |
+
+**Приоритетный каскад:** `session` → `project` → `global`, с явным флагом расширения. Внутри сессии ранжирование: `pinned/decisions > recent > BM25+vector hybrid > tool_noise`.
+
+**Бюджетная упаковка — обязательна:** ответ ≤ `budget_tokens`, с учётом лимита вывода MCP у харнесса (у Claude Code есть кап на MCP-output, порядка десятков тысяч токенов — уточнить env-переменную в его доках). Обрезка с маркером `…[truncated, expand: event_id]`.
+
+### 3.5. Ranking и латентность
+
+- Hybrid: FTS5/BM25 + vector kNN → **RRF-слияние** → recency decay → salience boost.
+- Скоуп сессии мал (тысячи сообщений) → brute-force vector по подмножеству = единицы мс. **Целевая латентность MCP-вызова: <150 мс p95**, иначе агент тормозит на каждом шаге.
+- Эмбеддинги — **async через очередь** (HTTP к твоему инференс-серверу), никогда в ingest-транзакции.
+- Токенизатор — соответствующий модели (`tokenizers`/`tiktoken-rs`), кэш per message.
+
+### 3.6. Иерархические суммаризации
+
+`message → window(50) → session → project`. Retrieval выбирает гранулярность под бюджет: сначала крупный обзор, потом drill-down через `session_expand`. Это то, чего нет у простого auto-compact.
+
+---
+
+## 4. Чего НЕ делать
+
+- ❌ Не заменять compaction харнесса своей — сломаешь совместимость и получишь двойное сжатие.
+- ❌ Не доверять `session_id` из аргументов модели для изоляции — только серверный токен/room.
+- ❌ Не тащить Letta-стиль self-editing memory как обязательный — на Qwen-A3B это источник ошибок. Оставь `session_note` как опциональный пиннинг.
+- ❌ Не индексировать tool-дампы целиком без нормализации — поиск деградирует.
+- ❌ Не блокировать ingest ради эмбеддингов.
+
+---
+
+## 5. Оценка объёма работ
+
+| Блок | Оценка |
+|---|---|
+| Session registry + bindings + токен-скоуп | 2–3 дня |
+| JSONL-tailer (Claude Code) + идемпотентность | 3–4 дня |
+| Hooks-интеграция (PreCompact/SessionStart) + протокол | 2 дня |
+| Token accounting + budget packing | 2 дня |
+| session_brief / recall / expand / note | 3 дня |
+| Hybrid ranking + RRF (без векторов сначала — FTS+recency) | 2 дня |
+| **Итого MVP «бесконечная сессия»** | **~2–3 недели** поверх M1–M4 |
+
+Вставить как **M4.5 «Session Memory»** между MCP и backfill. Векторный слой — потом (M6), FTS+recency+salience уже даёт 80% качества на session-скоупе.
+
+---
+
+## 6. Что надо проверить перед кодом
+
+1. **Hermes / OpenClaw**: реально ли сессия = Matrix-комната, и какой формат событий. Если да — вариант A закрывает identity бесплатно, и это самый дешёвый путь. Я не берусь утверждать детали их API без чтения кода.
+2. **Claude Code**: точные имена hook-событий (`PreCompact`, `SessionStart` с `source=compact`) и env-кап на MCP-output — сверить с актуальной докой.
+3. **Формат JSONL**: наличие sidechain-записей субагентов и compaction-маркеров в текущей версии.
+
+---
+
+**Итог:** твоя схема (авто сжатие на 128k + MCP-поиск строго по своей сессии) — рабочая и совпадает с проверенными паттернами MemGPT/LangGraph, но выигрывает у них тем, что не требует от модели дисциплины. Критический недостающий кусок — **детерминированная привязка сессии вне MCP** и **гарантированный flush транскрипта перед сжатием**. Всё остальное — надстройка над уже спроектированным ядром.

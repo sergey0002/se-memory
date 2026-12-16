@@ -1,0 +1,719 @@
+
+# 3. Что забрать из MemGPT/Letta
+
+## 3.1. Core memory / session brief
+
+Нужен маленький детерминированный блок, который всегда можно быстро вернуть агенту после сжатия.
+
+Не “AI сам решает, что важно”, а ядро собирает:
+
+```text
+Текущая задача:
+...
+
+Принятые решения:
+...
+
+Ограничения:
+...
+
+Открытые вопросы:
+...
+
+Файлы/модули в работе:
+...
+
+Последние важные события:
+...
+```
+
+Это должно быть:
+
+- ≤ 1500–2500 токенов;
+- версионируемо;
+- с provenance;
+- обновляемо после compaction;
+- доступно через MCP tool `session_brief`.
+
+### Таблица
+
+```sql
+CREATE TABLE session_state (
+  session_id     TEXT PRIMARY KEY REFERENCES agent_sessions(session_id),
+  brief_md       TEXT NOT NULL,
+  current_task   TEXT,
+  decisions      TEXT, -- JSON array
+  constraints    TEXT, -- JSON array
+  open_questions TEXT, -- JSON array
+  files_touched  TEXT, -- JSON array
+  version        INTEGER NOT NULL DEFAULT 0,
+  updated_at     TEXT NOT NULL
+);
+```
+
+---
+
+## 3.2. Pinned notes / write-back
+
+У MemGPT агент может сам закреплять важное. Тебе нужен более безопасный вариант:
+
+```text
+session_note(
+  text,
+  kind = decision | constraint | todo | artifact | warning,
+  evidence_event_ids?
+)
+```
+
+Правила:
+
+- писать можно только в свою сессию;
+- запись append-only;
+- старое не удаляется, а superseded;
+- каждая заметка имеет источник: событие, checkpoint или пользователь;
+- заметки попадают в `session_brief`.
+
+### Таблица
+
+```sql
+CREATE TABLE session_notes (
+  note_id      TEXT PRIMARY KEY,
+  session_id   TEXT NOT NULL REFERENCES agent_sessions(session_id),
+  kind         TEXT NOT NULL,
+  body         TEXT NOT NULL,
+  pinned       BOOLEAN NOT NULL DEFAULT FALSE,
+  evidence     TEXT, -- JSON array of event_ids
+  supersedes   TEXT,
+  created_at   TEXT NOT NULL,
+  created_by   TEXT NOT NULL -- agent|hook|user|plugin
+);
+CREATE INDEX idx_session_notes_session ON session_notes(session_id, pinned, created_at);
+```
+
+Это лучше, чем просто поиск по сообщениям: агент может явно сказать “это решение важно, запомни”.
+
+---
+
+## 3.3. Recall + archival, но без тяжёлой Letta-логики
+
+У тебя уже есть:
+
+- `events` — сырой архив;
+- `messages` — текстовая проекция;
+- FTS;
+- опциональный vector module.
+
+Нужно добавить **session-scoped retrieval policy**:
+
+```text
+scope: session → project → global
+```
+
+По умолчанию:
+
+1. искать только в текущей сессии;
+2. если мало результатов — предложить project fallback;
+3. global только явным флагом.
+
+Tool:
+
+```text
+session_recall(
+  query,
+  budget_tokens = 6000,
+  scope = session | project | auto,
+  kinds?,
+  from_ts?,
+  to_ts?
+)
+```
+
+Ответ должен быть не просто списком сообщений, а **упакованным контекстом**:
+
+```json
+{
+  "scope": "session",
+  "budget_tokens": 6000,
+  "used_tokens": 5820,
+  "items": [
+    {
+      "event_id": "...",
+      "ts": 1765900000000,
+      "role": "user",
+      "kind": "decision",
+      "snippet": "...",
+      "expand": "session_expand(event_id=...)"
+    }
+  ],
+  "truncated": true
+}
+```
+
+---
+
+# 4. Что забрать из LangGraph
+
+## 4.1. `thread_id` → `session_id` + server-side binding
+
+У LangGraph изоляция строится вокруг `thread_id`. У тебя должен быть `session_id`, но **не доверять модели**.
+
+Правильно:
+
+```text
+MCP token / Matrix room / env launcher → session_id
+```
+
+Неправильно:
+
+```text
+модель сама передаёт session_id в аргументах
+```
+
+### Таблица привязок
+
+```sql
+CREATE TABLE session_bindings (
+  binding_id     TEXT PRIMARY KEY,
+  session_id     TEXT NOT NULL REFERENCES agent_sessions(session_id),
+  token_hash     TEXT NOT NULL,
+  transport      TEXT NOT NULL, -- http|stdio|matrix
+  mcp_session_id TEXT,
+  client_name    TEXT,
+  created_at     TEXT NOT NULL,
+  last_seen_at   TEXT,
+  revoked_at     TEXT
+);
+CREATE UNIQUE INDEX idx_session_bindings_token ON session_bindings(token_hash);
+```
+
+Каждый MCP-вызов авторизуется токеном и получает скоуп автоматически.
+
+---
+
+## 4.2. Checkpoints: состояние агента отдельно от сообщений
+
+Это самое важное, что надо забрать из LangGraph.
+
+Сообщения — это не всё состояние агента. После compaction агент может потерять:
+
+- текущий план;
+- какие файлы уже читал;
+- какие гипотезы отброшены;
+- какие инструменты вызвал;
+- какие артефакты созданы;
+- что осталось сделать.
+
+Нужен checkpoint слой.
+
+```sql
+CREATE TABLE session_checkpoints (
+  checkpoint_id      TEXT PRIMARY KEY,
+  session_id         TEXT NOT NULL REFERENCES agent_sessions(session_id),
+  parent_checkpoint_id TEXT,
+  trigger            TEXT NOT NULL, -- pre_compact|tool_boundary|manual|crash_recovery|hook
+  covered_to_event_id TEXT,
+  state_json         TEXT NOT NULL,
+  token_estimate     INTEGER,
+  created_at         TEXT NOT NULL
+);
+CREATE INDEX idx_checkpoints_session ON session_checkpoints(session_id, created_at);
+```
+
+`state_json`:
+
+```json
+{
+  "task": "Реализовать session memory для ChatSink",
+  "plan": [
+    "добавить session_bindings",
+    "сделать JSONL tailer",
+    "добавить compaction_events"
+  ],
+  "active_files": [
+    "core/src/session/mod.rs",
+    "core/migrations/common/010_sessions.sql"
+  ],
+  "decisions": [
+    "session_id определяется токеном, не моделью"
+  ],
+  "rejected_hypotheses": [
+    "не использовать model-provided session_id для auth"
+  ],
+  "pending_actions": [
+    "проверить формат Claude Code JSONL"
+  ],
+  "artifacts": []
+}
+```
+
+MCP tools:
+
+```text
+session_checkpoint(label?, state?)
+session_resume(checkpoint_id?)
+session_status()
+```
+
+Но `session_resume` лучше давать wrapper/hook, а не модели напрямую.
+
+---
+
+## 4.3. Interrupt / approval gates
+
+Если агент делает опасное действие, LangGraph умеет остановиться и спросить человека.
+
+В ChatSink это можно сделать как hook:
+
+```text
+approval.required
+```
+
+Плагины:
+
+- `dangerous_commands`
+- `external_send`
+- `jira_write`
+- `git_push`
+
+Для твоей системы это не обязательно в MVP, но архитектурно стоит预留ить.
+
+---
+
+# 5. Что улучшить в твоей системе конкретно
+
+## P0. Обязательное для “бесконечной сессии”
+
+### 1. Детерминированная привязка сессии
+
+Варианты:
+
+| Харнесс | Привязка |
+|---|---|
+| Hermes/OpenClaw, если сессия = Matrix room | `room_id → session_id` |
+| Claude Code | wrapper генерирует per-session MCP config/token |
+| HTTP MCP | `/mcp/s/{token}` |
+| stdio MCP | env `CHATSINK_SESSION_ID` от лаунчера |
+
+**Никогда не авторизовать по `session_id`, который пришла из аргументов модели.**
+
+---
+
+### 2. Lossless ingest до compaction
+
+Нужен протокол:
+
+```text
+PreCompact hook
+  → flush хвоста транскрипта
+  → checkpoint
+  → только потом харнесс сжимает
+```
+
+Если hook недоступен:
+
+- JSONL tailer;
+- offset checkpoints;
+- обнаружение compaction marker;
+- fallback manual rehydrate.
+
+---
+
+### 3. Compaction ledger
+
+```sql
+CREATE TABLE compaction_events (
+  compaction_id   TEXT PRIMARY KEY,
+  session_id      TEXT NOT NULL,
+  trigger         TEXT NOT NULL, -- auto|manual|microcompact
+  from_event_id   TEXT,
+  to_event_id     TEXT,
+  summary_text    TEXT NOT NULL,
+  summary_tokens  INTEGER,
+  pre_tokens      INTEGER,
+  post_tokens     INTEGER,
+  model           TEXT,
+  prompt_hash     TEXT,
+  created_at      TEXT NOT NULL
+);
+```
+
+Важно: summary — не замена архива. Это указатель на покрытый диапазон.
+
+---
+
+### 4. Post-compaction rehydration
+
+После сжатия агент должен получить:
+
+```text
+session_brief()
+session_recall(current_task, budget_tokens=6000)
+```
+
+Инструкция должна инжектиться hook-ом, а не надеждой на модель.
+
+Пример hook-context:
+
+```text
+Сессия: {session_id}
+Контекст был сжат.
+Перед продолжением вызови:
+1. session_brief(budget_tokens=1500)
+2. session_recall(query="<текущая задача>", budget_tokens=6000)
+Если не хватает — session_expand(event_id).
+```
+
+---
+
+### 5. Budget-aware MCP responses
+
+Любой recall должен уважать бюджет:
+
+```text
+budget_tokens ≤ min(requested, harness_mcp_output_cap)
+```
+
+Ответ:
+
+- плотный JSON;
+- snippets;
+- event_id для expansion;
+- маркеры truncation;
+- без огромных tool dumps.
+
+---
+
+### 6. Tool noise control
+
+Tool outputs хранить полностью, но индексировать умно:
+
+| Тип | Индексировать? | Возвращать? |
+|---|---|---|
+| user message | да | полностью/salient snippet |
+| assistant decision | да | приоритет |
+| tool_use args | частично | кратко |
+| file dump | дедуп/нормализация | snippet + expand |
+| test log | только ошибки/хвост | snippet + expand |
+| repeated output | дедуп | ссылка на первый |
+
+Добавить:
+
+```sql
+ALTER TABLE messages ADD COLUMN token_count INTEGER;
+ALTER TABLE messages ADD COLUMN salience REAL;
+ALTER TABLE messages ADD COLUMN normalized_body TEXT;
+```
+
+---
+
+## P1. Качество поиска и восстановления
+
+### 7. Session-first ranking
+
+Формула:
+
+```text
+score =
+  RRF(BM25, vector)
+  × recency_decay
+  × salience_weight
+  × pinned_boost
+  × scope_priority
+```
+
+Приоритеты:
+
+```text
+pinned notes / decisions
+> recent relevant messages
+> older relevant messages
+> project context
+> global context
+```
+
+Плюс diversity: не возвращать 10 почти одинаковых кусков.
+
+---
+
+### 8. Temporal windows вместо одиночных строк
+
+Если найден hit, возвращать не только его, а маленькое окно:
+
+```text
+event_id
+before: 1–3
+after: 1–3
+```
+
+Это резко улучшает восстановление смысла после compaction.
+
+Tool:
+
+```text
+session_expand(event_id, before=3, after=3, budget_tokens)
+```
+
+---
+
+### 9. Hierarchical summaries
+
+```text
+message → window(30–50) → session → project
+```
+
+Таблица:
+
+```sql
+CREATE TABLE summary_nodes (
+  summary_id   TEXT PRIMARY KEY,
+  scope_type   TEXT NOT NULL, -- session|project|chat
+  scope_id     TEXT NOT NULL,
+  level        INTEGER NOT NULL,
+  from_event_id TEXT,
+  to_event_id   TEXT,
+  body         TEXT NOT NULL,
+  token_count  INTEGER NOT NULL,
+  model        TEXT,
+  prompt_hash  TEXT,
+  created_at   TEXT NOT NULL
+);
+CREATE INDEX idx_summary_scope ON summary_nodes(scope_type, scope_id, level);
+```
+
+Retrieval может сначала дать обзор, потом drill-down.
+
+---
+
+### 10. Coverage/status tool
+
+Агент должен понимать, насколько память надёжна.
+
+```text
+session_status()
+```
+
+Ответ:
+
+```json
+{
+  "session_id": "...",
+  "indexed_messages": 1842,
+  "last_indexed_event_id": "...",
+  "last_compaction": "...",
+  "estimated_context_tokens": 36200,
+  "compact_threshold_tokens": 128000,
+  "gaps": [],
+  "brief_version": 7
+}
+```
+
+---
+
+## P2. Multi-agent и project knowledge
+
+### 11. Parent/child sessions
+
+Для субагентов:
+
+```sql
+ALTER TABLE agent_sessions ADD COLUMN parent_session_id TEXT;
+ALTER TABLE agent_sessions ADD COLUMN agent_kind TEXT; -- main|subagent|reviewer|worker
+```
+
+Скоупы:
+
+```text
+own session
+session subtree
+project
+```
+
+По умолчанию субагент видит свою сессию + разрешённый родительский контекст.
+
+---
+
+### 12. Leases / locks
+
+Если несколько агентов работают над одним проектом:
+
+```sql
+CREATE TABLE session_leases (
+  lease_id     TEXT PRIMARY KEY,
+  project_id   TEXT NOT NULL,
+  resource     TEXT NOT NULL, -- file|task|branch|issue
+  session_id   TEXT NOT NULL,
+  expires_at   TEXT NOT NULL,
+  created_at   TEXT NOT NULL
+);
+```
+
+Это забирает идею LangGraph/Letta coordination, но без тяжёлого runtime.
+
+---
+
+### 13. Project brief
+
+Кроме session brief, нужен project brief:
+
+```text
+project_brief(project_id, budget_tokens=2000)
+```
+
+Содержит:
+
+- цель проекта;
+- архитектурные решения;
+- активные задачи;
+- важные факты;
+- последние изменения;
+- ссылки на источники.
+
+Это мост между “бесконечной сессией” и базой знаний проекта.
+
+---
+
+# 6. Что НЕ копировать
+
+## Не копировать полноценный MemGPT self-editing memory
+
+На слабых локальных моделях агент может:
+
+- забыть обновить core memory;
+- записать галлюцинацию;
+- перезаписать важное;
+- начать тратить токены на memory management.
+
+Лучше:
+
+```text
+детерминированный brief + ограниченный session_note + provenance
+```
+
+## Не копировать LangGraph как обязательный runtime
+
+Тебе не нужно превращать хранилище в оркестратор графов.
+
+Достаточно забрать:
+
+- thread/session isolation;
+- checkpoints;
+- resume metadata;
+- approval hooks.
+
+## Не делать “confidence/tier” как в ai-memory
+
+Ты уже правильно отказался от этого.
+
+Архив должен быть тупым и надёжным. Derived memory — отдельно, с provenance и supersede.
+
+---
+
+# 7. Итоговая улучшенная архитектура
+
+```text
+ChatSink
+├── Archive Core
+│   ├── events / messages / files / attachments
+│   ├── sources / chats / participants / projects
+│   └── Matrix sink + importers + backfill
+│
+├── Session Memory Runtime
+│   ├── agent_sessions
+│   ├── session_bindings
+│   ├── session_state / brief
+│   ├── session_notes
+│   ├── session_checkpoints
+│   ├── compaction_events
+│   └── summary_nodes
+│
+├── Retrieval
+│   ├── session_recall
+│   ├── session_expand
+│   ├── session_timeline
+│   ├── project_recall
+│   └── budget packing
+│
+├── Plugin Engine
+│   ├── hooks
+│   ├── migrations
+│   ├── AI queue
+│   ├── schema mapping
+│   └── plugin MCP tools
+│
+└── Optional Modules
+    ├── vectorizer
+    ├── semantic
+    ├── graph
+    └── kv
+```
+
+---
+
+# 8. Минимальный план улучшения
+
+## Спринт 1: Session identity + lossless ingest
+
+- `agent_sessions`
+- `session_bindings`
+- token-scoped MCP
+- JSONL tailer для Claude Code
+- PreCompact flush/checkpoint
+
+## Спринт 2: Compaction recovery
+
+- `compaction_events`
+- `session_state`
+- `session_brief`
+- hook injection после compaction
+- `session_recall` с budget packing
+
+## Спринт 3: State/checkpoints
+
+- `session_checkpoints`
+- `session_note`
+- `session_status`
+- `session_expand`
+- tool noise normalization
+
+## Спринт 4: Quality
+
+- hybrid ranking
+- salience
+- temporal windows
+- summary nodes
+- project brief
+
+---
+
+# 9. Критерии приёмки “бесконечной сессии”
+
+| Тест | Порог |
+|---|---|
+| После compaction агент восстанавливает текущую задачу | ≥ 90% успешных recoveries на тестовых сессиях |
+| Cross-session leakage | 0 |
+| `session_recall` укладывается в budget | 100% ответов |
+| p95 latency session-scoped recall | < 150 мс без vector rerank |
+| Повторный ingest транскрипта | без дублей |
+| 10k сообщений в сессии | RAM ядра не растёт существенно |
+| Tool dump 1 МБ | не попадает целиком в MCP response |
+| Compaction без PreCompact hook | gaps обнаруживаются и показываются в `session_status` |
+
+---
+
+## Финальный ответ
+
+**MemGPT лучше твоей системы в active memory management. LangGraph лучше в stateful execution. Но ни то, ни другое не лучше как локальный SQL-архив мессенджеров и MCP-агрегатор.**
+
+Улучшать твою систему надо так:
+
+1. добавить **server-side session binding**;
+2. гарантировать **lossless ingest до compaction**;
+3. ввести **session brief / core memory block**;
+4. добавить **checkpoints состояния агента**;
+5. сделать **budget-aware session recall**;
+6. добавить **pinned notes с provenance**;
+7. нормализовать tool noise;
+8. строить иерархические summaries;
+9. оставить архив immutable, а derived memory — отдельным слоем.
+
+Это даст тебе “бесконечную сессию” без тяжёлого Letta/LangGraph-стека и без потери главного преимущества: лёгкого открытого SQL-хранилища.

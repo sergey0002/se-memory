@@ -1,0 +1,36 @@
+# 03 — Схема ядра (ТЗ §7) и репозитории
+
+**Этап:** M1 · **Порядок:** 3 · **Зависит от:** 02 · **Блокирует:** 04, 15, 18, 21
+
+## Цель
+
+Таблицы ядра по ТЗ §7.1/§7.2 в common-миграциях + per-backend FTS (§7.3), тонкие репозитории поверх драйвера. Схема из раннего черновика в файле целей не используется (актуальна §7 ТЗ).
+
+## Вход
+
+- ТЗ §7 целиком (доменные таблицы, `core_*`, FTS), FR-3, NFR-2, NFR-4
+
+## Работы
+
+- [ ] Common DDL: `projects`, `sources`, `chats`, `participants`, `chat_participants`, `project_chats`, `project_sources`, `project_participants`, `events`, `messages`, `files`, `attachments`, `reactions`, `mentions`
+- [ ] Служебные: `core_transactions`, `core_plugins`, `core_plugin_migrations`, `core_ai_tasks`, `core_ai_active_dedup` (таблица активного дедупа из аудита A3 — **без** `UNIQUE(prompt_hash,status)` из ТЗ §7.2: он запрещает повторные done-задачи и не переносится на MySQL), `core_ai_cache`, `core_backfill_jobs`, `core_hook_failures`
+- [ ] Портабельные типы только: PK TEXT (ULID), время события BIGINT ms, служебное время TEXT ISO-8601, JSON как TEXT; BOOLEAN — как в §7
+- [ ] Индексы из §7; `messages.project_id` — денормализация только при единственной привязке чата к проекту (логика заполнения — в ingest, задача 04; здесь только поле+индекс)
+- [ ] FTS per-backend: SQLite FTS5 (+триггеры синхронизации), PG `tsvector`+GIN (`russian/english`), MySQL FULLTEXT; единый `SearchProvider` с методом `search(query, filters) -> Vec<Hit{event_id, score}>` (аудит B3): перевод запроса в диалект (FTS5 MATCH / `plainto_tsquery` / `MATCH…AGAINST`) — внутри провайдера драйвера, вызывающий код диалектов не знает; fallback `LIKE` документированно медленнее; сниппет режет уже приложение из `text_body` (±120 симв), а не SQL
+- [ ] Репозитории: upsert source/chat/participant, вставка события+проекции одной TX (методы для ingest), параметризация везде (NFR-5)
+
+## Не входит
+
+Нормализация Matrix-событий (04), MCP-запросы (15; здесь только примитивы чтения для тестов).
+
+## Приёмка
+
+- [ ] Миграции применяются на трёх СУБД в CI-стендах (sqlite temp, pg, mysql) без диалектных ошибок
+- [ ] Интеграционный тест: upsert чата/участника, вставка event+message, повтор event_id не дублирует
+- [ ] FTS: поиск по русскому тексту находит сообщение на sqlite и pg; на mysql — минимум LIKE-fallback без ошибок
+
+## Проверка
+
+```bash
+cargo test --quiet --test schema   # три бэкенда по env-URL, sqlite — всегда
+```

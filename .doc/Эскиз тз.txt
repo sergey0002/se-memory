@@ -1,0 +1,1121 @@
+
+### ASSISTANT
+# ТЗ: ChatSink — локальный агрегатор истории сообщений с MCP
+
+**Версия:** 1.0 (черновик для реализации)
+**Дата:** 16 декабря 2026
+**Статус:** утверждённая архитектура (вариант C — собственный тонкий sink, без форка homeserver)
+**Рабочее имя:** `chatsink` (заменяемо)
+
+---
+
+## 1. Паспорт проекта
+
+### 1.1. Цель
+
+Легковесный локальный open-source сервис (один бинарник, Rust) для:
+
+1. **Сбора** истории и live-потока сообщений из любых источников (мессенджеры через Matrix-мосты, coding-агенты, Jira/трекеры, локальные экспорты) в **единое реляционное хранилище**.
+2. **Хранения** полных текстов сообщений в БД + вложений отдельными файлами на диске (ссылки в БД), без дублирования.
+3. **Обогащения** данных плагинами: AI-предобработка (извлечение фактов, суммаризация, домены, графовые связи), формирование базы знаний по проектам.
+4. **Отдачи** данных ИИ-агентам через **MCP** (read-only tools, фильтрация по проектам, экономия токенов).
+
+### 1.2. Границы (что НЕ делаем)
+
+- ❌ Не homeserver: нет federation, нет полноценного sync, нет E2EE-ключей (мосты сами расшифровывают и отдают plaintext).
+- ❌ Не helpdesk/операторский UI (Chatwoot-класс).
+- ❌ Не система «памяти ИИ» с confidence/tier-логикой (ai-memory-класс) — только предсказуемое хранилище + детерминированные плагины.
+- ❌ Не форк Palpo/Conduit — они референсы, не основа.
+
+### 1.3. Ключевые принципы
+
+| Принцип | Реализация |
+|---|---|
+| Мульти-SQL через конфиг | SQLite (default) / PostgreSQL / MySQL, один код, `sqlx` |
+| Минимум RAM | 10–30 МБ RSS ядра в SQLite-режиме, пул 2–5 соединений |
+| Полные тексты в БД | `messages.text_body` — обязательно, не выносится на диск |
+| Файлы отдельно | контент-адресуемое хранилище SHA-256, дедупликация |
+| Одна точка записи | `ingest()` для live / backfill / import — идемпотентность |
+| Плагины без дублирования кода | ядро даёт API: миграции, хуки, AI-очередь, валидация JSON→таблица |
+| Всё отключаемо | модули (vector/semantic/graph/kv/ai/mcp) — feature flags + конфиг |
+| Прямой SQL-доступ | открытая схема, никаких KV-блобов и шифрования текста at-rest |
+
+---
+
+## 2. Термины
+
+| Термин | Значение |
+|---|---|
+| **Sink** | HTTP-приёмник Matrix Appservice-транзакций + минимальный shim homeserver API |
+| **Connector** | внешний процесс-мост (mautrix-*, agent-bridge), шлёт события в sink |
+| **Source** | зарегистрированный аккаунт-источник (telegram-аккаунт, jira-инстанс, claude-сессия) |
+| **Chat** | комната/чат/канал/сессия агента/**задача трекера** — универсальный контейнер ленты |
+| **Event** | сырое событие (полный JSON) — источник истины |
+| **Message** | узкая проекция события для быстрого чтения MCP |
+| **Project** | организационная единица: группирует sources/chats, скоуп MCP-фильтрации |
+| **Plugin** | директория: manifest + миграции + схемы маппинга + промпты + YAML-конфиги |
+| **Preprocessor** | AI-обработчик плагина: prompt.md → JSON → валидация → запись в таблицу плагина |
+| **Hook** | системное событие (`message.created` и т.д.), на которое подписываются плагины |
+| **Module** | опциональная часть ядра (vectorizer, semantic, graph, kv), отключается конфигом/feature |
+
+---
+
+## 3. Функциональные требования
+
+### FR-1. Приём данных (write-side)
+
+- **FR-1.1.** Endpoint `PUT /_matrix/app/v1/transactions/{txnId}` — приём батча Matrix-событий от мостов; авторизация `as_token`; одна SQL-транзакция на батч.
+- **FR-1.2.** Минимальный homeserver-shim для работы мостов (см. §8.2): создание комнат, отправка событий, профили, media — только то, что реально вызывают мосты.
+- **FR-1.3.** Идемпотентность: `UNIQUE(event_id)` + таблица `transactions(txn_id)`; повторная доставка не создаёт дублей (upsert).
+- **FR-1.4.** Единая функция `ingest(events, provenance)` для всех входов: `live` / `backfill` / `import`.
+- **FR-1.5.** Импортёры вне Matrix: Claude Code JSONL (`~/.claude/projects/**/*.jsonl`), Telegram Desktop JSON, DiscordChatExporter-дампы — через тот же `ingest`.
+- **FR-1.6.** Обработка редактирований (`m.replace`) и удалений (`m.room.redaction`): soft-delete + история правок в events.
+
+### FR-2. Backfill (выгрузка за период)
+
+- **FR-2.1.** Core API `POST /api/v1/backfill` c параметрами `{source_id, chat_id?, from_ts, to_ts}` — оркестрация выгрузки через коннектор.
+- **FR-2.2.** Трейт `ConnectorDriver` (start / backfill(range) / status / stop) — адаптеры под mautrix-мосты (admin-API/команды моста + конфиг backfill **до первого логина**) и под импортёры.
+- **FR-2.3.** Чекпоинты (`backfill_cursor`) — возобновление прерванной выгрузки; дозирование батчей (лимиты API мессенджера соблюдает мост: FloodWait и т.п.).
+- **FR-2.4.** Cron gap-filling: периодическая сверка пропусков, задачи в очереди backfill.
+- **FR-2.5.** Честное ограничение: mautrix-backfill настраивается до логина; для произвольного периода по уже существующим чатам — драйвер коннектора или прямой импортёр (документируется per-connector).
+
+### FR-3. Хранилище
+
+- **FR-3.1.** SQL-драйверы: **SQLite (default), PostgreSQL, MySQL** — переключение одной секцией конфига; портабельный DDL + per-backend миграции для FTS.
+- **FR-3.2.** Задел под ClickHouse: трейт драйвера, аналитическая проекция позже (не в MVP).
+- **FR-3.3.** Полные тексты — в `messages.text_body`; сырой JSON — в `events.json`.
+- **FR-3.4.** Вложения: файлы на диске `/data/files/{xx}/{yy}/{sha256}.ext`, дедуп по SHA-256 (один файл = одна копия, сколько бы сообщений его ни содержали), в БД — метаданные + ссылки.
+- **FR-3.5.** Проекты: любой source и любой chat может быть привязан к project_id (many-to-many); фильтрация MCP по проекту.
+- **FR-3.6.** Универсальность Chat: задача Jira = chat (`chat_type='issue'`) + комментарии = messages; доп. свойства задачи — в таблицах плагина-коннектора.
+
+### FR-4. Плагины
+
+- **FR-4.1.** Плагин = директория `/plugins/<name>/` с `manifest.yaml`, миграциями, схемами маппинга, промптами, YAML-конфигами.
+- **FR-4.2.** Свои миграции: `migrations/install.sql`, `uninstall.sql`, апгрейды `upgrades/NNN.sql`; таблицы **обязательно** с префиксом `<pluginname>_` (ядро проверяет DDL при установке).
+- **FR-4.3.** Подписка на системные хуки; свои YAML-конфиги per-plugin и per-source/per-chat.
+- **FR-4.4.** AI-предпроцессоры: `preprocessors/<name>/prompt.md`; привязка к хукам через `preprocessors/hook/<hook>.yaml`; на вход автоматически подставляется JSON события.
+- **FR-4.5.** **Запись результатов AI — только через ядро**: плагин декларирует `schemas/*.yaml` (JSON Schema + маппинг jsonpath→колонка + трансформации); ядро валидирует JSON и делает параметризованный INSERT. Плагин не пишет SQL руками.
+- **FR-4.6.** Поведение при ошибке хука — из конфига плагина: **default = откат всей транзакции + лог**; альтернатива `continue` (best-effort). Порядок выполнения подписчиков — **произвольный**, плагины не должны на него полагаться.
+- **FR-4.7.** Матрица совместимости: `core_version` (semver range), зависимости от других плагинов, требуемые модули ядра.
+- **FR-4.8.** Плагины могут регистрировать свои **read-only MCP-tools** через реестр ядра (факты, граф, статистика).
+
+### FR-5. AI-подсистема
+
+- **FR-5.1.** Конфиг ядра: OpenAI-совместимый endpoint (`base_url`, `api_key_env`, `model` по умолчанию); per-plugin/per-preprocessor override модели.
+- **FR-5.2.** **Персистентная очередь** AI-задач (таблица в основной БД): приоритеты, retry с backoff, rate limiting, дедуп по hash(prompt+input+model), кэш ответов.
+- **FR-5.3.** Батчинг: накопление N сообщений / T секунд per-chat (для суммаризации), режимы `per_message` / `batch` / `cron`.
+- **FR-5.4.** Ответ модели — строго JSON (response_format json_object / json_schema где поддерживается; фенсы ```json срезаются; невалидный JSON → retry → failed + лог).
+
+### FR-6. MCP (read-side)
+
+- **FR-6.1.** Read-only по умолчанию; транспорты stdio + Streamable HTTP на loopback с bearer-токеном.
+- **FR-6.2.** Tools: проекты, чаты, сообщения, поиск, контекст, треды, статистика вклада, coverage-статусы (§15).
+- **FR-6.3.** Жёсткая экономия токенов: обязательные `limit`, курсорная пагинация, выбор полей, компактный JSON.
+
+### FR-7. Логирование
+
+- **FR-7.1.** Один текстовый лог `logs/app.log` со структурированными полями `[plugin=name]` — фильтрация grep по плагину.
+- **FR-7.2.** Ошибки хуков дополнительно в таблицу `core_hook_failures` (аудит, UI/MCP-статус).
+
+---
+
+## 4. Нефункциональные требования
+
+| ID | Требование |
+|---|---|
+| NFR-1 | RAM ядра (SQLite, idle): **10–30 МБ RSS**; пул 2–5 соединений, без ORM-кэшей |
+| NFR-2 | Масштаб: 10M+ сообщений на PostgreSQL (индексы + опц. партиционирование по времени), до ~5M на SQLite (WAL) |
+| NFR-3 | Запись: батч appservice-транзакции = 1 SQL-транзакция; идемпотентный upsert |
+| NFR-4 | Портабельность DDL: общий суб набор (TEXT/BIGINT/INTEGER/BOOLEAN), PK — TEXT ULID генерируется ядром (никаких AUTOINCREMENT/SERIAL) |
+| NFR-5 | Все INSERT — **параметризованные** (sqlx QueryBuilder), никакой интерполяции значений в SQL |
+| NFR-6 | Безопасность: bind 127.0.0.1 по умолчанию; as_token/hs_token для appservice; bearer для HTTP/MCP; секреты только через env; секретов в логах нет |
+| NFR-7 | Один бинарник; SQLite-режим не требует внешних процессов; опциональные модули не тянут зависимости, если выключены (feature flags) |
+| NFR-8 | Лицензия: Apache-2.0 (ядро); коннекторы mautrix — AGPL, запускаются **отдельными процессами** (граница лицензии — процессная) |
+
+---
+
+## 5. Архитектура: общий поток
+
+```
+ ИСТОЧНИКИ                          ПРИЁМ                       ЯДРО                         ОТДАЧА
+─────────────                ─────────────────           ─────────────────────          ─────────────
+mautrix-telegram ─┐
+mautrix-whatsapp ─┤  PUT /_matrix/app/v1/                 ┌─ ingest() ──────────┐
+mautrix-signal   ─┤      transactions/{txnId}   ───────►  │ events (raw JSON)   │
+agent-bridges    ─┤  + minimal HS-shim                    │ messages (проекция) │
+(Claude Code…)   ─┘                                       │ files+attachments   │
+                                                          └────────┬────────────┘
+importers ────────── ingest(provenance=import) ──────────►         │
+(Claude JSONL,                                                     ▼
+ TG Desktop JSON,                                         HOOK ENGINE
+ Discord dumps)                                           ├ pre_commit  (в транзакции,
+                                                          │              default: ошибка→ROLLBACK+лог)
+连接器 API ───────── ingest(provenance=backfill) ────────► └ post_commit (async: enqueue AI,
+(Jira connector                                              notify, plugin hooks)
+ plugin, backfill)                                                 │
+                                                                   ▼
+                                                          AI QUEUE (persistent)
+                                                          rate-limit → OpenAI-compatible API
+                                                          → JSON → validate (schema.yaml)
+                                                          → map → INSERT plugin_* tables
+                                                          → emit plugin.<name>.* hooks
+                                                                   │
+                          ┌────────────────────────────────────────┘
+                          ▼
+                   MCP SERVER (read-only)  ──►  ИИ-агенты (Qwen локальный, Claude Code,
+                   core tools + plugin tools      OpenCode, Kilo Code, pi-agent…)
+                   фильтр project_id
+```
+
+---
+
+## 6. Слой хранения
+
+### 6.1. Трейты бэкендов
+
+```rust
+#[async_trait]
+trait SqlDriver {            // обязателен; sqlx: Sqlite | Postgres | MySql
+    async fn migrate(&self) -> Result<()>;
+    fn pool(&self) -> DbPool;
+    fn dialect(&self) -> Dialect;      // плейсхолдеры, FTS, upsert-синтаксис
+}
+
+trait KvStore {              // опционально (module: kv)
+    async fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>>;
+    async fn put(&self, ns: &str, key: &[u8], val: &[u8]) -> Result<()>;
+    // применения: кэш AI, дедуп-блобы, эфемерные состояния плагинов
+}
+
+trait GraphStore {           // опционально (module: graph)
+    async fn upsert_edge(&self, e: Edge) -> Result<()>;
+    async fn traverse(&self, q: GraphQuery) -> Result<Vec<Path>>;
+    // default-реализация: SQL-таблица relations (портабельно, без доп. процесса)
+    // опции: embedded Ladybug/Kuzu-класс, внешний Neo4j
+}
+
+trait VectorStore {          // опционально (module: vectorizer)
+    async fn upsert(&self, id: &str, emb: &[f32], meta: Value) -> Result<()>;
+    async fn knn(&self, emb: &[f32], k: usize, filter: Filter) -> Result<Vec<Hit>>;
+    // реализации: sqlite-vec | pgvector | qdrant-client
+}
+```
+
+**Правило:** ядро и плагины работают через трейты; конкретный бэкенд выбирается конфигом. SQL — единственный обязательный.
+
+### 6.2. Non-SQL бэкенды (уточнение по «Ladybug»)
+
+- Под «Ladybug» понимается embedded-графовая БД (наследие Kùzu-класса). **Статус зрелости и Rust-биндингов проверяется на этапе M6**; до проверки — GraphStore поверх SQL (`relations`), это закрывает 90% задач графа знаний без доп. зависимостей.
+- Embedded KV для кэша: **redb** (чистый Rust, ACID, один файл) — кандидат по умолчанию; sled — альтернатива. Решение фиксируется после бенчмарка на M6.
+- Вектора: SQLite-режим → `sqlite-vec`; Postgres-режим → `pgvector`; отдельный процесс → Qdrant (для больших корпусов).
+
+### 6.3. Файловое хранилище (CAS)
+
+```
+/data/files/
+  3f/9a/3f9a1c…d2.jpg          # оригинал, имя = sha256
+  3f/9a/3f9a1c…d2.thumb.webp   # превью (генерируется модулем media)
+/data/avatars/…                # аватары чатов/участников (тот же CAS)
+```
+
+- Дедуп: файл скачивается → SHA-256 → если `files.sha256` уже есть, повторного скачивания/записи нет.
+- Иерархия 2×2 hex-символа — не более ~65k объектов на каталог второго уровня.
+- Бэкап: БД отдельно (sql dump / VACUUM INTO), файлы отдельно (rsync/rclone).
+
+---
+
+## 7. Схема БД ядра (портабельный DDL)
+
+**Соглашения:**
+- Все PK — `TEXT` (ULID, генерирует ядро) → нет AUTOINCREMENT/SERIAL, нет диалектных различий.
+- Время события — `BIGINT` (unix ms, оригинальное из мессенджера). Служебное время — `TEXT` ISO-8601 UTC (выставляет приложение, не DEFAULT БД).
+- JSON — `TEXT` (валидность проверяет ядро; в PG при желании JSONB через per-backend миграцию).
+- `BOOLEAN` — валиден в SQLite/PG/MySQL, маппинг делает sqlx.
+- Префикс `core_` — служебные таблицы ядра; без префикса — доменные; `<plugin>_` — плагины.
+
+### 7.1. Доменные таблицы
+
+```sql
+-- Проекты
+CREATE TABLE projects (
+  project_id    TEXT PRIMARY KEY,
+  name          TEXT NOT NULL,
+  description   TEXT,
+  status        TEXT NOT NULL DEFAULT 'active',   -- active|archived
+  metadata      TEXT,                              -- JSON
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL
+);
+
+-- Источники (аккаунт мессенджера / инстанс Jira / агентский харнесс)
+CREATE TABLE sources (
+  source_id     TEXT PRIMARY KEY,
+  source_type   TEXT NOT NULL,        -- telegram|whatsapp|matrix|claude_code|jira|import…
+  external_id   TEXT,                 -- ID аккаунта во внешней системе
+  display_name  TEXT,
+  avatar_sha256 TEXT,
+  config        TEXT,                 -- JSON (несекретная часть)
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL,
+  UNIQUE (source_type, external_id)
+);
+
+-- Чаты: комната Matrix / канал / DM / сессия агента / ЗАДАЧА трекера
+CREATE TABLE chats (
+  chat_id         TEXT PRIMARY KEY,     -- matrix room_id или ULID для виртуальных
+  source_id       TEXT NOT NULL REFERENCES sources(source_id),
+  external_id     TEXT,                 -- ID во внешней системе (issue key, chat id…)
+  chat_type       TEXT NOT NULL,        -- private|group|channel|session|issue|thread
+  title           TEXT,
+  topic           TEXT,
+  avatar_sha256   TEXT,
+  is_archived     BOOLEAN NOT NULL DEFAULT FALSE,
+  last_activity_ts BIGINT,
+  backfill_cursor TEXT,                 -- чекпоинт выгрузки (opaque, per-connector)
+  metadata        TEXT,                 -- JSON
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL,
+  UNIQUE (source_id, external_id)
+);
+CREATE INDEX idx_chats_source   ON chats(source_id);
+CREATE INDEX idx_chats_activity ON chats(last_activity_ts);
+
+-- Участники
+CREATE TABLE participants (
+  participant_id TEXT PRIMARY KEY,      -- matrix user_id или ULID
+  source_id      TEXT NOT NULL REFERENCES sources(source_id),
+  external_id    TEXT,
+  display_name   TEXT,
+  username       TEXT,
+  avatar_sha256  TEXT,
+  is_bot         BOOLEAN NOT NULL DEFAULT FALSE,
+  metadata       TEXT,
+  created_at     TEXT NOT NULL,
+  updated_at     TEXT NOT NULL,
+  UNIQUE (source_id, external_id)
+);
+
+CREATE TABLE chat_participants (
+  chat_id        TEXT NOT NULL REFERENCES chats(chat_id),
+  participant_id TEXT NOT NULL REFERENCES participants(participant_id),
+  role           TEXT,                  -- owner|admin|member
+  joined_at      TEXT,
+  left_at        TEXT,
+  PRIMARY KEY (chat_id, participant_id)
+);
+
+-- Привязка к проектам (many-to-many: чат может входить в несколько проектов)
+CREATE TABLE project_chats (
+  project_id  TEXT NOT NULL REFERENCES projects(project_id),
+  chat_id     TEXT NOT NULL REFERENCES chats(chat_id),
+  role        TEXT NOT NULL DEFAULT 'primary',  -- primary|reference
+  assigned_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, chat_id)
+);
+CREATE INDEX idx_pc_chat ON project_chats(chat_id);
+
+CREATE TABLE project_sources (
+  project_id  TEXT NOT NULL REFERENCES projects(project_id),
+  source_id   TEXT NOT NULL REFERENCES sources(source_id),
+  assigned_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, source_id)
+);
+
+CREATE TABLE project_participants (
+  project_id     TEXT NOT NULL REFERENCES projects(project_id),
+  participant_id TEXT NOT NULL REFERENCES participants(participant_id),
+  role           TEXT NOT NULL DEFAULT 'member',
+  joined_at      TEXT NOT NULL,
+  left_at        TEXT,
+  PRIMARY KEY (project_id, participant_id)
+);
+
+-- Сырые события — ИСТОЧНИК ИСТИНЫ
+CREATE TABLE events (
+  event_id         TEXT PRIMARY KEY,    -- matrix event_id / детерминированный id импорта
+  chat_id          TEXT NOT NULL REFERENCES chats(chat_id),
+  sender_id        TEXT REFERENCES participants(participant_id),
+  event_type       TEXT NOT NULL,       -- m.room.message|m.room.member|reaction|redaction…
+  origin_server_ts BIGINT NOT NULL,     -- ОРИГИНАЛЬНОЕ время из источника
+  received_at      TEXT NOT NULL,       -- время приёма нами
+  provenance       TEXT NOT NULL,       -- live|backfill|import
+  json             TEXT NOT NULL        -- полный payload
+);
+CREATE INDEX idx_events_chat_ts ON events(chat_id, origin_server_ts);
+CREATE INDEX idx_events_type    ON events(event_type);
+
+-- Проекция сообщений — быстрый read-side для MCP
+CREATE TABLE messages (
+  event_id          TEXT PRIMARY KEY REFERENCES events(event_id),
+  chat_id           TEXT NOT NULL,
+  sender_id         TEXT,
+  origin_server_ts  BIGINT NOT NULL,
+  msg_type          TEXT NOT NULL,      -- text|image|file|video|voice|sticker|location|comment|system
+  text_body         TEXT,               -- ПОЛНЫЙ текст (обязательно в БД)
+  reply_to_event_id TEXT,               -- цепочки ответов
+  thread_root_id    TEXT,               -- треды (matrix thread / jira issue)
+  is_edited         BOOLEAN NOT NULL DEFAULT FALSE,
+  is_deleted        BOOLEAN NOT NULL DEFAULT FALSE,
+  edit_ts           BIGINT,
+  provenance        TEXT NOT NULL,
+  project_id        TEXT,               -- денормализация: ONLY если чат в 1 проекте (fast-path);
+                                        -- при multi-project фильтрация через JOIN project_chats
+  metadata          TEXT                -- JSON (координаты, jira-атрибуты комментария…)
+);
+CREATE INDEX idx_messages_chat_ts  ON messages(chat_id, origin_server_ts);
+CREATE INDEX idx_messages_sender   ON messages(sender_id);
+CREATE INDEX idx_messages_project  ON messages(project_id, origin_server_ts);
+CREATE INDEX idx_messages_reply    ON messages(reply_to_event_id);
+
+-- Файлы (CAS, одна строка = один физический файл)
+CREATE TABLE files (
+  sha256      TEXT PRIMARY KEY,
+  disk_path   TEXT NOT NULL,
+  thumb_path  TEXT,
+  mime_type   TEXT NOT NULL,
+  size_bytes  BIGINT NOT NULL,
+  width       INTEGER,
+  height      INTEGER,
+  duration_ms INTEGER,
+  created_at  TEXT NOT NULL
+);
+
+-- Связь событие↔файл (один файл может быть в N сообщениях — дедуп)
+CREATE TABLE attachments (
+  attachment_id TEXT PRIMARY KEY,
+  event_id      TEXT NOT NULL REFERENCES events(event_id),
+  sha256        TEXT NOT NULL REFERENCES files(sha256),
+  filename      TEXT,                  -- оригинальное имя файла
+  role          TEXT NOT NULL DEFAULT 'file'   -- file|inline|sticker|voice|avatar
+);
+CREATE INDEX idx_attachments_event ON attachments(event_id);
+CREATE INDEX idx_attachments_sha   ON attachments(sha256);
+
+CREATE TABLE reactions (
+  event_id       TEXT NOT NULL REFERENCES events(event_id),  -- на что
+  participant_id TEXT NOT NULL REFERENCES participants(participant_id),
+  emoji          TEXT NOT NULL,
+  created_at     TEXT NOT NULL,
+  PRIMARY KEY (event_id, participant_id, emoji)
+);
+
+CREATE TABLE mentions (
+  event_id       TEXT NOT NULL REFERENCES events(event_id),
+  participant_id TEXT NOT NULL REFERENCES participants(participant_id),
+  PRIMARY KEY (event_id, participant_id)
+);
+```
+
+### 7.2. Служебные таблицы ядра
+
+```sql
+-- Идемпотентность appservice-транзакций
+CREATE TABLE core_transactions (
+  txn_id      TEXT NOT NULL,
+  source_id   TEXT NOT NULL,
+  received_at TEXT NOT NULL,
+  PRIMARY KEY (source_id, txn_id)
+);
+
+-- Реестр плагинов
+CREATE TABLE core_plugins (
+  name           TEXT PRIMARY KEY,
+  version        TEXT NOT NULL,
+  schema_version INTEGER NOT NULL,
+  enabled        BOOLEAN NOT NULL DEFAULT TRUE,
+  config_hash    TEXT,
+  installed_at   TEXT NOT NULL,
+  updated_at     TEXT NOT NULL
+);
+
+CREATE TABLE core_plugin_migrations (
+  plugin     TEXT NOT NULL,
+  version    INTEGER NOT NULL,
+  checksum   TEXT NOT NULL,
+  applied_at TEXT NOT NULL,
+  PRIMARY KEY (plugin, version)
+);
+
+-- Очередь AI-задач (персистентная)
+CREATE TABLE core_ai_tasks (
+  task_id       TEXT PRIMARY KEY,
+  plugin        TEXT NOT NULL,
+  preprocessor  TEXT NOT NULL,
+  hook          TEXT,
+  chat_id       TEXT,
+  project_id    TEXT,
+  payload       TEXT NOT NULL,          -- JSON входа (событие/батч)
+  prompt_hash   TEXT NOT NULL,          -- sha256(prompt+payload+model) → дедуп/кэш
+  priority      INTEGER NOT NULL DEFAULT 50,
+  status        TEXT NOT NULL DEFAULT 'pending', -- pending|running|done|failed|cancelled
+  attempts      INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at TEXT,
+  error         TEXT,
+  created_at    TEXT NOT NULL,
+  finished_at   TEXT
+);
+CREATE INDEX idx_ai_tasks_dispatch ON core_ai_tasks(status, priority, next_attempt_at);
+CREATE UNIQUE INDEX idx_ai_tasks_dedup ON core_ai_tasks(prompt_hash, status);
+
+CREATE TABLE core_ai_cache (
+  prompt_hash TEXT PRIMARY KEY,
+  model       TEXT NOT NULL,
+  response    TEXT NOT NULL,            -- JSON ответа модели
+  created_at  TEXT NOT NULL
+);
+
+-- Backfill-джобы
+CREATE TABLE core_backfill_jobs (
+  job_id     TEXT PRIMARY KEY,
+  source_id  TEXT NOT NULL,
+  chat_id    TEXT,
+  from_ts    BIGINT,
+  to_ts      BIGINT,
+  cursor     TEXT,                      -- возобновление
+  status     TEXT NOT NULL DEFAULT 'queued', -- queued|running|done|failed|paused
+  stats      TEXT,                      -- JSON: скачано/пропущено/ошибки
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+-- Аудит ошибок хуков
+CREATE TABLE core_hook_failures (
+  id          TEXT PRIMARY KEY,
+  hook        TEXT NOT NULL,
+  plugin      TEXT NOT NULL,
+  event_id    TEXT,
+  error       TEXT NOT NULL,
+  rolled_back BOOLEAN NOT NULL,
+  created_at  TEXT NOT NULL
+);
+```
+
+### 7.3. Полнотекстовый поиск — per-backend миграции
+
+```
+core/migrations/common/   -- портабельный DDL выше
+core/migrations/sqlite/   -- FTS5:
+   CREATE VIRTUAL TABLE messages_fts USING fts5(text_body, content='messages', content_rowid='rowid');
+   -- + триггеры синхронизации insert/update/delete
+core/migrations/postgres/ -- tsvector + GIN (+ russian/english config)
+core/migrations/mysql/    -- FULLTEXT INDEX (text_body), ngram parser для CJK при необходимости
+```
+
+MCP-tool `search_messages` вызывает единый интерфейс `SearchProvider`, реализация выбирается драйвером. Fallback v1: `LIKE` (медленно на 10M+, только для отладки).
+
+---
+
+## 8. Ingest-pipeline и Matrix-sink
+
+### 8.1. Алгоритм приёма транзакции
+
+```
+PUT /_matrix/app/v1/transactions/{txnId}   (Authorization: Bearer as_token)
+1. verify as_token; (source_id, txn_id) уже в core_transactions? → 200 {} (идемпотентный no-op)
+2. BEGIN TX
+3. для каждого события батча:
+   a. нормализация: ruma-типы → NormalizedEvent {chat, sender, type, ts, json}
+   b. upsert chats / participants / chat_participants (по state-событиям)
+   c. INSERT events … ON CONFLICT(event_id) DO NOTHING (upsert-синтаксис per-dialect)
+   d. если m.room.message → проекция в messages (text_body из content.body / m.new_content)
+      если m.replace → UPDATE messages (is_edited, text_body, edit_ts) + событие в events
+      если redaction → UPDATE messages is_deleted + событие в events
+   e. media: mxc:// → скачать через HS-shim media endpoint → CAS files + attachments
+      (скачивание АСИНХРОННО через очередь media_download, в TX только плейсхолдер-ссылка)
+   f. HOOKS pre_commit: message.created / chat.created / … (см. §9)
+      ошибка хука с on_error=rollback → ROLLBACK всего батча + core_hook_failures + 500
+      (мост повторит транзакцию — это штатный retry-механизм appservice)
+4. INSERT core_transactions; COMMIT
+5. HOOKS post_commit (async, вне TX): enqueue AI-задач, plugin-уведомления
+6. 200 {}
+```
+
+### 8.2. Минимальный homeserver-shim (обязательный компонент!)
+
+Мосты — appservice-клиенты: кроме приёма транзакций они **вызывают CS API** homeserver. Sink обязан стабировать минимум (референс — bridgekit из ConnectChats):
+
+| Endpoint | Поведение sink |
+|---|---|
+| `GET /_matrix/client/versions` | статический ответ (поддерживаемые версии) |
+| `POST /_matrix/client/v3/register` (appservice) | выдача фиктивного access_token |
+| `POST /_matrix/client/v3/createRoom` | создать chats-запись, вернуть room_id |
+| `PUT /_matrix/client/v3/rooms/{id}/send/{type}/{txn}` | принять эхо исходящего → ingest |
+| `PUT …/state/{type}/{key}` | обновить метаданные chats/participants |
+| `GET/PUT /_matrix/client/v3/profile/{uid}/…` | no-op/хранение displayname |
+| `GET /_matrix/media/v3/download/{server}/{id}` | проксирование/кэш медиа моста → CAS |
+| `POST /_matrix/media/v3/upload` | принять файл → CAS, вернуть mxc:// |
+| `GET /_matrix/client/v3/joined_rooms`, `/sync` (минимальный) | заглушки, достаточные bridgev2 |
+| appservice ping (MSC2659) | ответ ok |
+
+> ⚠️ Это главный источник сложности sink. Реализуется итеративно: поднимаем mautrix-telegram, логируем все его обращения к «homeserver», стабируем по факту. Список выше — стартовый, уточняется на M1.
+
+### 8.3. Importers (provenance=import)
+
+- Читают источник (JSONL/JSON/дамп), собирают события **в том же NormalizedEvent-формате**, вызывают `ingest()`.
+- Детерминированные event_id: `import:{source}:{external_id}` → повторный импорт идемпотентен.
+- Claude Code bulk: обход лимита replay (20 пар) — читаем все `~/.claude/projects/**/*.jsonl` целиком, сессия = chat(`session`), оригинальные таймстампы.
+
+---
+
+## 9. Hook Engine
+
+### 9.1. Системные хуки
+
+| Хук | Фаза | Payload (JSON) |
+|---|---|---|
+| `source.created` | pre_commit | `{source_id, source_type, config}` |
+| `chat.created` | pre_commit | `{chat_id, source_id, title, chat_type}` |
+| `message.created` | pre_commit + post_commit | `{event_id, chat_id, sender_id, project_ids[], msg_type, text_body, origin_server_ts, reply_to_event_id, json}` |
+| `message.updated` | pre+post | `{event_id, new_text_body, edit_ts}` |
+| `message.deleted` | pre+post | `{event_id, delete_ts}` |
+| `attachment.stored` | post_commit | `{attachment_id, event_id, sha256, disk_path, mime}` |
+| `backfill.progress` / `backfill.completed` | post_commit | `{job_id, source_id, chat_id, from_ts, to_ts, count, cursor}` |
+| `project.assigned` | pre_commit | `{project_id, chat_id?|source_id?}` |
+| `plugin.installed` / `plugin.removed` | post_commit | `{name, version}` |
+| `plugin.<name>.<custom>` | post_commit | произвольный (чейнинг плагинов) |
+
+### 9.2. Семантика выполнения
+
+- **Порядок подписчиков — произвольный** (не детерминирован). Плагины обязаны быть независимы друг от друга в рамках одного хука.
+- **Две фазы:**
+  - `pre_commit` — внутри транзакции ingest. Разрешены **только быстрые DB-операции** (запись в свои таблицы через API ядра). HTTP/AI-вызовы запрещены (валидируется: pre-commit handler не имеет доступа к ai_call, только к db API и enqueue).
+  - `post_commit` — после COMMIT, асинхронно. Здесь AI-enqueue, уведомления, тяжёлые операции. Ошибка тут **не откатывает** данные (они уже записаны) — retry через очередь + лог.
+- **on_error (из manifest плагина, per-hook):**
+  - `rollback` (**default**) — ошибка pre_commit-хука → откат всей транзакции батча, запись в `core_hook_failures` и лог, ответ мосту 500 (мост ретраит).
+  - `continue` — ошибка логируется (`core_hook_failures`, rolled_back=false), остальные хуки и коммит продолжаются.
+- Таймаут pre_commit-хука: 100 мс (конфиг) → превышение = ошибка → поведение по on_error.
+
+### 9.3. Логирование
+
+Единый `logs/app.log`, структурированный, ротация по размеру/дням:
+
+```
+2026-12-16T10:24:02Z INFO  plugin=core            hook=message.created event_id=$abc chat=!room:local «ingest batch=12»
+2026-12-16T10:24:02Z INFO  plugin=ai_summarizer   hook=message.created «enqueue task=01J…»
+2026-12-16T10:24:05Z ERROR plugin=task_extractor  hook=message.created «schema validation: missing field 'title'» rolled_back=true
+```
+
+Реализация: `tracing` + `tracing-subscriber` (каждый плагин — отдельный `target`/span-поле `plugin`), один file-appender. Фильтрация: `grep "plugin=ai_summarizer" logs/app.log`.
+
+---
+
+## 10. Plugin Engine
+
+### 10.1. Manifest
+
+```yaml
+# plugins/ai_summarizer/manifest.yaml
+name: ai_summarizer
+version: 1.2.0
+description: Суммаризация чатов по проекту
+core_version: ">=0.5, <2.0"          # semver-range, проверяется при загрузке
+requires_modules: [ai]               # ai|vectorizer|semantic|graph|kv|mcp
+depends_on: []                       # имена других плагинов
+
+hooks:
+  - event: message.created
+    phase: post_commit               # AI-плагину всегда post_commit
+    on_error: continue               # default: rollback
+    handler: preprocessors/hook/message.created.yaml
+  - event: chat.created
+    phase: pre_commit
+    on_error: rollback               # ← default, можно опустить
+    handler: internal                # быстрый DB-handler через API ядра
+
+tables:                              # whitelist; ядро сверяет с DDL миграций
+  - ai_summarizer_summaries
+  - ai_summarizer_chat_state
+
+mcp_tools:                           # read-only tools плагина
+  - name: get_summaries
+    handler: mcp/get_summaries.yaml  # декларативный SQL-шаблон + параметры + схема ответа
+
+config_schema: config.schema.json    # JSON Schema для валидации config.yaml плагина
+```
+
+### 10.2. Жизненный цикл
+
+```
+install:   проверка core_version/depends/modules
+           → парсинг migrations/install.sql: все CREATE TABLE обязаны начинаться с `<name>_`
+             (нарушение → отказ установки)
+           → выполнение миграций в TX → core_plugins + core_plugin_migrations
+           → загрузка schemas/*.yaml, config.yaml (валидация по config_schema)
+           → подписка хуков, регистрация MCP-tools
+upgrade:   upgrades/NNN.sql по schema_version, checksum-контроль
+disable:   хуки отписаны, таблицы остаются
+uninstall: uninstall.sql (DROP своих таблиц) → дерегистрация; флаг --purge-data
+```
+
+### 10.3. Plugin API (предоставляется ядром — плагин НЕ пишет SQL)
+
+```rust
+trait PluginApi {
+    // Запись результата AI/хука: schema.yaml-маппинг → валидация → параметризованный INSERT
+    async fn insert_mapped(&self, schema: &str, table: &str, json: &Value) -> Result<InsertOutcome>;
+    // Чтение: только свои таблицы + разрешённые core-представления (read-only, скоуп project)
+    async fn query(&self, template: &str, params: &Value) -> Result<Vec<Row>>;
+    // AI: только enqueue (никогда синхронный HTTP в хуке)
+    async fn ai_enqueue(&self, preprocessor: &str, input: &Value, opts: EnqueueOpts) -> Result<TaskId>;
+    async fn config_get(&self) -> Result<Value>;          // свой config.yaml + per-chat overrides
+    async fn emit(&self, hook: &str, payload: &Value);     // plugin.<name>.* chaining
+    fn log(&self, level: Level, msg: &str);                // автоматически plugin=<name>
+    async fn kv(&self) -> Option<&dyn KvStore>;            // если модуль kv включён
+    async fn graph(&self) -> Option<&dyn GraphStore>;      // если graph включён
+}
+```
+
+### 10.4. Декларативная запись AI-JSON → таблица (`schemas/*.yaml`)
+
+**Источник истины для записи — файл схемы плагина, не метаданные БД.** Ядро не читает PRAGMA/information_schema.
+
+```yaml
+# plugins/ai_summarizer/schemas/summaries.yaml
+table: ai_summarizer_summaries
+on_conflict: upsert            # upsert|ignore|error
+conflict_key: [chat_id, window_start]
+
+validation:                    # JSON Schema (крейт jsonschema) — проверяется ДО маппинга
+  type: object
+  required: [summary, message_count, topics]
+  additionalProperties: false
+  properties:
+    summary:       {type: string, minLength: 10, maxLength: 4000}
+    message_count: {type: integer, minimum: 1}
+    topics:        {type: array, items: {type: string}, maxItems: 20}
+
+mapping:                       # колонка ← jsonpath + тип + трансформация
+  summary:       {path: "$.summary",       type: text,    required: true}
+  message_count: {path: "$.message_count", type: integer, required: true}
+  topics:        {path: "$.topics",        type: json,    required: true, transform: json_encode}
+  # значения из КОНТЕКСТА задачи (не от модели!) — защита от галлюцинаций идентификаторов:
+  chat_id:       {from: context, key: chat_id,    type: text}
+  project_id:    {from: context, key: project_id, type: text}
+  window_start:  {from: context, key: window_start, type: bigint}
+  model:         {from: context, key: model,      type: text}
+  created_at:    {from: system,  key: now_iso,    type: text}
+```
+
+**Конвейер ядра:**
+
+```
+AI response → strip ```json fences → parse JSON
+  → jsonschema validate (validation)
+  → для каждой колонки: взять значение (path из JSON | context задачи | system)
+  → transform (whitelist: json_encode, parse_iso8601, to_lowercase, sha256, default, trunc)
+  → проверка типа
+  → sqlx QueryBuilder: параметризованный INSERT/UPSERT (никакой строковой интерполяции!)
+  → в TX задачи; ошибка → retry задачи; N фейлов → status=failed + core_hook_failures + лог
+```
+
+Ключевое правило безопасности данных: **идентификаторы (chat_id/project_id/event_id) ядро подставляет из контекста задачи, а не берёт из ответа модели** — модель не может «привязать» результат к чужому чату.
+
+### 10.5. Конфиги плагина (YAML, per-source/per-chat)
+
+```yaml
+# plugins/ai_summarizer/config.yaml
+defaults:
+  model: null                  # null → модель ядра по умолчанию
+  mode: batch                  # per_message|batch|cron
+  batch: {max_messages: 50, max_window_seconds: 3600}
+  min_text_length: 20
+sources:
+  telegram_main:
+    enabled: true
+    chats:
+      "!devchat:local": {mode: batch, batch: {max_messages: 30}}
+      "*": {enabled: false}    # остальное выключено
+projects:
+  project_alpha: {enabled: true, priority: 10}
+```
+
+---
+
+## 11. AI-подсистема
+
+### 11.1. Конфиг ядра (OpenAI-совместимый)
+
+```yaml
+ai:
+  enabled: true
+  base_url: "http://127.0.0.1:8081/v1"     # локальный llama.cpp / Strata / vLLM / OpenAI
+  api_key_env: CHATSINK_AI_KEY
+  model: "qwen4-35b-a3b"                    # default; override per-plugin/preprocessor
+  request_timeout_s: 120
+  json_mode: auto                          # auto|json_object|json_schema|prompt_only
+  queue:
+    workers: 2
+    rate_limit_rpm: 30
+    max_attempts: 3
+    backoff: {base_s: 5, max_s: 300}
+  cache: {enabled: true, ttl_days: 30}
+```
+
+### 11.2. Поток задачи
+
+```
+hook post_commit → ai_enqueue(preprocessor, payload, opts)
+  → prompt_hash = sha256(rendered_prompt + payload + model)
+  → cache hit? → сразу insert_mapped из кэша (без вызова API)
+  → dedup: pending-задача с тем же hash? → skip
+  → INSERT core_ai_tasks (persistent — переживает рестарт)
+worker loop:
+  → SELECT … WHERE status='pending' AND next_attempt_at<=now ORDER BY priority, created_at
+  → rate limiter (governor, token bucket rpm)
+  → render prompt.md ({{message_json}}, {{chat}}, {{project}}, {{batch}}, {{config}})
+  → POST {base_url}/chat/completions (response_format по json_mode)
+  → конвейер §10.4 → insert_mapped → status=done
+  → emit plugin.<name>.result (чейнинг: extractor → graph-builder)
+  → ошибка: attempts++ / backoff / failed
+```
+
+### 11.3. Структура предпроцессоров
+
+```
+plugins/ai_summarizer/preprocessors/
+  summarize/
+    prompt.md                     # шаблон, требует JSON-ответ по схеме
+  hook/
+    message.created.yaml          # привязки к хуку:
+      handlers:
+        - preprocessor: summarize
+          schema: schemas/summaries.yaml
+          condition: "chat.type in ['group','channel'] and len(text_body) >= config.min_text_length"
+          mode: batch             # агрегирует payload до отправки
+```
+
+`prompt.md` — обычный markdown с плейсхолдерами; версионируется в git; в конце — жёсткое требование формата JSON + пример (few-shot).
+
+---
+
+## 12. Matrix-коннекторы и backfill
+
+### 12.1. Директория коннектора
+
+```
+matrix_connectors/telegram/
+  manifest.yaml            # имя, версия моста, capabilities: [live, backfill, media]
+  bin/mautrix-telegram     # бинарь моста (отдельный процесс, AGPL-граница)
+  config.yaml              # конфиг моста; homeserver.url → http://127.0.0.1:8080 (наш sink)
+  registration.yaml        # as_token/hs_token, sender_localpart, namespaces
+  driver.yaml              # как ядро управляет backfill: admin_api|command|config_only
+```
+
+Ядро при старте: читает registration → регистрирует as_token → мост шлёт транзакции в sink. Live-поток готовых мостов **не требует кода** — только конфиг.
+
+### 12.2. Backfill-оркестрация
+
+- `POST /api/v1/backfill {source_id, chat_id?, from_ts, to_ts}` → `core_backfill_jobs` → драйвер коннектора:
+  - **mautrix**: backfill включается в конфиге **до первого логина** (`backfill.enabled`, лимиты); для дозагрузки — команды/admin-API моста, где есть; честное ограничение документируется в driver.yaml.
+  - **importer-драйвер**: для произвольного периода по готовым экспортам (TG Desktop JSON за период, DiscordChatExporter `--after/--before`).
+- Cron gap-filling: расписание в конфиге → сверка `last_activity_ts`/дыр → постановка jobs.
+- Агентские сессии: live через agent-bridge (комната на сессию) + bulk-импортёр JSONL сверх лимита replay.
+
+### 12.3. Jira-коннектор (паттерн «задача = чат»)
+
+Плагин `jira_connector` (обычный плагин + poll/webhook-источник, не Matrix):
+
+- задача → `chats{chat_type:'issue', external_id:'PROJ-123'}` + запись в `jira_connector_issues` (status, assignee, priority, sprint… — все доп. свойства);
+- комментарий/описание/переход статуса → `ingest()` → `messages{msg_type:'comment'|'system'}`;
+- вложения → CAS files;
+- привязка к проекту → `project_chats`;
+- результат: MCP `get_messages(project_id)` возвращает и переписку из TG, и комментарии Jira единой лентой; AI-плагины работают поверх без изменений.
+
+Тот же паттерн — GitHub issues, Linear, почтовые треды, любые программы.
+
+---
+
+## 13. Проекты, граф знаний, аналитика вклада
+
+### 13.1. Графовые таблицы плагина (пример `knowledge_extractor`)
+
+```sql
+CREATE TABLE knowledge_extractor_facts (
+  fact_id     TEXT PRIMARY KEY,
+  project_id  TEXT NOT NULL,
+  event_id    TEXT NOT NULL,          -- сообщение-источник (FK на core.messages допустим)
+  fact_text   TEXT NOT NULL,
+  confidence  REAL,
+  created_at  TEXT NOT NULL
+);
+CREATE TABLE knowledge_extractor_domains (
+  domain_id  TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  name       TEXT NOT NULL,
+  parent_id  TEXT,                    -- иерархия разделов базы знаний
+  description TEXT
+);
+CREATE TABLE knowledge_extractor_fact_domains (
+  fact_id TEXT NOT NULL, domain_id TEXT NOT NULL,
+  PRIMARY KEY (fact_id, domain_id)
+);
+-- Универсальные графовые рёбра (полиморфные концы):
+CREATE TABLE knowledge_extractor_relations (
+  relation_id   TEXT PRIMARY KEY,
+  project_id    TEXT NOT NULL,
+  source_type   TEXT NOT NULL,        -- message|fact|domain|participant|issue|file
+  source_id     TEXT NOT NULL,
+  target_type   TEXT NOT NULL,
+  target_id     TEXT NOT NULL,
+  relation_type TEXT NOT NULL,        -- mentions|supports|contradicts|depends_on|derived_from|authored
+  weight        REAL,
+  evidence_event_id TEXT,             -- чем подтверждено
+  metadata      TEXT,
+  created_at    TEXT NOT NULL
+);
+CREATE INDEX idx_ker_src ON knowledge_extractor_relations(project_id, source_type, source_id);
+CREATE INDEX idx_ker_tgt ON knowledge_extractor_relations(project_id, target_type, target_id);
+```
+
+При включённом модуле `graph` плагин дублирует рёбра в GraphStore (SQL остаётся источником истины; graph — ускоряющая проекция для traverse-запросов).
+
+### 13.2. Вклад участников (MCP `get_project_stats`)
+
+```sql
+SELECT p.display_name,
+       COUNT(*) AS messages,
+       SUM(LENGTH(m.text_body)) AS chars,
+       MIN(m.origin_server_ts) AS first_ts,
+       MAX(m.origin_server_ts) AS last_ts
+FROM messages m
+JOIN project_chats pc ON pc.chat_id = m.chat_id
+JOIN participants p   ON p.participant_id = m.sender_id
+WHERE pc.project_id = ? AND m.is_deleted = FALSE
+GROUP BY p.participant_id
+ORDER BY messages DESC;
+```
+
+Плагины обогащают: доля фактов/решений/задач на участника (через relations `authored`/`derived_from`).
+
+---
+
+## 14. Модули (отключаемые) и feature flags
+
+```toml
+[features]
+default = ["sqlite", "ai", "mcp"]
+sqlite   = ["sqlx/sqlite"]
+postgres = ["sqlx/postgres"]
+mysql    = ["sqlx/mysql"]
+ai       = ["reqwest", "governor"]
+mcp      = ["rmcp"]
+kv       = ["redb"]
+vectorizer = ["sqlite-vec"]          # или pgvector/qdrant-client фичами-вариантами
+semantic = ["vectorizer"]            # + нормализация/ранжирование
+graph    = []                        # SQL-реализация по умолчанию; бэкенд-крейт опционально
+media    = ["image", "kamadak-exif"] # превью, метаданные
+```
+
+**Semantic-модуль** (когда включён): пайплайн `normalize` (lowercase, ё→е, стоп-слова, лемматизация опц.) → hybrid retrieval (FTS BM25 + vector kNN) → rerank (RRF-слияние; cross-encoder опционально через AI-endpoint) → MCP `semantic_search`. Всё выключено → в бинарнике нет этих зависимостей.
+
+---
+
+## 15. MCP-сервер
+
+**Транспорт:** stdio (для CLI-агентов) + Streamable HTTP `127.0.0.1:8090/mcp` (bearer; для wake-сценариев). **Read-only** (никаких send/delete в v1).
+
+| Tool | Параметры | Ответ (компактный) |
+|---|---|---|
+| `list_projects` | `status?` | id, name, counts |
+| `list_sources` | `project_id?` | id, type, name, coverage |
+| `list_chats` | `project_id?, source_id?, type?, cursor?, limit≤50` | id, title, type, last_ts, msg_count |
+| `get_messages` | `chat_id? project_id?, from_ts?, to_ts?, sender_id?, cursor?, limit≤100, fields?` | лента: id, ts, sender, text, reply_to, attachments[] |
+| `search_messages` | `query, project_id?, chat_id?, from?, to?, limit≤50` | hits: id, chat, ts, snippet(±120 симв) |
+| `get_context` | `event_id, before≤50, after≤50` | окно вокруг сообщения |
+| `get_thread` | `event_id, limit≤100` | reply-цепочка/тред |
+| `get_project_stats` | `project_id, from?, to?` | вклад участников, активность, топ-чаты |
+| `get_coverage` | `source_id? chat_id?` | статус backfill, дыры, чекпоинты |
+| `semantic_search` *(module)* | `query, project_id?, k≤20` | ранжированные hits |
+| **plugin tools** | декларативно из manifest | напр. `get_summaries`, `get_facts`, `graph_neighbors`, `get_issue` |
+
+**Экономия токенов:** обязательные лимиты; курсоры `(ts,event_id)` вместо offset; `fields`-проекция; сниппеты вместо полных текстов в поиске; `get_context` вместо выгрузки чата; ответы — плотный JSON без обёрток.
+
+---
+
+## 16. Структура файлов проекта
+
+```
+chatsink/
+├── Cargo.toml                      # workspace + feature flags
+├── config.yaml                     # главный конфиг (см. §17)
+├── core/
+│   ├── src/
+│   │   ├── main.rs                 # bootstrap: config→db→modules→plugins→connectors→http/mcp
+│   │   ├── config.rs
+│   │   ├── db/                     # SqlDriver, pool, dialect, migrator (common+per-backend)
+│   │   ├── ingest/                 # normalize (ruma), upsert, projection, media queue
+│   │   ├── sink/                   # appservice endpoints + HS-shim (§8.2)
+│   │   ├── hooks/                  # registry, dispatcher (pre/post, rollback/continue)
+│   │   ├── plugins/                # loader, manifest(semver), lifecycle, migrations-guard(prefix),
+│   │   │   └── mapper/             # schemas.yaml: jsonschema→jsonpath→transform→QueryBuilder
+│   │   ├── ai/                     # client(OpenAI-compatible), queue(worker/rate/backoff), cache, prompt-render
+│   │   ├── backfill/               # jobs API, ConnectorDriver trait, cron gap-fill
+│   │   ├── importers/              # claude_jsonl, telegram_desktop, discord_exporter
+│   │   ├── files/                  # CAS: sha256, dedup, thumbs
+│   │   ├── mcp/                    # rmcp server, core tools, plugin-tool registry
+│   │   ├── modules/                # kv(redb), vectorizer, semantic, graph — cfg(feature)
+│   │   └── logging.rs              # tracing → единый app.log, plugin-поле, ротация
+│   └── migrations/{common,sqlite,postgres,mysql}/
+├── plugins/
+│   └── <name>/
+│       ├── manifest.yaml
+│       ├── config.yaml  config.schema.json
+│       ├── migrations/{install.sql, uninstall.sql, upgrades/002.sql}
+│       ├── schemas/<table>.yaml            # маппинг AI-JSON → колонки (§10.4)
+│       ├── preprocessors/
+│       │   ├── <name>/prompt.md
+│       │   └── hook/<hook>.yaml
+│       ├── mcp/<tool>.yaml                 # декларативные read-only tools
+│       └── README.md
+├── matrix_connectors/
+│   └── <name>/{manifest.yaml, bin/…, config.yaml, registration.yaml, driver.yaml}
+├── data/
+│   ├── chatsink.db                  # SQLite default
+│   ├── files/xx/yy/<sha256>.ext
+│   ├── avatars/…
+│   └── cache/
+└── logs/app.log
+```
+
+---
+
+## 17. Главный конфиг (пример целиком)
+
+```yaml
+server:
+  bind: 127.0.0.1
+  appservice_port: 8080
+  api_port: 8085
+  mcp_port: 8090
+  mcp_bearer_env: CHATSINK_MCP_TOKEN
+
+db:
+  driver: sqlite                     # sqlite | postgres | mysql
+  sqlite: {path: data/chatsink.db, wal: true, pool: 3}
+  # postgres: {url_env: PG_URL, pool: 5}
+  # mysql:    {url_env: MY_URL, pool: 5}
+
+ai:
+  enabled: true
+  base_url: http://127.0.0.1:8081/v1
+  api_key_env: CHATSINK_AI_KEY
+  model: qwen4-35b-a3b
+  queue: {workers: 2, rate_limit_rpm: 30, max_attempts: 3}
+  cache: {enabled: true, ttl_days: 30}
+
+modules:
+  kv: false
+  vectorizer: false
+  semantic: false
+  graph: false                       # true → SQL-relations projection; backend ниже
+  # graph_backend: sql               # sql | ladybug | neo4j (после валидации M6)
+  media: true
+
+hooks:
+  pre_commit_timeout_ms: 100
+  default_on_error: rollback         # глобальный default; per-plugin override в manifest
+
+backfill:
+  cron: "0 4 * * *"                  # ежедневный gap-fill
+  batch_pause_ms: 500
+
+logging:
+  file: logs/app.log
+  level: info
+  rotate_mb: 50
+  keep_files: 7
+
+plugins_dir: plugins
+connectors_dir: matrix_connectors
+```
+
+---
+
+## 18. Библиотеки (Rust)
+
+### Ядро
+
+| Задача | Крейт | Примечание |
+|---|---|---|
+| HTTP | `axum` + `tokio` | sink + API + MCP HTTP |
+| SQL | `sqlx` (sqlite/postgres/mysql features) | async, параметризация, миграции |
+| Matrix-типы | `ruma` | парсинг appservice-событий, event_id, mxc |
+| Serde | `serde`, `serde_json`, `serde_yaml` | конфиги/схемы/payload |
+| JSON Schema | `jsonschema` | валидация ответов AI и конфигов |
+| JSONPath | `jsonpath-rust` | извлечение по маппингу |
+| Логи | `tracing`, `tracing-subscriber`, `tracing-appender` | единый файл, plugin-поле, ротация |
+| HTTP-клиент AI | `reqwest` | OpenAI-compatible |
+| Rate limit | `governor` | token bucket rpm |
+| Cron | `tokio-cron-scheduler` | gap-fill, batch-окна |
+| Хеши | `sha2` | CAS, prompt_hash |
+| ID/время | `ulid`, `chrono` | PK, ISO- timestamps |
+| Semver | `semver` | core_version плагинов |
+| Ошибки | `anyhow`, `thiserror` | |
+| CLI | `clap` | install-plugin, backfill, import, serve |
+| MCP | `rmcp` | официальный Rust SDK, stdio+HTTP |
+| Конфиг | `config` + env overlay | |
+
+### Опциональные модули
+
+| Модуль | Крейты-кандидаты |
+|---|---|
+| kv | `redb` (default), `sled` (альт.) |
+| vectorizer | `sqlite-vec` / `pgvector` / `qdrant-client`; локальные эмбеддинги — HTTP к ai.base_url (без candle в MVP!) |
+| semantic | своё: normalize + RRF; reranker — через AI-endpoint |
+| graph | SQL default; embedded Ladybug/Kuzu-класс — **валидация зрелости на M6**; `neo4rs` опц. |
+| media | `image`, `webp`, exif |
+
+> Принцип: эмбеддинги и LLM — через единый OpenAI-compatible endpoint (твой локальный стек), а не тащим ML-фреймворк в бинарник. RAM-бюджет соблюдается.
+
+---
+
+## 19. Безопасность
+
+- Bind только loopback по умолчанию; наружу — явный конфиг + обязательный bearer.
+- Appservice: проверка `hs_token` на входящих, `as_token` на исходящих; registration-файлы 0600.
+- Секреты — только `*_env` в конфиге; в логах маскируются.
+- MCP read-only; plugin-tools — только декларативные SELECT-шаблоны с параметризацией и лимитами.
+- Plugin-migrations: запрет DDL вне префикса `<name>_`, запрет DROP/ALTER чужих таблиц (парсинг + whitelist).
+- Ответ модели never trusted: identifiers из контекста (§10.4), строгая JSON Schema, параметризованный SQL.
+
+---
+
+## 20. Roadmap и критерии приёмки
+
+| Этап | Содержимое | Критерий готовности |
+|---|---|---|
+| **M1** Sink+ядро БД | sqlx 3 драйвера, миграции, appservice-приём + HS-shim, ingest, mautrix-telegram live | TG-сообщение → events+messages за <50 мс; повтор txn → без дублей; RAM ≤30 МБ; переключение sqlite↔pg↔mysql конфигом без правки кода |
+| **M2** Plugin engine | manifest/lifecycle/prefix-guard, hooks (rollback/continue, pre/post), единый лог, mapper (schema.yaml→INSERT) | демо-плагин ставится/удаляется миграциями; ошибка pre-commit хука откатывает батч и видна в grep по plugin= |
+| **M3** AI-подсистема | очередь+rate+cache+retry, prompt-render, JSON-валидация, ai_summarizer end-to-end | 1000 сообщений → без потерь задач после рестарта; невалидный JSON модели → retry→failed+лог; identifiers не из ответа модели |
+| **M4** MCP+проекты | rmcp server, все core tools, project-фильтры, stats вклада | агент получает контекст проекта ≤N токенов; get_context окно корректно; курсоры стабильны |
+| **M5** Backfill+импортёры | jobs API, ConnectorDriver, cron gap-fill, TG Desktop/Discord/Claude JSONL importers | выгрузка за период идемпотентна при повторе; чекпоинт возобновляет; provenance различим |
+| **M6** Модули | kv/semantic/vectorizer/graph(+валидация Ladybug), media-thumbs | выключенный модуль = нет зависимостей в бинарнике; semantic hybrid выдаёт релевантный топ на тестовом корпусе |
+| **M7** Jira+граф знаний | jira_connector (issue=chat), knowledge_extractor (facts/domains/relations), plugin MCP-tools | лента проекта = TG+Jira вместе; граф-соседи факта отдаются MCP; вклад участника считается |
+
+---
+
+## 21. Открытые вопросы (решить до/на соответствующем этапе)
+
+1. **Ladybug**: подтвердить конкретный проект/крейт и зрелость Rust-биндингов (M6). До этого GraphStore=SQL — требование графа уже закрыто.
+2. **HS-shim полнота**: точный список CS-вызовов mautrix-telegram/whatsapp — собрать логированием на M1 (референс bridgekit).
+3. **Backfill произвольного периода** через mautrix по старым комнатам: per-connector возможности (admin-API vs importer fallback) — зафиксировать в driver.yaml на M5.
+4. **Multi-project чат**: денормализованный `messages.project_id` заполняется только при единственной привязке; при нескольких — JOIN. Решить, нужен ли материализованный `message_projects` на 10M+ (M4, по бенчмарку).
+5. **Партиционирование PG** по `origin_server_ts` — включать при >10M (M5+).
+
+---
+
+## 22. Референсы (изученные, не форкаемые)
+
+- **mautrix-go/bridgev2, mautrix-telegram/whatsapp** — нормализация, backfill, FloodWait, appservice-протокол.
+- **ConnectChats selfhost/bridgekit** — паттерн HS-shim для мостов без homeserver.
+- **Synapse / Dendrite** — events/event_json, origin vs received ts, state-таблицы, media-hash дедуп.
+- **Chatwoot** — иерархия inbox→conversation→message, source_id, attachments.
+- **msgvault** — date_sent/received, disk_path+sha256, MCP-поверхность архива.
+- **Telegram-Archive / tg-archive** — push+cron инкремент, soft-delete, offset-пагинация.
+- **DiscordChatExporter** — embeds/reactions/mentions таблицы, rate-limits.
+- **claude-matrix-bridge (session-scanner/replay)** — формат разбора JSONL для bulk-импортёра.
+- **telegram-mcp / mcp-telegram** — эталон read-only toolset, coverage, sweep-чекпоинты.
+
+---
+
+*Конец ТЗ v1.0. Следующий артефакт: скелет репозитория M1 (Cargo workspace, common-миграции из §7, axum-sink с ingest и txn-дедупом) — генерируется по команде.*

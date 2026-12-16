@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "rust-analyzer": {
+      "command": "/home/newuser/.local/share/devstack/cargo/bin/rust-analyzer-mcp"
+    },
+    "docs-rs": {
+      "command": "/home/newuser/.local/share/devstack/cargo/bin/docs-rs-mcp"
+    }
+  }
+}
