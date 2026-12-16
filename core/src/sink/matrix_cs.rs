@@ -4,14 +4,16 @@
 //! homeservers call that endpoint on appservices, while this sink is the
 //! homeserver in the connector relationship.
 
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{DefaultBodyLimit, OriginalUri, Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::put;
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use regex::Regex;
 use serde::Deserialize;
@@ -21,12 +23,19 @@ use sha2::{Digest, Sha256};
 use crate::config::AppConfig;
 use crate::db::DbPool;
 use crate::ingest::{HookDispatcher, IngestError, Ingestor, NoopHookDispatcher, NormalizedEvent};
-use crate::repo::{Appservice, Repository, SendTxn, Source};
+use crate::repo::{Appservice, Chat, FileRecord, Participant, Repository, SendTxn, Source};
+
+const MAX_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
+const SUPPORTED_VERSIONS: &[&str] = &[
+    "r0.0.1", "r0.1.0", "r0.2.0", "r0.3.0", "r0.4.0", "r0.5.0", "r0.6.0", "r0.6.1", "v1.1", "v1.2",
+    "v1.3", "v1.4", "v1.5", "v1.6", "v1.7", "v1.8", "v1.9", "v1.10", "v1.11",
+];
 
 #[derive(Clone)]
 struct AppState<H> {
     pool: Arc<DbPool>,
     server_name: String,
+    files_dir: PathBuf,
     hooks: H,
 }
 
@@ -42,12 +51,39 @@ pub fn router_with_hooks<H>(pool: Arc<DbPool>, server_name: impl Into<String>, h
 where
     H: HookDispatcher + Clone + 'static,
 {
+    router_with_hooks_and_files_dir(pool, server_name, PathBuf::from("data/files"), hooks)
+}
+
+/// Build the combined Matrix CS sink and minimal homeserver shim using an
+/// explicit local media CAS root.
+pub fn router_with_files_dir(
+    pool: Arc<DbPool>,
+    server_name: impl Into<String>,
+    files_dir: impl Into<PathBuf>,
+) -> Router {
+    router_with_hooks_and_files_dir(pool, server_name, files_dir, NoopHookDispatcher)
+}
+
+/// Hook-enabled variant of [`router_with_files_dir`].
+pub fn router_with_hooks_and_files_dir<H>(
+    pool: Arc<DbPool>,
+    server_name: impl Into<String>,
+    files_dir: impl Into<PathBuf>,
+    hooks: H,
+) -> Router
+where
+    H: HookDispatcher + Clone + 'static,
+{
     let state = AppState {
         pool,
         server_name: server_name.into(),
+        files_dir: files_dir.into(),
         hooks,
     };
     Router::new()
+        .route("/_matrix/client/versions", get(versions))
+        .route("/_matrix/client/v3/register", post(register))
+        .route("/_matrix/client/v3/createRoom", post(create_room::<H>))
         .route(
             "/_matrix/client/v3/rooms/{room_id}/send/{event_type}/{txn_id}",
             put(send_event),
@@ -70,6 +106,32 @@ where
             "/_matrix/client/v3/rooms/{room_id}/state/{event_type}/",
             put(state_event_empty_key),
         )
+        .route(
+            "/_matrix/client/v3/profile/{user_id}",
+            get(get_profile::<H>).put(put_displayname::<H>),
+        )
+        .route(
+            "/_matrix/client/v3/profile/{user_id}/displayname",
+            get(get_displayname::<H>).put(put_displayname::<H>),
+        )
+        .route("/_matrix/client/v3/joined_rooms", get(joined_rooms::<H>))
+        .route("/_matrix/client/v3/sync", get(sync::<H>))
+        .route(
+            "/_matrix/client/v1/appservice/{appservice_id}/ping",
+            post(appservice_ping::<H>),
+        )
+        .route("/_matrix/media/v3/upload", post(upload_media::<H>))
+        .route("/_matrix/media/r0/upload", post(upload_media::<H>))
+        .route(
+            "/_matrix/media/v3/download/{server}/{media_id}",
+            get(download_media::<H>),
+        )
+        .route(
+            "/_matrix/media/r0/download/{server}/{media_id}",
+            get(download_media::<H>),
+        )
+        .fallback(unrecognized)
+        .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
         .with_state(state)
 }
 
@@ -207,6 +269,494 @@ where
     }
 }
 
+async fn versions() -> Json<Value> {
+    Json(json!({
+        "versions": SUPPORTED_VERSIONS,
+        "unstable_features": {}
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct RegisterQuery {
+    kind: Option<String>,
+    user_id: Option<String>,
+}
+
+async fn register<H>(
+    State(state): State<AppState<H>>,
+    Query(query): Query<RegisterQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response
+where
+    H: HookDispatcher + Clone + 'static,
+{
+    let auth = match authorize(&state, &headers, query.user_id.as_deref()).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    if query
+        .kind
+        .as_deref()
+        .is_some_and(|kind| kind != "appservice")
+    {
+        return matrix_error(
+            StatusCode::BAD_REQUEST,
+            "M_INVALID_PARAM",
+            "Only appservice registration is supported",
+        );
+    }
+    if !body.is_empty() && serde_json::from_slice::<Value>(&body).is_err() {
+        return matrix_error(
+            StatusCode::BAD_REQUEST,
+            "M_BAD_JSON",
+            "Request body must be valid JSON",
+        );
+    }
+    // The appservice token is the only credential this shim stores. Returning
+    // it as the fake client access token lets the bridge use the same registry
+    // authorization for subsequent CS API calls without storing another secret.
+    (
+        StatusCode::OK,
+        Json(json!({
+            "user_id": auth.user_id,
+            "access_token": auth.access_token,
+            "home_server": state.server_name,
+            "device_id": format!("SEMEMORY{}", crate::new_ulid()),
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct CreateRoomBody {
+    name: Option<String>,
+    topic: Option<String>,
+    room_alias_name: Option<String>,
+}
+
+async fn create_room<H>(
+    State(state): State<AppState<H>>,
+    Query(query): Query<SendQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response
+where
+    H: HookDispatcher + Clone + 'static,
+{
+    let auth = match authorize(&state, &headers, query.user_id.as_deref()).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let request: CreateRoomBody = if body.is_empty() {
+        CreateRoomBody::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(request) => request,
+            Err(_) => {
+                return matrix_error(
+                    StatusCode::BAD_REQUEST,
+                    "M_BAD_JSON",
+                    "Request body must be valid JSON",
+                );
+            }
+        }
+    };
+    let room_id = format!("!{}:{}", crate::new_ulid(), state.server_name);
+    let now = chrono::Utc::now().to_rfc3339();
+    let metadata = request
+        .room_alias_name
+        .as_deref()
+        .map(|alias| json!({"room_alias_name": alias}).to_string());
+    let chat = Chat {
+        chat_id: room_id.clone(),
+        source_id: auth.appservice.source_id,
+        external_id: Some(room_id.clone()),
+        chat_type: "room".to_owned(),
+        title: request.name,
+        topic: request.topic,
+        avatar_sha256: None,
+        is_archived: false,
+        last_activity_ts: None,
+        backfill_cursor: None,
+        metadata,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    match Repository::new(&state.pool).upsert_chat(&chat).await {
+        Ok(()) => (StatusCode::OK, Json(json!({"room_id": room_id}))).into_response(),
+        Err(_) => internal_error(),
+    }
+}
+
+async fn joined_rooms<H>(
+    State(state): State<AppState<H>>,
+    Query(query): Query<SendQuery>,
+    headers: HeaderMap,
+) -> Response
+where
+    H: HookDispatcher + Clone + 'static,
+{
+    let auth = match authorize(&state, &headers, query.user_id.as_deref()).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    match Repository::new(&state.pool)
+        .list_chats_by_source(&auth.appservice.source_id)
+        .await
+    {
+        Ok(chats) => (
+            StatusCode::OK,
+            Json(json!({"joined_rooms": chats.into_iter().map(|chat| chat.chat_id).collect::<Vec<_>>()})),
+        )
+            .into_response(),
+        Err(_) => internal_error(),
+    }
+}
+
+async fn sync<H>(
+    State(state): State<AppState<H>>,
+    Query(query): Query<SendQuery>,
+    headers: HeaderMap,
+) -> Response
+where
+    H: HookDispatcher + Clone + 'static,
+{
+    if let Err(response) = authorize(&state, &headers, query.user_id.as_deref()).await {
+        return response;
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "next_batch": format!("s_{}", crate::new_ulid()),
+            "rooms": {"join": {}}
+        })),
+    )
+        .into_response()
+}
+
+async fn appservice_ping<H>(
+    State(state): State<AppState<H>>,
+    AxumPath(appservice_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response
+where
+    H: HookDispatcher + Clone + 'static,
+{
+    let auth = match authorize(&state, &headers, None).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    if auth.appservice.appservice_id != appservice_id {
+        return matrix_error(
+            StatusCode::FORBIDDEN,
+            "M_FORBIDDEN",
+            "Appservice ID does not match the access token",
+        );
+    }
+    (StatusCode::OK, Json(json!({"duration_ms": 0}))).into_response()
+}
+
+async fn get_profile<H>(
+    State(state): State<AppState<H>>,
+    AxumPath(user_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response
+where
+    H: HookDispatcher + Clone + 'static,
+{
+    profile_response(state, user_id, headers).await
+}
+
+async fn get_displayname<H>(
+    State(state): State<AppState<H>>,
+    AxumPath(user_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response
+where
+    H: HookDispatcher + Clone + 'static,
+{
+    profile_response(state, user_id, headers).await
+}
+
+async fn profile_response<H>(state: AppState<H>, user_id: String, headers: HeaderMap) -> Response
+where
+    H: HookDispatcher + Clone + 'static,
+{
+    let auth = match authorize_profile_user(&state, &headers, &user_id).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    match Repository::new(&state.pool)
+        .get_participant(&auth.appservice.source_id, &user_id)
+        .await
+    {
+        Ok(Some(participant)) => {
+            let mut response = serde_json::Map::new();
+            if let Some(displayname) = participant.display_name {
+                response.insert("displayname".into(), json!(displayname));
+            }
+            (StatusCode::OK, Json(Value::Object(response))).into_response()
+        }
+        Ok(None) => (StatusCode::OK, Json(json!({}))).into_response(),
+        Err(_) => internal_error(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct DisplaynameBody {
+    displayname: String,
+}
+
+async fn put_displayname<H>(
+    State(state): State<AppState<H>>,
+    AxumPath(user_id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response
+where
+    H: HookDispatcher + Clone + 'static,
+{
+    let auth = match authorize_profile_user(&state, &headers, &user_id).await {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let body: DisplaynameBody = match serde_json::from_slice(&body) {
+        Ok(body) => body,
+        Err(_) => {
+            return matrix_error(
+                StatusCode::BAD_REQUEST,
+                "M_BAD_JSON",
+                "displayname must be a JSON string",
+            );
+        }
+    };
+    let repository = Repository::new(&state.pool);
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut participant = match repository
+        .get_participant(&auth.appservice.source_id, &user_id)
+        .await
+    {
+        Ok(Some(participant)) => participant,
+        Ok(None) => Participant {
+            participant_id: user_id.clone(),
+            source_id: auth.appservice.source_id.clone(),
+            external_id: Some(user_id),
+            display_name: None,
+            username: None,
+            avatar_sha256: None,
+            is_bot: false,
+            metadata: None,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        Err(_) => return internal_error(),
+    };
+    participant.display_name = Some(body.displayname);
+    participant.updated_at = now;
+    match repository.upsert_participant(&participant).await {
+        Ok(()) => (StatusCode::OK, Json(json!({}))).into_response(),
+        Err(_) => internal_error(),
+    }
+}
+
+async fn authorize_profile_user<H>(
+    state: &AppState<H>,
+    headers: &HeaderMap,
+    user_id: &str,
+) -> Result<AuthorizedAppservice, Response> {
+    let auth = authorize(state, headers, None).await?;
+    let sender = format!(
+        "@{}:{}",
+        auth.appservice.sender_localpart, state.server_name
+    );
+    if user_id != sender && !is_in_users_namespace(&auth.appservice.namespaces, user_id) {
+        return Err(matrix_error(
+            StatusCode::FORBIDDEN,
+            "M_FORBIDDEN",
+            "user_id is outside this appservice's users namespace",
+        ));
+    }
+    Ok(auth)
+}
+
+#[derive(Debug, Deserialize)]
+struct UploadQuery {
+    user_id: Option<String>,
+    #[allow(dead_code)]
+    filename: Option<String>,
+}
+
+async fn upload_media<H>(
+    State(state): State<AppState<H>>,
+    Query(query): Query<UploadQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response
+where
+    H: HookDispatcher + Clone + 'static,
+{
+    if let Err(response) = authorize(&state, &headers, query.user_id.as_deref()).await {
+        return response;
+    }
+    let sha256 = hex::encode(Sha256::digest(&body));
+    let relative_path = cas_relative_path(&sha256);
+    let absolute_path = state.files_dir.join(&relative_path);
+    if let Some(parent) = absolute_path.parent()
+        && let Err(_) = fs::create_dir_all(parent)
+    {
+        return internal_error();
+    }
+    if !absolute_path.exists()
+        && let Err(_) = write_cas_atomically(&absolute_path, &sha256, &body)
+    {
+        return internal_error();
+    }
+
+    let mime_type = content_type(&headers);
+    let file = FileRecord {
+        sha256: sha256.clone(),
+        disk_path: relative_path.to_string_lossy().replace('\\', "/"),
+        thumb_path: None,
+        mime_type,
+        size_bytes: body.len() as i64,
+        width: None,
+        height: None,
+        duration_ms: None,
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    let mxc = format!("mxc://{}/{}", state.server_name, sha256);
+    let repository = Repository::new(&state.pool);
+    if repository.insert_file(&file).await.is_err()
+        || repository.upsert_media_map(&mxc, &sha256).await.is_err()
+    {
+        return internal_error();
+    }
+    (StatusCode::OK, Json(json!({"content_uri": mxc}))).into_response()
+}
+
+async fn download_media<H>(
+    State(state): State<AppState<H>>,
+    AxumPath((server, media_id)): AxumPath<(String, String)>,
+) -> Response
+where
+    H: HookDispatcher + Clone + 'static,
+{
+    if server != state.server_name || !is_sha256(&media_id) {
+        return media_not_found();
+    }
+    let mxc = format!("mxc://{server}/{media_id}");
+    let file = match Repository::new(&state.pool).get_media_file(&mxc).await {
+        Ok(Some(file)) => file,
+        Ok(None) => return media_not_found(),
+        Err(_) => return internal_error(),
+    };
+    let expected_path = cas_relative_path(&file.sha256);
+    if file.sha256 != media_id
+        || !is_sha256(&file.sha256)
+        || Path::new(&file.disk_path) != expected_path
+    {
+        return media_not_found();
+    }
+    let bytes = match fs::read(state.files_dir.join(expected_path)) {
+        Ok(bytes) => bytes,
+        Err(_) => return media_not_found(),
+    };
+    let mime = axum::http::HeaderValue::from_str(&file.mime_type)
+        .unwrap_or_else(|_| axum::http::HeaderValue::from_static("application/octet-stream"));
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, mime)],
+        bytes,
+    )
+        .into_response()
+}
+
+fn cas_relative_path(sha256: &str) -> PathBuf {
+    PathBuf::from(&sha256[0..2])
+        .join(&sha256[2..4])
+        .join(format!("{sha256}.bin"))
+}
+
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn content_type(headers: &HeaderMap) -> String {
+    headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(str::trim)
+        .filter(|value| {
+            !value.is_empty()
+                && value.contains('/')
+                && value.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'+' | b'.')
+                })
+        })
+        .unwrap_or("application/octet-stream")
+        .to_owned()
+}
+
+fn write_cas_atomically(final_path: &Path, sha256: &str, body: &[u8]) -> std::io::Result<()> {
+    let parent = final_path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("CAS path has no parent"))?;
+    let temp_path = parent.join(format!(".{sha256}.{}.tmp", crate::new_ulid()));
+    let write_result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        file.write_all(body)?;
+        file.sync_all()?;
+        if final_path.exists() {
+            fs::remove_file(&temp_path)?;
+        } else {
+            // Same-directory rename publishes the completed temporary file.
+            // A concurrent upload has the same SHA-256 and therefore identical
+            // bytes; replacing that path is safe and keeps one CAS object.
+            fs::rename(&temp_path, final_path)?;
+        }
+        Ok(())
+    })();
+    if write_result.is_err() && temp_path.exists() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    write_result
+}
+
+fn media_not_found() -> Response {
+    matrix_error(
+        StatusCode::NOT_FOUND,
+        "M_NOT_FOUND",
+        "Media not found in local CAS",
+    )
+}
+
+async fn unrecognized(method: Method, OriginalUri(uri): OriginalUri) -> Response {
+    let path_class = if uri.path().starts_with("/_matrix/") {
+        "/_matrix/*"
+    } else {
+        "/<unmatched>"
+    };
+    tracing::warn!(
+        plugin = %"core",
+        method = %method,
+        path = path_class,
+        "unrecognized Matrix API path"
+    );
+    matrix_error(
+        StatusCode::NOT_FOUND,
+        "M_UNRECOGNIZED",
+        "Unrecognized request",
+    )
+}
+
 fn parse_content(body: &[u8]) -> Result<Value, Response> {
     let content: Value = serde_json::from_slice(body).map_err(|_| {
         matrix_error(
@@ -228,6 +778,7 @@ fn parse_content(body: &[u8]) -> Result<Value, Response> {
 struct AuthorizedAppservice {
     appservice: Appservice,
     user_id: String,
+    access_token: String,
 }
 
 async fn authorize<H>(
@@ -242,6 +793,7 @@ async fn authorize<H>(
     let Some(token) = token else {
         return Err(unknown_token());
     };
+    let access_token = token.to_owned();
     let hash = hash_token(token);
     let appservice = Repository::new(&state.pool)
         .get_appservice_by_token_hash(&hash)
@@ -268,6 +820,7 @@ async fn authorize<H>(
     Ok(AuthorizedAppservice {
         appservice,
         user_id,
+        access_token,
     })
 }
 
@@ -542,5 +1095,52 @@ mod tests {
             assert_eq!(body["errcode"], expected_code);
             assert!(body["error"].is_string());
         }
+    }
+
+    #[test]
+    fn media_path_validation_content_type_and_atomic_publication() {
+        let sha = "0123456789abcdef".repeat(4);
+        assert!(is_sha256(&sha));
+        assert!(!is_sha256(&sha.to_uppercase()));
+        assert!(!is_sha256("../etc/passwd"));
+        assert_eq!(
+            cas_relative_path(&sha),
+            PathBuf::from("01/23").join(format!("{sha}.bin"))
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            "image/png".parse().unwrap(),
+        );
+        assert_eq!(content_type(&headers), "image/png");
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            "not a mime".parse().unwrap(),
+        );
+        assert_eq!(content_type(&headers), "application/octet-stream");
+        headers.remove(axum::http::header::CONTENT_TYPE);
+        assert_eq!(content_type(&headers), "application/octet-stream");
+
+        let root = std::env::temp_dir().join(format!(
+            "se-memory-cas-helper-{}",
+            crate::new_ulid().to_lowercase()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join(cas_relative_path(&sha));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        write_cas_atomically(&path, &sha, b"immutable test bytes").unwrap();
+        write_cas_atomically(&path, &sha, b"immutable test bytes").unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"immutable test bytes");
+    }
+
+    #[tokio::test]
+    async fn unknown_non_matrix_path_is_also_matrix_json_404() {
+        let response = unrecognized(
+            Method::GET,
+            OriginalUri("/not-matrix?token=hidden".parse().unwrap()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 }

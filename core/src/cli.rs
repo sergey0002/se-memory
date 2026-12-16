@@ -155,7 +155,11 @@ fn serve(config_path: &std::path::Path) -> i32 {
             return 1;
         }
     };
-    let app = crate::sink::matrix_cs::router(Arc::new(pool), config.server.server_name.clone());
+    let app = crate::sink::matrix_cs::router_with_files_dir(
+        Arc::new(pool),
+        config.server.server_name.clone(),
+        config.files_dir.clone(),
+    );
 
     tracing::info!(
         plugin = %"core",

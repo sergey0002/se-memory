@@ -251,6 +251,14 @@ pub struct FileRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaFile {
+    pub sha256: String,
+    pub disk_path: String,
+    pub mime_type: String,
+    pub size_bytes: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attachment {
     pub attachment_id: String,
     pub event_id: String,
@@ -430,6 +438,81 @@ impl<'a> Repository<'a> {
         Ok(())
     }
 
+    /// Fetch a participant by its source-local Matrix user ID.
+    pub async fn get_participant(
+        &self,
+        source_id: &str,
+        external_id: &str,
+    ) -> Result<Option<Participant>, RepoError> {
+        let sql = format!(
+            "SELECT participant_id, source_id, external_id, display_name, username, avatar_sha256, is_bot, metadata, created_at, updated_at FROM participants WHERE source_id = {} AND external_id = {}",
+            self.pool.dialect().placeholder(1),
+            self.pool.dialect().placeholder(2)
+        );
+        let row: Option<ParticipantRow> = match self.pool {
+            DbPool::Sqlite(pool) => {
+                sqlx::query_as(&sql)
+                    .bind(source_id)
+                    .bind(external_id)
+                    .fetch_optional(pool)
+                    .await?
+            }
+            DbPool::Postgres(pool) => {
+                sqlx::query_as(&sql)
+                    .bind(source_id)
+                    .bind(external_id)
+                    .fetch_optional(pool)
+                    .await?
+            }
+            DbPool::MySql(pool) => {
+                sqlx::query_as(&sql)
+                    .bind(source_id)
+                    .bind(external_id)
+                    .fetch_optional(pool)
+                    .await?
+            }
+        };
+        Ok(row.map(
+            |(
+                participant_id,
+                source_id,
+                external_id,
+                display_name,
+                username,
+                avatar_sha256,
+                is_bot,
+                metadata,
+                created_at,
+                updated_at,
+            )| Participant {
+                participant_id,
+                source_id,
+                external_id,
+                display_name,
+                username,
+                avatar_sha256,
+                is_bot,
+                metadata,
+                created_at,
+                updated_at,
+            },
+        ))
+    }
+
+    /// Return all chats owned by an appservice source.
+    pub async fn list_chats_by_source(&self, source_id: &str) -> Result<Vec<Chat>, RepoError> {
+        let sql = format!(
+            "SELECT chat_id, source_id, external_id, chat_type, title, topic, avatar_sha256, is_archived, last_activity_ts, backfill_cursor, metadata, created_at, updated_at FROM chats WHERE source_id = {} ORDER BY created_at, chat_id",
+            self.pool.dialect().placeholder(1)
+        );
+        let rows: Vec<ChatRow> = match self.pool {
+            DbPool::Sqlite(pool) => sqlx::query_as(&sql).bind(source_id).fetch_all(pool).await?,
+            DbPool::Postgres(pool) => sqlx::query_as(&sql).bind(source_id).fetch_all(pool).await?,
+            DbPool::MySql(pool) => sqlx::query_as(&sql).bind(source_id).fetch_all(pool).await?,
+        };
+        Ok(rows.into_iter().map(chat_from_tuple).collect())
+    }
+
     /// Insert the event and its read-side message projection atomically.
     /// Returns false for a repeated event ID and leaves the existing projection
     /// untouched.
@@ -505,6 +588,40 @@ impl<'a> Repository<'a> {
                 &file.created_at
             ]
         ))
+    }
+
+    /// Map an MXC URI to a stored CAS file; mxc is unique and sha256 is FK
+    /// checked by the schema.
+    pub async fn upsert_media_map(&self, mxc: &str, sha256: &str) -> Result<(), RepoError> {
+        let dialect = self.pool.dialect();
+        let (_, conflict) = dialect.upsert_clause(&["mxc"], &["sha256"], false)?;
+        let sql = format!(
+            "INSERT INTO core_media_map (mxc, sha256) VALUES ({}, {}) {conflict}",
+            dialect.placeholder(1),
+            dialect.placeholder(2)
+        );
+        execute_bound!(self.pool, &sql, [mxc, sha256]);
+        Ok(())
+    }
+
+    pub async fn get_media_file(&self, mxc: &str) -> Result<Option<MediaFile>, RepoError> {
+        let sql = format!(
+            "SELECT f.sha256, f.disk_path, f.mime_type, f.size_bytes FROM core_media_map m JOIN files f ON f.sha256 = m.sha256 WHERE m.mxc = {}",
+            self.pool.dialect().placeholder(1)
+        );
+        let row: Option<(String, String, String, i64)> = match self.pool {
+            DbPool::Sqlite(pool) => sqlx::query_as(&sql).bind(mxc).fetch_optional(pool).await?,
+            DbPool::Postgres(pool) => sqlx::query_as(&sql).bind(mxc).fetch_optional(pool).await?,
+            DbPool::MySql(pool) => sqlx::query_as(&sql).bind(mxc).fetch_optional(pool).await?,
+        };
+        Ok(
+            row.map(|(sha256, disk_path, mime_type, size_bytes)| MediaFile {
+                sha256,
+                disk_path,
+                mime_type,
+                size_bytes,
+            }),
+        )
     }
 
     pub async fn insert_attachment(&self, attachment: &Attachment) -> Result<bool, RepoError> {
@@ -997,6 +1114,18 @@ type MessageRow = (
     Option<String>,
 );
 type SearchRow = (String, f64, Option<String>);
+type ParticipantRow = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    bool,
+    Option<String>,
+    String,
+    String,
+);
 
 fn chat_from_tuple(row: ChatRow) -> Chat {
     Chat {

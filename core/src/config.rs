@@ -157,6 +157,7 @@ pub struct AppConfig {
     pub logging: LoggingConfig,
     pub plugins_dir: String,
     pub connectors_dir: String,
+    pub files_dir: String,
 }
 
 impl Default for AppConfig {
@@ -171,6 +172,7 @@ impl Default for AppConfig {
             logging: LoggingConfig::default(),
             plugins_dir: "plugins".to_string(),
             connectors_dir: "matrix_connectors".to_string(),
+            files_dir: "data/files".to_string(),
         }
     }
 }
@@ -674,6 +676,7 @@ mod tests {
         assert_eq!(cfg.logging.keep_files, 7);
         assert_eq!(cfg.plugins_dir, "plugins");
         assert_eq!(cfg.connectors_dir, "matrix_connectors");
+        assert_eq!(cfg.files_dir, "data/files");
     }
 
     #[test]
@@ -717,6 +720,7 @@ logging:
   keep_files: 7
 plugins_dir: plugins
 connectors_dir: matrix_connectors
+files_dir: data/files
 "#;
         let cfg = AppConfig::load_from_str(yaml).expect("spec yaml must load");
         assert_eq!(cfg.server.server_name, "matrix.example.org");
@@ -725,6 +729,7 @@ connectors_dir: matrix_connectors
         assert_eq!(cfg.server.mcp_port, 18090);
         assert_eq!(cfg.db_driver(), Ok(DbDriver::Postgres));
         assert_eq!(cfg.ai.model, "qwen4-35b-a3b");
+        assert_eq!(cfg.files_dir, "data/files");
     }
 
     #[test]

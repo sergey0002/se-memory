@@ -1,6 +1,6 @@
 # Matrix CS ingest sink (задача 05, M1)
 
-**Обновлено:** 2026-12-16, ветка `feat/05-matrix-cs-ingest`.
+**Обновлено:** 2026-12-16, задача 06, ветка `feat/06-hs-shim`.
 Фактическое состояние; первоначальный контракт и границы — в
 `.doc/plan/se-memory/tasks/05-matrix-cs-ingest.md`.
 
@@ -19,6 +19,8 @@
   JSON `{errcode,error}` и HTTP статусы 400/401/403/500 соответственно.
 - `PUT /_matrix/app/v1/transactions/{txnId}` намеренно не смонтирован
   (неизвестный маршрут возвращает 404).
+- Тот же router монтирует HS-shim и media CAS; полный перечень и честный статус
+  live bridge gate — в [hs-shim.md](hs-shim.md).
 
 ## Authorization and registry
 
@@ -65,15 +67,12 @@ mapping, отсутствие plaintext токенов, совместный rol
 В `core/tests/ingest.rs` env-gated smoke для PG/MySQL дополнительно выполняет
 `ingest_send` (повтор txnId).
 
-Проверено: `cargo test` — **158** тестов; `cargo test --no-default-features` —
-**157**; `cargo fmt --check` и `cargo clippy --all-targets -- -D warnings`
-успешны. LLVM coverage (все project source `core/src` + `src/main.rs`,
-inline test-код включён): **89.12% строк**, 89.70% регионов, 92.20% функций;
-`matrix_cs.rs` — **93.00% строк**.
-Непокрытое в основном связано с
-PostgreSQL/MySQL send-txn ветками (env-gated БД не заданы), ошибками ОС при
-чтении/сканировании connector каталогов и ошибками HTTP bind/signal glue.
+Проверено после задачи 06: `cargo test` — **162** теста; `cargo test
+--no-default-features` — **161**; `cargo fmt --check` и
+`cargo clippy --all-targets -- -D warnings` успешны. LLVM coverage по
+`core/src/*.rs` + `src/main.rs` — **89.72% строк**; `matrix_cs.rs` — **94.75%**
+строк. Методика, регионы/функции и причины остатка — [hs-shim.md](hs-shim.md).
 
-Не реализованы: остальные HS-shim endpoints (versions/register/createRoom,
-profile, joined_rooms/sync, media и appservice ping — задача 06), outbound
-HS→AS transactions, E2EE и backfill (задача 21).
+Не реализованы: outbound HS→AS transactions, federation, E2EE/keys, настоящие
+sync и backfill (задача 21). Реальные вызовы mautrix не проверены — фаза A
+задачи 06 ожидает стенд задачи 07.
