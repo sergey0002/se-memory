@@ -8,7 +8,7 @@ use se_memory_core::config::AppConfig;
 use se_memory_core::db::{self, DbPool};
 use se_memory_core::new_ulid;
 use se_memory_core::repo::{Appservice, Repository, Source};
-use se_memory_core::sink::matrix_cs::{load_and_register, router};
+use se_memory_core::sink::matrix_cs::{RegistryError, load_and_register, router};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -146,6 +146,22 @@ async fn cs_api_auth_send_idempotency_state_and_r0_alias() {
         .unwrap();
     assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
     assert_eq!(response_json(forbidden).await["errcode"], "M_FORBIDDEN");
+
+    let duplicate_user_id = app
+        .clone()
+        .oneshot(
+            Request::put("/_matrix/client/v3/rooms/!room:localhost/send/m.room.message/dup-query?user_id=@alice:localhost&user_id=@alice:localhost")
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .body(Body::from(r#"{"msgtype":"m.text","body":"hello"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(duplicate_user_id.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response_json(duplicate_user_id).await["errcode"],
+        "M_INVALID_PARAM"
+    );
 
     let transactions_endpoint = app
         .clone()
@@ -464,7 +480,7 @@ namespaces:
     .unwrap();
     std::fs::write(
         connector_dir.join("manifest.yaml"),
-        "id: manifest-source-id\n",
+        "id: ignored-manifest-id\nsource_id: manifest-source-id\n",
     )
     .unwrap();
     let fallback_dir = dir.join("connectors").join("fallback");
@@ -541,6 +557,193 @@ namespaces:
     );
     assert_eq!(count(&pool, "core_appservices").await, 2);
     assert_eq!(count(&pool, "sources").await, 2);
+    drop(pool);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+fn write_registration(
+    connectors_dir: &Path,
+    connector: &str,
+    id: &str,
+    token: &str,
+    sender_localpart: &str,
+) -> PathBuf {
+    let dir = connectors_dir.join(connector);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("registration.yaml"),
+        format!(
+            "id: {id}\nas_token: {token}\nsender_localpart: {sender_localpart}\nnamespaces:\n  users:\n    - exclusive: true\n      regex: \"@{sender_localpart}_.*:localhost\"\n"
+        ),
+    )
+    .unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn rescan_rotates_as_token_hash() {
+    let dir = test_dir("rotate-token");
+    let connections = dir.join("connectors");
+    let pool = setup_pool(&dir).await;
+    write_registration(&connections, "bridge", "bridge-as", "old-token", "bridge");
+    assert_eq!(load_and_register(&pool, &connections).await.unwrap(), 1);
+    let repository = Repository::new(&pool);
+    assert!(
+        repository
+            .get_appservice_by_token_hash(&token_hash("old-token"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    write_registration(&connections, "bridge", "bridge-as", "new-token", "bridge");
+    assert_eq!(load_and_register(&pool, &connections).await.unwrap(), 1);
+    assert!(
+        repository
+            .get_appservice_by_token_hash(&token_hash("old-token"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        repository
+            .get_appservice_by_token_hash(&token_hash("new-token"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(count(&pool, "core_appservices").await, 1);
+    drop(pool);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn rescan_removes_only_deleted_connector() {
+    let dir = test_dir("remove-connector");
+    let connections = dir.join("connectors");
+    let pool = setup_pool(&dir).await;
+    let first = write_registration(&connections, "first", "first-as", "first-token", "first");
+    write_registration(
+        &connections,
+        "second",
+        "second-as",
+        "second-token",
+        "second",
+    );
+    assert_eq!(load_and_register(&pool, &connections).await.unwrap(), 2);
+
+    std::fs::remove_dir_all(&first).unwrap();
+    assert_eq!(load_and_register(&pool, &connections).await.unwrap(), 1);
+    let repository = Repository::new(&pool);
+    assert!(
+        repository
+            .get_appservice_by_token_hash(&token_hash("first-token"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        repository
+            .get_appservice_by_token_hash(&token_hash("second-token"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(count(&pool, "core_appservices").await, 1);
+    drop(pool);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn missing_connectors_dir_clears_registry_and_rejects_old_token() {
+    let dir = test_dir("missing-connectors");
+    let connections = dir.join("connectors");
+    let pool = Arc::new(setup_pool(&dir).await);
+    write_registration(&connections, "bridge", "bridge-as", TOKEN, "bridge");
+    assert_eq!(load_and_register(&pool, &connections).await.unwrap(), 1);
+    {
+        let repository = Repository::new(&pool);
+        assert!(
+            repository
+                .get_appservice_by_token_hash(&token_hash(TOKEN))
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    std::fs::remove_dir_all(&connections).unwrap();
+    assert_eq!(load_and_register(&pool, &connections).await.unwrap(), 0);
+    {
+        let repository = Repository::new(&pool);
+        assert!(
+            repository
+                .get_appservice_by_token_hash(&token_hash(TOKEN))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    let app = router(pool.clone(), "localhost");
+    let response = app
+        .oneshot(
+            Request::put(
+                "/_matrix/client/v3/rooms/!room:localhost/send/m.room.message/after-remove",
+            )
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .body(Body::from(
+                r#"{"msgtype":"m.text","body":"must be rejected"}"#,
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(response_json(response).await["errcode"], "M_UNKNOWN_TOKEN");
+    drop(pool);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn invalid_second_registration_keeps_previous_registry_untouched() {
+    let dir = test_dir("atomic-registry");
+    let connections = dir.join("connectors");
+    let pool = setup_pool(&dir).await;
+    write_registration(&connections, "good", "good-as", "original-token", "good");
+    assert_eq!(load_and_register(&pool, &connections).await.unwrap(), 1);
+
+    // Stage a rotated valid registration first, then fail on a second
+    // registration. Validation happens before the transaction, so neither the
+    // original token removal nor the rotation should be visible.
+    write_registration(&connections, "good", "good-as", "staged-token", "good");
+    let broken = connections.join("zz-broken");
+    std::fs::create_dir_all(&broken).unwrap();
+    std::fs::write(
+        broken.join("registration.yaml"),
+        "id: broken-as\nas_token: broken-token\nsender_localpart: broken\nnamespaces:\n  users:\n    - exclusive: true\n      regex: \"[\"\n",
+    )
+    .unwrap();
+
+    let err = load_and_register(&pool, &connections).await.unwrap_err();
+    assert!(matches!(err, RegistryError::InvalidRegistration(_)));
+    let repository = Repository::new(&pool);
+    assert!(
+        repository
+            .get_appservice_by_token_hash(&token_hash("original-token"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        repository
+            .get_appservice_by_token_hash(&token_hash("staged-token"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(count(&pool, "core_appservices").await, 1);
+    assert_eq!(count(&pool, "sources").await, 1);
     drop(pool);
     std::fs::remove_dir_all(dir).ok();
 }

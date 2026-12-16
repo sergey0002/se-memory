@@ -1,6 +1,6 @@
 # Matrix CS ingest sink (задача 05, M1)
 
-**Обновлено:** 2026-12-16, задача 06, ветка `feat/06-hs-shim`.
+**Обновлено:** 2026-12-16, аудит задачи 05, ветка `fix/audit-05`.
 Фактическое состояние; первоначальный контракт и границы — в
 `.doc/plan/se-memory/tasks/05-matrix-cs-ingest.md`.
 
@@ -15,8 +15,10 @@
 - `PUT /_matrix/client/v3/rooms/{roomId}/state/{eventType}/{stateKey}`
   сохраняет state event; пустой state key поддержан каноническим путём
   `.../state/{eventType}` (без `/`) и вариантом с завершающим `/`.
-- Успех: `200 {"event_id":"…"}`. Ошибки авторизации, JSON и SQL имеют Matrix
-  JSON `{errcode,error}` и HTTP статусы 400/401/403/500 соответственно.
+- Успех: `200 {"event_id":"…"}`. Ошибки авторизации, JSON, некорректных
+  query-параметров (включая дублирующийся `user_id`) и SQL имеют Matrix JSON
+  `{errcode,error}` и HTTP статусы 400/401/403/500 соответственно; ошибка
+  извлечения query даёт `400 M_INVALID_PARAM`.
 - `PUT /_matrix/app/v1/transactions/{txnId}` намеренно не смонтирован
   (неизвестный маршрут возвращает 404).
 - Тот же router монтирует HS-shim и media CAS; полный перечень и честный статус
@@ -35,11 +37,18 @@
   в namespaces, но само по себе не меняет правило сопоставления.
 - На старте `serve` сканирует непосредственные каталоги
   `connectors_dir/*/registration.yaml`. Рядом читается `manifest.yaml`, source
-  ID берётся из `source_id`, затем из `id`, иначе `matrix:<appservice id>`.
-  Перед регистрацией старая таблица `core_appservices` очищается, поэтому
-  ротация as_token и удалённые коннекторы не оставляют валидных старых hash.
-  Для каждого connector upsert-ятся source и appservice registry записи.
-  Отсутствующий connectors-каталог означает пустой реестр.
+  ID берётся из `source_id` (приоритет), затем из `id`, иначе
+  `matrix:<appservice id>`.
+- Все регистрации и manifest-файлы сначала читаются и валидируются в
+  промежуточные структуры; только затем в одной транзакции backend-а
+  выполняется замена реестра: `DELETE FROM core_appservices` и upsert всех
+  `sources` и `core_appservices`. Ошибка чтения или валидации любой регистрации
+  (например, второй по порядку) оставляет прежний реестр нетронутым. Успешный
+  rescan атомарно убирает старые token hash, поэтому ротация as_token и
+  удалённые коннекторы не оставляют валидных старых hash.
+- Отсутствующий connectors-каталог трактуется как пустой список регистраций:
+  та же транзакция очищает `core_appservices` и возвращает `Ok(0)`, поэтому
+  старые Bearer-токены перестают проходить авторизацию (`401 M_UNKNOWN_TOKEN`).
 
 ## Idempotency and transaction semantics
 
@@ -63,17 +72,21 @@
 `core/tests/cs_ingest.rs` проверяет авторизацию, namespaces, дефолтного sender
 вне namespace, send/state (канонический пустой state_key)/r0 маршруты,
 timestamp и полный message body, повтор txn ID, новый txn ID с тем же content,
-отсутствие `/transactions`, registry scan с очисткой старых записей, manifest
-mapping, отсутствие plaintext токенов, совместный rollback send key и ingest
-через pre-commit hook, а также HTTP-инъекцию `HookDispatcher` с `500` и откатом.
+отсутствие `/transactions`, registry scan с очисткой старых записей, приоритет
+`manifest.source_id` над `id`, ротацию `as_token` (старый hash удалён, новый
+работает), удаление одного коннектора из нескольких, удаление/отсутствие
+`connectors_dir` (реестр очищен, HTTP send со старым Bearer → `401`), сохранение
+прежнего реестра при ошибке во второй регистрации, `400 M_INVALID_PARAM` JSON на
+дублирующийся `user_id`, отсутствие plaintext токенов, совместный rollback send
+key и ingest через pre-commit hook, а также HTTP-инъекцию `HookDispatcher` с
+`500` и откатом.
 В `core/tests/ingest.rs` env-gated smoke для PG/MySQL дополнительно выполняет
 `ingest_send` (повтор txnId).
 
-Проверено после задачи 06: `cargo test` — **162** теста; `cargo test
---no-default-features` — **161**; `cargo fmt --check` и
-`cargo clippy --all-targets -- -D warnings` успешны. LLVM coverage по
-`core/src/*.rs` + `src/main.rs` — **89.72% строк**; `matrix_cs.rs` — **94.75%**
-строк. Методика, регионы/функции и причины остатка — [hs-shim.md](hs-shim.md).
+Проверено после аудита задачи 05: `cargo test` — **187** тестов; `cargo test
+--no-default-features` — **186**; `cargo fmt --check` и
+`cargo clippy --all-targets -- -D warnings` успешны. Покрытие LLVM в рамках
+аудита не пересчитывалось; предыдущие цифры и методика — [hs-shim.md](hs-shim.md).
 
 Не реализованы: outbound HS→AS transactions, federation, E2EE/keys, настоящие
 sync и backfill (задача 21). Реальные вызовы mautrix не проверены — фаза A
