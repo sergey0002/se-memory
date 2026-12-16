@@ -86,8 +86,19 @@ pub fn run_cli(args: Vec<String>) -> i32 {
 /// DB drivers, HTTP routers and plugins attach here in later tasks
 /// (see [`crate::bootstrap`]).
 fn serve(config_path: &std::path::Path) -> i32 {
-    let config = match AppConfig::load_from_path(config_path) {
+    // Read YAML first, then let bootstrap validate the whole config so
+    // validation errors have a single owner before any file side effects
+    // (logging is installed only after a valid config is in hand).
+    let config = match AppConfig::read_from_path_unvalidated(config_path) {
         Ok(config) => config,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return 1;
+        }
+    };
+
+    let info = match bootstrap(&config) {
+        Ok(info) => info,
         Err(err) => {
             eprintln!("error: {err}");
             return 1;
@@ -98,14 +109,6 @@ fn serve(config_path: &std::path::Path) -> i32 {
         eprintln!("error: {err}");
         return 1;
     }
-
-    let info = match bootstrap(&config) {
-        Ok(info) => info,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return 1;
-        }
-    };
 
     tracing::info!(
         plugin = %"core",

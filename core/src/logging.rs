@@ -12,6 +12,7 @@ use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tracing_subscriber::EnvFilter;
@@ -42,9 +43,15 @@ impl fmt::Display for LogInitError {
 
 impl std::error::Error for LogInitError {}
 
+/// Set once a global subscriber has been installed by [`init_logging`].
+static INITIALIZED: AtomicBool = AtomicBool::new(false);
+
 /// Install the global tracing subscriber writing to the configured file.
 /// Returns `Ok(true)` when this call installed the subscriber, `Ok(false)`
 /// when one was already installed (the existing configuration is kept).
+/// Repeats are short-circuited before creating a writer, so a second call
+/// with an unwritable path or another configuration has no side effects.
+/// The level is validated first, so an invalid level is always reported.
 /// Rotation limit is `rotate_mb` mebibytes; `rotate_mb == 0` disables
 /// rotation. `keep_files` is the number of rotated archives kept
 /// (`app.log.1` .. `app.log.<keep_files>`); `0` deletes rotated content.
@@ -52,6 +59,9 @@ pub fn init_logging(config: &LoggingConfig) -> Result<bool, LogInitError> {
     let level: tracing::Level = config.level.parse().map_err(|_| {
         LogInitError::InvalidLevel(ConfigError::InvalidLogLevel(config.level.clone()))
     })?;
+    if INITIALIZED.load(Ordering::Acquire) {
+        return Ok(false);
+    }
 
     let writer = RotatingMakeWriter::new(
         Path::new(&config.file),
@@ -69,8 +79,14 @@ pub fn init_logging(config: &LoggingConfig) -> Result<bool, LogInitError> {
         .with(layer.with_filter(filter))
         .try_init()
     {
-        Ok(()) => Ok(true),
-        Err(_) => Ok(false),
+        Ok(()) => {
+            INITIALIZED.store(true, Ordering::Release);
+            Ok(true)
+        }
+        Err(_) => {
+            INITIALIZED.store(true, Ordering::Release);
+            Ok(false)
+        }
     }
 }
 
@@ -81,16 +97,60 @@ fn archive_path(log_path: &Path, n: usize) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Remove rotated archives whose numeric suffix is greater than
+/// `keep_files` (`keep_files == 0` removes every archive). This trims
+/// stale `.N` files left over after `keep_files` is reduced, alongside
+/// the regular shift performed by [`rotate_files`]. Unrelated sibling
+/// files and non-numeric suffixes are ignored.
+fn remove_extra_archives(log_path: &Path, keep_files: usize) -> io::Result<()> {
+    let (Some(parent), Some(file_name)) = (log_path.parent(), log_path.file_name()) else {
+        return Ok(());
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let Some(file_name) = file_name.to_str() else {
+        return Ok(());
+    };
+    let prefix = format!("{file_name}.");
+    let entries = match std::fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(suffix) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if suffix.parse::<usize>().is_ok_and(|n| n > keep_files) {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 /// Shift rotated archives: `app.log` -> `app.log.1`, `app.log.1` ->
 /// `app.log.2`, ..., discarding anything beyond `keep_files` archives.
-/// With `keep_files == 0` the current log is deleted outright.
+/// Stale archives numbered above `keep_files` (e.g. after `keep_files`
+/// was lowered) are removed too. With `keep_files == 0` the current log
+/// and all rotated archives are deleted.
 pub fn rotate_files(log_path: &Path, keep_files: usize) -> io::Result<()> {
+    remove_extra_archives(log_path, keep_files)?;
     if keep_files == 0 {
-        match std::fs::remove_file(log_path) {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
-        }
+        return match std::fs::remove_file(log_path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        };
     }
     // Free the oldest slot first so rename targets never collide.
     let oldest = archive_path(log_path, keep_files);
@@ -429,27 +489,23 @@ mod tests {
     }
 
     #[test]
-    fn init_logging_reports_io_error_when_parent_is_a_file() {
-        let dir = test_dir("logio");
+    fn init_logging_lifecycle_io_error_then_install_once_and_short_circuit() {
+        // Only this test installs a valid global subscriber in the unit
+        // test binary; it first checks the IO-error path while no
+        // subscriber exists yet, then installs once and verifies repeats.
+        let dir = test_dir("lifecycle");
         let blocker = dir.join("blocker");
         std::fs::write(&blocker, "not a directory").unwrap();
-        let cfg = LoggingConfig {
-            file: blocker.join("app.log").display().to_string(),
+        let bad_path = LoggingConfig {
+            file: blocker.join("sub/app.log").display().to_string(),
             level: "info".to_string(),
             rotate_mb: 50,
             keep_files: 7,
         };
-        let err = init_logging(&cfg).unwrap_err();
+        let err = init_logging(&bad_path).unwrap_err();
         assert!(matches!(err, LogInitError::Io(_)), "got {err:?}");
         assert!(err.to_string().contains("failed to open log file"), "{err}");
-        std::fs::remove_dir_all(&dir).ok();
-    }
 
-    #[test]
-    fn init_logging_installs_once_and_reports_second_call() {
-        // Only this test installs a valid global subscriber in the unit
-        // test binary; later calls are expected to be no-ops.
-        let dir = test_dir("installonce");
         let cfg = LoggingConfig {
             file: dir.join("app.log").display().to_string(),
             level: "info".to_string(),
@@ -458,6 +514,28 @@ mod tests {
         };
         assert!(init_logging(&cfg).unwrap());
         assert!(!init_logging(&cfg).unwrap());
+
+        // Second call with an unwritable path returns Ok(false) before
+        // creating a writer or touching the filesystem.
+        let second = LoggingConfig {
+            file: blocker.join("never-created/app.log").display().to_string(),
+            level: "info".to_string(),
+            rotate_mb: 50,
+            keep_files: 7,
+        };
+        assert!(!init_logging(&second).unwrap());
+
+        // Level is validated before the idempotence short-circuit.
+        let bad_level = LoggingConfig {
+            file: dir.join("other.log").display().to_string(),
+            level: "loud".to_string(),
+            rotate_mb: 50,
+            keep_files: 7,
+        };
+        assert!(matches!(
+            init_logging(&bad_level).unwrap_err(),
+            LogInitError::InvalidLevel(_)
+        ));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -529,6 +607,216 @@ mod tests {
         drop(w);
         assert_eq!(read(&log), "recovered");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rotation_removes_stale_archives_above_reduced_keep() {
+        let dir = test_dir("stale");
+        let log = dir.join("app.log");
+        std::fs::write(&log, "current-over").unwrap();
+        std::fs::write(archive_path(&log, 1), "one").unwrap();
+        std::fs::write(archive_path(&log, 2), "two").unwrap();
+        std::fs::write(archive_path(&log, 3), "three").unwrap();
+        std::fs::write(archive_path(&log, 8), "eight").unwrap();
+        // Unrelated sibling names must be left untouched.
+        std::fs::write(dir.join("other.log"), "keep").unwrap();
+        std::fs::write(dir.join("app.log.bak"), "keep").unwrap();
+        std::fs::write(dir.join("app.log."), "keep").unwrap();
+        std::fs::write(dir.join("app.log.1x"), "keep").unwrap();
+        // All-digit suffix that overflows usize is ignored like non-numeric.
+        let overflow = dir.join("app.log.999999999999999999999999999999999999999");
+        std::fs::write(&overflow, "keep").unwrap();
+        assert!(rotate_if_needed(&log, 5, 2).unwrap());
+        assert_eq!(read(&archive_path(&log, 1)), "current-over");
+        assert_eq!(read(&archive_path(&log, 2)), "one");
+        assert!(!archive_path(&log, 3).exists());
+        assert!(!archive_path(&log, 8).exists());
+        assert_eq!(read(&dir.join("other.log")), "keep");
+        assert_eq!(read(&dir.join("app.log.bak")), "keep");
+        assert_eq!(read(&dir.join("app.log.")), "keep");
+        assert_eq!(read(&dir.join("app.log.1x")), "keep");
+        assert_eq!(read(&overflow), "keep");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn keep_zero_removes_existing_archives_too() {
+        let dir = test_dir("keep0stale");
+        let log = dir.join("app.log");
+        std::fs::write(&log, "current-over").unwrap();
+        std::fs::write(archive_path(&log, 1), "one").unwrap();
+        std::fs::write(archive_path(&log, 3), "three").unwrap();
+        assert!(rotate_if_needed(&log, 5, 0).unwrap());
+        assert!(!log.exists());
+        assert!(!archive_path(&log, 1).exists());
+        assert!(!archive_path(&log, 3).exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rotate_files_reports_non_directory_parent_error() {
+        let dir = test_dir("rotparentfile");
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "not a directory").unwrap();
+        let log = blocker.join("app.log");
+        assert!(rotate_files(&log, 2).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn remove_extra_archives_ignores_missing_parent_bare_name_and_unrelated_utf8() {
+        let dir = test_dir("rotmissingparent");
+        assert!(rotate_files(&dir.join("absent-dir/app.log"), 2).is_ok());
+        // Root path has neither parent nor file name -> early Ok.
+        assert!(remove_extra_archives(Path::new("/"), 0).is_ok());
+        // Bare relative log name exercises the empty-parent branch; use a
+        // unique prefix so scanning cwd cannot touch other files.
+        let bare = format!("se-memory-logging-bare-{}.log", std::process::id());
+        assert!(remove_extra_archives(Path::new(&bare), 2).is_ok());
+
+        // Non-UTF8 sibling file names are skipped.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let dir = test_dir("rotutf8");
+            let log = dir.join("app.log");
+            std::fs::write(&log, "x").unwrap();
+            let odd = std::ffi::OsString::from_vec(vec![0xff, 0xfe]);
+            std::fs::write(dir.join(odd), "keep").unwrap();
+            // Non-UTF8 log file name itself takes the early return.
+            let odd_log = dir.join(std::ffi::OsString::from_vec(vec![0xfa, 0xfb]));
+            assert!(remove_extra_archives(&odd_log, 0).is_ok());
+            rotate_files(&log, 0).unwrap();
+            assert!(!log.exists());
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
+    fn rotate_if_needed_propagates_metadata_error() {
+        let dir = test_dir("rotmetaerr");
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "not a directory").unwrap();
+        let log = blocker.join("app.log");
+        assert!(rotate_if_needed(&log, 10, 2).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    fn set_writable(dir: &Path, writable: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(dir).unwrap().permissions();
+        perms.set_mode(if writable { 0o755 } else { 0o555 });
+        std::fs::set_permissions(dir, perms).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotate_files_propagates_remove_and_rename_permission_errors() {
+        let dir = test_dir("rotperm");
+        let log = dir.join("app.log");
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "file").unwrap();
+
+        // keep_files == 0: removing the current log fails (line 157).
+        std::fs::write(&log, "over-limit").unwrap();
+        let sub = dir.join("ro0");
+        std::fs::create_dir_all(&sub).unwrap();
+        let ro_log = sub.join("app.log");
+        std::fs::write(&ro_log, "over-limit").unwrap();
+        set_writable(&sub, false);
+        let err = rotate_if_needed(&ro_log, 5, 0).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        set_writable(&sub, true);
+
+        // remove_extra_archives remove fails (line 138) for stale .3.
+        let sub = dir.join("roextra");
+        std::fs::create_dir_all(&sub).unwrap();
+        let sub_log = sub.join("app.log");
+        std::fs::write(archive_path(&sub_log, 3), "stale").unwrap();
+        set_writable(&sub, false);
+        let err = rotate_files(&sub_log, 2).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        set_writable(&sub, true);
+
+        // remove oldest archive fails (line 165) for .2 with keep 2.
+        let sub = dir.join("rooldest");
+        std::fs::create_dir_all(&sub).unwrap();
+        let sub_log = sub.join("app.log");
+        std::fs::write(archive_path(&sub_log, 2), "oldest").unwrap();
+        set_writable(&sub, false);
+        let err = rotate_files(&sub_log, 2).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        set_writable(&sub, true);
+
+        // rename archive shift fails (line 170).
+        let sub = dir.join("roshift");
+        std::fs::create_dir_all(&sub).unwrap();
+        let sub_log = sub.join("app.log");
+        std::fs::write(archive_path(&sub_log, 1), "one").unwrap();
+        set_writable(&sub, false);
+        let err = rotate_files(&sub_log, 2).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        set_writable(&sub, true);
+
+        // rename current log fails (line 174).
+        let sub = dir.join("rocurrent");
+        std::fs::create_dir_all(&sub).unwrap();
+        let sub_log = sub.join("app.log");
+        std::fs::write(&sub_log, "current").unwrap();
+        set_writable(&sub, false);
+        let err = rotate_files(&sub_log, 2).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        set_writable(&sub, true);
+
+        // Writer rotation propagation (line 277) on a read-only dir.
+        let sub = dir.join("rowriter");
+        std::fs::create_dir_all(&sub).unwrap();
+        let writer_log = sub.join("app.log");
+        let make = RotatingMakeWriter::new(&writer_log, 5, 2).unwrap();
+        let mut w = make.make_writer();
+        w.write_all(b"12345").unwrap();
+        set_writable(&sub, false);
+        let err = w.write_all(b"123456").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        set_writable(&sub, true);
+        drop(w);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn writer_reopen_error_is_propagated() {
+        let dir = test_dir("wreopenerr");
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "not a directory").unwrap();
+        let log = dir.join("app.log");
+        let make = RotatingMakeWriter::new(&log, 100, 2).unwrap();
+        let mut w = make.make_writer();
+        {
+            let mut state = make.state.lock().unwrap();
+            state.file = None;
+            state.path = blocker.join("sub/app.log");
+        }
+        let err = w.write_all(b"x").unwrap_err();
+        assert_ne!(err.kind(), io::ErrorKind::Other);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn writer_propagates_write_error_on_full_device() {
+        let full = Path::new("/dev/full");
+        let make = RotatingMakeWriter::new(full, 100, 2).unwrap();
+        let mut w = make.make_writer();
+        let err = w.write_all(b"x").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+    }
+
+    #[test]
+    fn open_new_rejects_empty_and_directory_paths_without_creating_parent() {
+        assert!(RotatingState::open_new(Path::new("")).is_err());
+        assert!(RotatingState::open_new(Path::new(".")).is_err());
     }
 
     #[test]

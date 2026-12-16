@@ -198,8 +198,7 @@ impl Default for ServerConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DbConfig {
     pub driver: String,
     pub sqlite: SqliteConfig,
@@ -213,14 +212,66 @@ impl Default for DbConfig {
             driver: "sqlite".to_string(),
             sqlite: SqliteConfig::default(),
             postgres: Some(DbUrlConfig {
-                url_env: "PG_URL".to_string(),
-                pool: 5,
+                url_env: default_pg_url(),
+                pool: DEFAULT_DB_POOL,
             }),
             mysql: Some(DbUrlConfig {
-                url_env: "MY_URL".to_string(),
-                pool: 5,
+                url_env: default_my_url(),
+                pool: DEFAULT_DB_POOL,
             }),
         }
+    }
+}
+
+/// Raw shape of an optional `db.postgres` / `db.mysql` section: keeps
+/// missing fields distinguishable so each dialect can fill in its own
+/// defaults (`PG_URL` for postgres, `MY_URL` for mysql).
+#[derive(Debug, Default, serde::Deserialize)]
+struct PartialDbUrlConfig {
+    url_env: Option<String>,
+    pool: Option<u32>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(default)]
+struct RawDbConfig {
+    driver: String,
+    sqlite: SqliteConfig,
+    postgres: Option<PartialDbUrlConfig>,
+    mysql: Option<PartialDbUrlConfig>,
+}
+
+impl Default for RawDbConfig {
+    fn default() -> Self {
+        RawDbConfig {
+            driver: "sqlite".to_string(),
+            sqlite: SqliteConfig::default(),
+            // `Some(empty)` means "section absent": defaults apply. An
+            // explicit `postgres: null` stays `None` (see `db_url` fallback).
+            postgres: Some(PartialDbUrlConfig::default()),
+            mysql: Some(PartialDbUrlConfig::default()),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for DbConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = <RawDbConfig as serde::Deserialize>::deserialize(deserializer)?;
+        Ok(DbConfig {
+            driver: raw.driver,
+            sqlite: raw.sqlite,
+            postgres: raw.postgres.map(|p| DbUrlConfig {
+                url_env: p.url_env.unwrap_or_else(default_pg_url),
+                pool: p.pool.unwrap_or(DEFAULT_DB_POOL),
+            }),
+            mysql: raw.mysql.map(|p| DbUrlConfig {
+                url_env: p.url_env.unwrap_or_else(default_my_url),
+                pool: p.pool.unwrap_or(DEFAULT_DB_POOL),
+            }),
+        })
     }
 }
 
@@ -242,23 +293,24 @@ impl Default for SqliteConfig {
     }
 }
 
+const DEFAULT_DB_POOL: u32 = 5;
+
+fn default_pg_url() -> String {
+    "PG_URL".to_string()
+}
+
+fn default_my_url() -> String {
+    "MY_URL".to_string()
+}
+
 /// Postgres/MySQL connection settings: the URL itself comes from the
 /// environment variable named by `url_env` (fixed names `PG_URL`/`MY_URL`
-/// by default, audit C1).
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(default)]
+/// by default, audit C1). Defaults are dialect-specific and applied while
+/// deserializing [`DbConfig`] (a partial `db.mysql` section keeps `MY_URL`).
+#[derive(Debug, Clone, PartialEq)]
 pub struct DbUrlConfig {
     pub url_env: String,
     pub pool: u32,
-}
-
-impl Default for DbUrlConfig {
-    fn default() -> Self {
-        DbUrlConfig {
-            url_env: "PG_URL".to_string(),
-            pool: 5,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -411,30 +463,40 @@ pub fn resolve_secret(env_name: &str, lookup: EnvLookup<'_>) -> Option<String> {
 }
 
 impl AppConfig {
+    fn parse_yaml(text: &str) -> Result<AppConfig, ConfigError> {
+        serde_yaml::from_str(text).map_err(|e| ConfigError::Parse(e.to_string()))
+    }
+
     /// Parse YAML text and validate it. A missing/invalid document is an
     /// error, never a panic.
     pub fn load_from_str(text: &str) -> Result<AppConfig, ConfigError> {
-        let config: AppConfig =
-            serde_yaml::from_str(text).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        let config = AppConfig::parse_yaml(text)?;
         config.validate()?;
         Ok(config)
     }
 
     /// Read a config file from disk, parse YAML and validate it.
     pub fn load_from_path(path: &Path) -> Result<AppConfig, ConfigError> {
+        let config = AppConfig::read_from_path_unvalidated(path)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Read and parse YAML from disk without validating it yet; the caller
+    /// must run validation (used by `serve` so bootstrap owns validation
+    /// and reports config errors from one place).
+    pub(crate) fn read_from_path_unvalidated(path: &Path) -> Result<AppConfig, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
             path: path.display().to_string(),
             source,
         })?;
-        AppConfig::load_from_str(&text)
+        AppConfig::parse_yaml(&text)
     }
 
-    /// Startup validation (spec §17):
-    /// - `db.driver` ∈ sqlite|postgres|mysql
-    /// - all ports non-zero and pairwise distinct
-    /// - `server.bind` parses as an IP address
-    pub fn validate(&self) -> Result<(), ConfigError> {
-        self.db_driver()?;
+    /// Validate and return the parsed pieces needed at startup. Preserves
+    /// the validation order: driver, non-zero ports, duplicate ports, bind.
+    pub(crate) fn validate_and_parse(&self) -> Result<(DbDriver, IpAddr), ConfigError> {
+        let driver = self.db_driver()?;
 
         let ports = [
             ("server.appservice_port", self.server.appservice_port),
@@ -458,11 +520,20 @@ impl AppConfig {
             }
         }
 
-        if self.server.bind.parse::<IpAddr>().is_err() {
-            return Err(ConfigError::InvalidBind(self.server.bind.clone()));
-        }
+        let bind = self
+            .server
+            .bind
+            .parse::<IpAddr>()
+            .map_err(|_| ConfigError::InvalidBind(self.server.bind.clone()))?;
+        Ok((driver, bind))
+    }
 
-        Ok(())
+    /// Startup validation (spec §17):
+    /// - `db.driver` ∈ sqlite|postgres|mysql
+    /// - all ports non-zero and pairwise distinct
+    /// - `server.bind` parses as an IP address
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        self.validate_and_parse().map(|_| ())
     }
 
     /// Parsed `db.driver` value.
@@ -497,13 +568,13 @@ impl AppConfig {
                 .postgres
                 .as_ref()
                 .map(|c| c.url_env.clone())
-                .unwrap_or_else(|| "PG_URL".to_string()),
+                .unwrap_or_else(default_pg_url),
             DbDriver::Mysql => self
                 .db
                 .mysql
                 .as_ref()
                 .map(|c| c.url_env.clone())
-                .unwrap_or_else(|| "MY_URL".to_string()),
+                .unwrap_or_else(default_my_url),
         };
         match resolve_secret(&url_env, lookup) {
             Some(value) => Ok(Some(value)),
@@ -730,6 +801,16 @@ connectors_dir: matrix_connectors
         let err = AppConfig::load_from_path(&path).unwrap_err();
         assert!(matches!(err, ConfigError::Io { .. }), "got {err:?}");
         assert!(err.to_string().contains("no-such-config.yaml"), "{err}");
+    }
+
+    #[test]
+    fn config_file_load_reports_validation_error_from_path() {
+        let dir = test_dir("badfrompath");
+        let path = dir.join("config.yaml");
+        std::fs::write(&path, "db: {driver: oracle}\n").expect("write config");
+        let err = AppConfig::load_from_path(&path).unwrap_err();
+        assert!(matches!(err, ConfigError::InvalidDriver(_)), "got {err:?}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1066,6 +1147,8 @@ connectors_dir: matrix_connectors
         for yaml in [
             "server: {api_port: not-a-number}\n",
             "modules: {kv: maybe}\n",
+            "db: 42\n",
+            "db: {postgres: [1, 2]}\n",
             "- just\n- a\n- list\n",
         ] {
             let err = AppConfig::load_from_str(yaml).unwrap_err();
@@ -1150,6 +1233,57 @@ connectors_dir: matrix_connectors
         let cfg = AppConfig::load_from_str("logging: {level: loud}\n").expect("loads");
         assert_eq!(cfg.logging.level, "loud");
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn partial_mysql_section_keeps_my_url_default() {
+        let cfg = AppConfig::load_from_str("db: {driver: mysql, mysql: {pool: 7}}\n")
+            .expect("partial mysql section loads");
+        let my = cfg.db.mysql.as_ref().expect("mysql section present");
+        assert_eq!(my.url_env, "MY_URL");
+        assert_eq!(my.pool, 7);
+        // The postgres section still has its own defaults.
+        let pg = cfg.db.postgres.as_ref().expect("postgres defaults present");
+        assert_eq!(pg.url_env, "PG_URL");
+        assert_eq!(pg.pool, 5);
+        let lookup = lookup_from(HashMap::from([("MY_URL", "mysql://partial")]));
+        assert_eq!(cfg.db_url(&lookup), Ok(Some("mysql://partial".to_string())));
+    }
+
+    #[test]
+    fn partial_postgres_section_keeps_pg_url_default() {
+        let cfg =
+            AppConfig::load_from_str("db: {driver: postgres, postgres: {url_env: CUSTOM_PG}}\n")
+                .expect("partial postgres section loads");
+        let pg = cfg.db.postgres.as_ref().expect("postgres section present");
+        assert_eq!(pg.url_env, "CUSTOM_PG");
+        assert_eq!(pg.pool, 5);
+        let my = cfg.db.mysql.as_ref().expect("mysql defaults present");
+        assert_eq!(my.url_env, "MY_URL");
+        assert_eq!(my.pool, 5);
+
+        let cfg = AppConfig::load_from_str("db: {driver: postgres, postgres: {pool: 9}}\n")
+            .expect("partial postgres section loads");
+        let pg = cfg.db.postgres.as_ref().expect("postgres section present");
+        assert_eq!(pg.url_env, "PG_URL");
+        assert_eq!(pg.pool, 9);
+    }
+
+    #[test]
+    fn partial_sections_keep_distinct_defaults_in_both_directions() {
+        let cfg = AppConfig::load_from_str("db: {mysql: {url_env: CUSTOM_MY}}\n")
+            .expect("partial mysql section loads");
+        let my = cfg.db.mysql.as_ref().expect("mysql section present");
+        assert_eq!(my.url_env, "CUSTOM_MY");
+        assert_eq!(my.pool, 5);
+        let pg = cfg.db.postgres.as_ref().expect("postgres defaults present");
+        assert_eq!(pg.url_env, "PG_URL");
+        assert_eq!(pg.pool, 5);
+
+        let cfg = AppConfig::load_from_str("db: {postgres: null, mysql: null}\n")
+            .expect("explicit null sections load");
+        assert_eq!(cfg.db.postgres, None);
+        assert_eq!(cfg.db.mysql, None);
     }
 
     #[test]

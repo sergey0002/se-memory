@@ -52,11 +52,11 @@ pub struct BootstrapInfo {
 /// Validate `config` and extract startup parameters. Pure: performs no I/O
 /// and opens no sockets or pools.
 pub fn bootstrap(config: &AppConfig) -> Result<BootstrapInfo, ConfigError> {
-    config.validate()?;
+    let (driver, bind) = config.validate_and_parse()?;
     Ok(BootstrapInfo {
-        driver: config.db_driver()?,
+        driver,
         compiled_modules: compiled_modules(),
-        bind: config.bind_ip()?,
+        bind,
         appservice_port: config.server.appservice_port,
         api_port: config.server.api_port,
         mcp_port: config.server.mcp_port,
@@ -174,9 +174,35 @@ connectors_dir: my_connectors
         assert!(compiled_modules().contains(&"mcp"));
     }
 
+    #[cfg(not(feature = "ai"))]
+    #[test]
+    fn compiled_modules_exclude_ai_when_feature_off() {
+        assert!(!compiled_modules().contains(&"ai"));
+    }
+
+    #[cfg(not(feature = "mcp"))]
+    #[test]
+    fn compiled_modules_exclude_mcp_when_feature_off() {
+        assert!(!compiled_modules().contains(&"mcp"));
+    }
+
     #[cfg(not(feature = "kv"))]
     #[test]
     fn compiled_modules_exclude_kv_when_feature_off() {
         assert!(!compiled_modules().contains(&"kv"));
+    }
+
+    #[cfg(feature = "kv")]
+    #[test]
+    fn compiled_modules_include_kv_when_feature_on() {
+        assert!(compiled_modules().contains(&"kv"));
+    }
+
+    #[cfg(all(feature = "ai", feature = "mcp"))]
+    #[test]
+    fn default_feature_set_compiles_ai_and_mcp_first() {
+        let modules = compiled_modules();
+        assert_eq!(modules.first(), Some(&"ai"));
+        assert_eq!(modules.get(1), Some(&"mcp"));
     }
 }

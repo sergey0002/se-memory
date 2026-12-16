@@ -177,9 +177,6 @@ fn serve_writes_startup_line_to_log_and_waits() {
     }
 
     let still_running = matches!(child.try_wait(), Ok(None));
-    let _ = child.kill();
-    let _ = child.wait();
-
     assert!(
         contents.contains("plugin=core"),
         "log must carry plugin=core field:\n{contents}"
@@ -188,7 +185,40 @@ fn serve_writes_startup_line_to_log_and_waits() {
         contents.contains("starting"),
         "log must contain startup line:\n{contents}"
     );
-    assert!(still_running, "serve must keep running until Ctrl-C/kill");
+    assert!(still_running, "serve must keep running until Ctrl-C");
+
+    // Graceful SIGINT exercises the shutdown path and lets the process
+    // exit 0 (also flushing coverage profiles in coverage runs).
+    let kill_status = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .expect("invoke kill -INT");
+    assert!(kill_status.success(), "kill -INT failed");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    assert_eq!(
+        status.and_then(|s| s.code()),
+        Some(0),
+        "serve exits 0 on Ctrl-C"
+    );
+    let final_log = std::fs::read_to_string(&log).unwrap_or(contents);
+    assert!(
+        final_log.contains("shutdown requested, stopping"),
+        "log must contain shutdown line:\n{final_log}"
+    );
     cleanup(&dir);
 }
 

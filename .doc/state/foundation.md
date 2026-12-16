@@ -28,8 +28,8 @@
 | `core/src/bootstrap.rs` | Bootstrap-шов (аудит B8): валидация конфига → `BootstrapInfo`. |
 | `tests/cli.rs` | Интеграционные тесты реального бинаря. |
 | `config.yaml` | Конфиг по §17, без секретов (только имена env-переменных). |
-| `core/migrations/{common,sqlite,postgres,mysql}/` | Каталоги созданы (`common` — общее ядро миграций, задача 02); в репозитории пустыми не хранятся (git пустые каталоги не берёт), наполнит задача 02. |
-| `data/`, `logs/`, `plugins/`, `matrix_connectors/` | Runtime-каталоги в рабочем дереве; содержимое в git не попадает (`.gitignore`), каталоги при необходимости создаёт код (лог — `create_dir_all` родителя). |
+| `core/migrations/{common,sqlite,postgres,mysql}/` | Каталоги созданы и хранятся в git через `.gitkeep` (`common` — общее ядро миграций, задача 02); содержимое наполнит задача 02. |
+| `data/`, `logs/`, `plugins/`, `matrix_connectors/` | Runtime-каталоги; в git хранятся только `.gitkeep` (`.gitignore` с negations), остальное содержимое не коммитится. Каталоги при необходимости создаёт код (лог — `create_dir_all` родителя). |
 
 Builtin-плагины по аудиту A1 будут жить модулями внутри `core`, а не
 отдельными крейтами — структура выше это уже предполагает.
@@ -73,8 +73,17 @@ Builtin-плагины по аудиту A1 будут жить модулями
   окружения; значения резолвятся lookup-closure (`config::env_lookup` в проде,
   фиктивная mapa в тестах — тесты процессное окружение не мутируют, кроме
   чтения заведомо отсутствующей переменной и `PATH`).
+- **Отклонение от формулировки задачи 01 «config + env overlay»**: отдельный
+  крейт `config` / общий env-overlay не подключён. Загрузка — `serde_yaml` в
+  типизированные структуры, окружение участвует только как значения секретов
+  через поля `*_env` и lookup (`resolve_secret`/`env_lookup`), без подмены
+  произвольных ключей конфига переменными окружения. Причина: §17 задаёт
+  секреты только как `*_env`, оверлей ключей на M0 не нужен; если понадобится
+  в следующих задачах — отдельное решение с явным списком ключей.
 - Имена URL-переменных зафиксированы (§17, аудит C1): **`PG_URL`**, **`MY_URL`**
-  (дефолты `db.postgres.url_env` / `db.mysql.url_env`). Прочие: `CHATSINK_MCP_TOKEN`
+  (дефолты `db.postgres.url_env` / `db.mysql.url_env`; дефолты раздельные —
+  частично заданная секция `db.mysql` без `url_env` получает `MY_URL`, а не
+  `PG_URL`, и наоборот). Прочие: `CHATSINK_MCP_TOKEN`
   (`server.mcp_bearer_env`), `CHATSINK_AI_KEY` (`ai.api_key_env`).
 - Дефолты из примера §17: bind `127.0.0.1`, порты 8080/8085/8090,
   sqlite `data/chatsink.db` wal pool 3, pg/my pool 5, AI
@@ -107,7 +116,9 @@ Builtin-плагины по аудиту A1 будут жить модулями
   записью, выбрасывающей файл за лимит (файл не режется посреди строки,
   одно событие больше лимита пишется целиком в свежий файл); архивы
   `app.log.1 … app.log.<keep_files>` (дефолт 7), старые за keep удаляются,
-  `keep_files=0` — ротированное содержимое удаляется, `rotate_mb=0` — ротации нет.
+  включая устаревшие номера выше текущего `keep_files` (например, после
+  уменьшения настройки), `keep_files=0` — ротированное содержимое и все
+  архивы удаляются, `rotate_mb=0` — ротации нет.
   Реализовано собственным `RotatingMakeWriter` (`core/src/logging.rs`):
   `tracing-appender` умеет только ротацию по времени, размера 50 МБ не даёт,
   поэтому крейт `tracing-appender` не подключён — отклонение от буквальной
@@ -117,9 +128,14 @@ Builtin-плагины по аудиту A1 будут жить модулями
 - Атрибуция плагинов — поле события: `tracing::info!(plugin = %name, …)`
   рендерится как `plugin=<name>` (`grep "plugin=ai_summarizer" logs/app.log`).
   Ядро пишет `plugin=core` явно (старт/остановка в `cli::serve`).
-- `init_logging` идемпотентна: повторный вызов возвращает `Ok(false)` и
-  сохраняет первую конфигурацию. Родительские каталоги лога создаются
-  автоматически; недоступный путь (напр. родитель — файл) → `LogInitError::Io`.
+- `init_logging` идемпотентна: повторный вызов проверяет флаг `INITIALIZED`
+  до создания writer и возвращает `Ok(false)` без побочных эффектов (даже на
+  недоступном пути второй конфигурации), сохраняя первую конфигурацию;
+  уровень `logging.level` валидируется до этой проверки, поэтому невалидный
+  уровень всегда даёт `LogInitError::InvalidLevel`. Если глобальный
+  подписчик уже установлен извне, `try_init` возвращает `Ok(false)`.
+  Родительские каталоги лога создаются автоматически; недоступный путь
+  (напр. родитель — файл) → `LogInitError::Io`.
 
 ## CLI-каркас
 
@@ -129,7 +145,7 @@ Builtin-плагины по аудиту A1 будут жить модулями
 
 | Подкоманда | Поведение сейчас |
 |---|---|
-| `serve [--config <path>]` (дефолт `config.yaml`) | Читает+валидирует конфиг, ставит лог, bootstrap, пишет стартовую строку `plugin=core … starting` (driver/bind/три порта), ждёт Ctrl-C, пишет `shutdown requested, stopping`, выход 0. Ошибки конфига/уровня лога — stderr-сообщение и код 1, без паники. |
+| `serve [--config <path>]` (дефолт `config.yaml`) | Читает YAML, bootstrap валидирует конфиг (единая точка ошибок до файловых побочных эффектов), ставит лог, пишет стартовую строку `plugin=core … starting` (driver/bind/три порта), ждёт Ctrl-C, пишет `shutdown requested, stopping`, выход 0. Ошибки чтения/валидации конфига/уровня лога — stderr-сообщение и код 1, без паники. |
 | `install-plugin <path>` | Заглушка: `<path>: not implemented`, код 2 (реализация — задача 09). |
 | `backfill` | Заглушка: `not implemented`, код 2 (задача 21). |
 | `import` | Заглушка: `not implemented`, код 2 (задача 22). |
@@ -173,27 +189,96 @@ api_port=8085 mcp_port=8090`), SIGINT → строка shutdown, код 0.
 
 ## Тесты
 
-Всего **88** (78 unit в `core` + 10 интеграционных против реального бинаря;
-doc-тестов нет): config 33 (дефолты/полный/частичный YAML, битый YAML и типы,
-неизвестный/пустой/регистровый driver, нулевые и одинаковые порты, bind IPv4/IPv6,
-отсутствующий файл, round-trip через диск, все варианты `ConfigError` —
-Display и PartialEq, `db_url` для трёх драйверов вкл. fallback на `PG_URL`/`MY_URL`
-при отсутствующей секции, кастомные `*_env`, env-lookup), logging 21 (ротация:
-ниже/на/выше лимита, сдвиг архивов, keep 1/0, отсутствующий файл, отключённая
-ротация; writer: append, ротация перед записью, oversized-чанк, создание
-каталогов, keep на нескольких ротациях, reopen пустого хэндла, отравленный
-мьютекс, невалидный уровень, IO-ошибка, однократная установка),
-cli 13 (help/version/подкоманды, заглушки=2, ошибки парсинга=2,
-serve: нет файла/битый driver/битый YAML/дубли портов/невалидный уровень лога=1),
-bootstrap 11 (проброс дефолтов и кастомных значений, отказы, compiled_modules),
-интеграционные 10 (help/version, заглушки, serve с битым конфигом=1 без паники,
-smoke `serve`: стартовая строка с `plugin=core` в логе, процесс жив до kill).
+Всего **102** при дефолтных фичах (`ai`+`mcp`): 91 unit в `core` + 11
+интеграционных (10 против реального бинаря + 1 cross-process тест
+`core/tests/logging_init.rs` против библиотеки); doc-тестов нет. По
+`cargo test --no-default-features` — 101 (90 unit + 11), по
+`--all-features` — 102 (91 unit + 11); cfg-тесты `compiled_modules`
+проверяют как включённые, так и выключенные `ai`/`mcp`/`kv`.
 
-Осознанно вне unit-покрытия (glue): ожидание Ctrl-C и сборка рантайма в
-`cli::serve`, `process::exit` в `main`, сбор argv в `lib::run` — покрыты
-интеграционным smoke и ручным прогоном выше, а не моками. Ветка пустого
-`parent` у лога (голое имя файла без каталога) не тестируется: потребовала бы
-смены cwd всего тест-процесса, параллельные тесты сломаются.
+По модулям (дефолтные фичи): config 37 (дефолты/полный/частичный YAML,
+частичные секции `db.mysql`/`db.postgres` с раздельными дефолтами
+`MY_URL`/`PG_URL`, битый YAML и типы вкл. битый тип внутри `db`, неизвестный/
+пустой/регистровый driver, нулевые и одинаковые порты, bind IPv4/IPv6,
+отсутствующий файл, ошибка валидации из `load_from_path`, round-trip через
+диск, все варианты `ConfigError` — Display и PartialEq, `db_url` для трёх
+драйверов вкл. fallback на `PG_URL`/`MY_URL` при отсутствующей секции,
+кастомные `*_env`, env-lookup), logging 29 (ротация: ниже/на/выше лимита,
+сдвиг архивов, keep 1/0, чистка устаревших архивов выше уменьшенного keep
+и при keep 0, отсутствующий файл/родитель, не-dir родитель, не-UTF8,
+overflow-суффикс и посторонние соседние файлы, отключённая ротация,
+propagation ошибок metadata/remove/rename через read-only каталог;
+writer: append, ротация перед записью, oversized-чанк, создание каталогов,
+пустой/каталожный путь, keep на нескольких ротациях, reopen пустого хэндла
+и его ошибка, отравленный мьютекс, невалидный уровень, IO-ошибка до
+установки, однократная установка и short-circuit повторов, ошибка записи
+на `/dev/full`), cli 13 (help/version/подкоманды, заглушки=2, ошибки
+парсинга=2, serve: нет файла/битый driver/битый YAML/дубли портов/невалидный
+уровень лога=1), bootstrap 12 при дефолтных фичах (проброс дефолтов и
+кастомных значений, отказы, compiled_modules вкл. cfg-проверки фич),
+интеграционные 10 против бинаря (help/version, заглушки, serve с битым
+конфигом=1 без паники, smoke `serve`: стартовая строка с `plugin=core` в
+логе, процесс жив до SIGINT, корректный выход 0 и строка shutdown) +
+1 cross-process (внешний глобальный подписчик → `init_logging` = `Ok(false)`).
+
+## Покрытие тестами
+
+Инструмент: офлайн-компонент rustup **`llvm-tools-preview`** (стабильный
+rustc 1.100.1, LLVM 23.1.5); `cargo-llvm-cov` не устанавливался. Команды
+(из корня репозитория, с `cargo`/`rustc` из devstack):
+
+```bash
+export PATH="$HOME/.local/share/devstack/cargo/bin:$HOME/.local/share/devstack/bin:$PATH"
+SYSROOT=$(rustc --print sysroot)
+LLVM_BIN="$SYSROOT/lib/rustlib/x86_64-unknown-linux-gnu/bin"
+
+mkdir -p target/cov/prof
+CARGO_TARGET_DIR="$PWD/target/cov" RUSTFLAGS="-C instrument-coverage" \
+LLVM_PROFILE_FILE="$PWD/target/cov/prof/prof-%p-%m.profraw" \
+  cargo test --workspace --all-targets --no-run --message-format=json > target/cov/build.json
+CARGO_TARGET_DIR="$PWD/target/cov" RUSTFLAGS="-C instrument-coverage" \
+LLVM_PROFILE_FILE="$PWD/target/cov/prof/prof-%p-%m.profraw" \
+  cargo test --workspace --all-targets
+
+"$LLVM_BIN/llvm-profdata" merge -sparse target/cov/prof/*.profraw -o target/cov/merged.profdata
+# объекты: все executable из build.json (кроме unit-test обёртки корневого бинаря)
+"$LLVM_BIN/llvm-cov" report "${ARGS[@]}" \
+  --instr-profile=target/cov/merged.profdata \
+  --include-filename-regex='^/home/newuser/projects/se-memory/(core/src/|src/)'
+```
+
+Фактический результат по чистой логике (`core/src/*` + `src/main.rs`,
+тестовые файлы `core/tests/` и `tests/` исключены фильтром): **99.52%
+строк (1676/1684), 99.41% регионов (2204/2217), 100% функций (174/174)**.
+LLVM `Branches` = 0/n/a: стабильный rustc не эмитит LLVM branch coverage
+(ветвление измеряется регионами; недостижимые ветки — регионы с count 0).
+По файлам до исключений: bootstrap 100/100, config 100/100, lib 100/100,
+main 100/100, cli 95.73% строк / 95.63% регионов, logging 99.83% строк /
+99.67% регионов.
+
+Осознанно исключены только OS/glue-ошибки, недостижимые в тестах без
+моков ОС (после их исключения — **100.00% строк 1676/1676 и 100.00%
+регионов 2204/2204, функции 174/174**):
+- `core/src/cli.rs:129-130` — отказ `tokio::runtime::Builder::build()`
+  (нехватка ОС-ресурсов);
+- `core/src/cli.rs:138-139,146` — ошибка регистрации/ожидания Ctrl-C
+  (`tokio::signal::ctrl_c` Err) и неявная ветка `shutdown != 0`;
+- `core/src/logging.rs:273` — ошибка `reopen` после успешной ротации
+  (ENOSPC/EMFILE/EIO на ФС; успешная ротация и reopen покрыты).
+
+`main`, `lib::run` (сбор argv), успешный путь `serve` (старт/логи/ожидание
+Ctrl-C/shutdown) покрыты интеграционным smoke с реальным SIGINT; `process::exit`
+в `main` — единственный непокрытый вызов внутри glue-обёртки, но строка
+`main` покрыта (вызов исполняется в каждом запуске бинаря).
+
+## Известные ограничения M0
+
+- Резолв секретов (`db_url`, `ai_api_key`, `mcp_bearer`) в `serve` пока не
+  вызывается: на M0 нет БД (подключение и резолв `PG_URL`/`MY_URL` — задача 02)
+  и нет HTTP/MCP/AI-клиентов; функции резолва реализованы и покрыты тестами на
+  уровне конфига и будут подключены владельцами (02, 12, 15).
+- Конфигурация модулей/плагинов (`requires_modules` и т.п.) — только шов,
+  см. ниже.
 
 ## Что НЕ реализовано (не выдавать за сделанное)
 
