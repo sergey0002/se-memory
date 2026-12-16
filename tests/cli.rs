@@ -146,9 +146,11 @@ fn serve_writes_startup_line_to_log_and_waits() {
     let dir = test_dir("serve");
     let log = dir.join("logs/app.log");
     let cfg = dir.join("config.yaml");
+    let db_path = dir.join("chatsink.db");
     let yaml = format!(
-        "logging:\n  file: {}\n  level: info\n  rotate_mb: 50\n  keep_files: 7\n",
-        log.display()
+        "logging:\n  file: {}\n  level: info\n  rotate_mb: 50\n  keep_files: 7\ndb:\n  driver: sqlite\n  sqlite:\n    path: {}\n",
+        log.display(),
+        db_path.display()
     );
     std::fs::write(&cfg, yaml).expect("write config");
 

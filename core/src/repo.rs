@@ -200,8 +200,15 @@ impl<'a> Repository<'a> {
 
     pub async fn upsert_source(&self, source: &Source) -> Result<(), RepoError> {
         let dialect = self.pool.dialect();
+        // NULL external_id does not collide in UNIQUE indexes on any backend;
+        // fall back to the primary key as the conflict target in that case.
+        let conflict_cols: &[&str] = if source.external_id.is_some() {
+            &["source_type", "external_id"]
+        } else {
+            &["source_id"]
+        };
         let (_, conflict) = dialect.upsert_clause(
-            &["source_type", "external_id"],
+            conflict_cols,
             &["display_name", "avatar_sha256", "config", "updated_at"],
             false,
         )?;
@@ -228,8 +235,13 @@ impl<'a> Repository<'a> {
 
     pub async fn upsert_chat(&self, chat: &Chat) -> Result<(), RepoError> {
         let dialect = self.pool.dialect();
+        let conflict_cols: &[&str] = if chat.external_id.is_some() {
+            &["source_id", "external_id"]
+        } else {
+            &["chat_id"]
+        };
         let (_, conflict) = dialect.upsert_clause(
-            &["source_id", "external_id"],
+            conflict_cols,
             &[
                 "chat_type",
                 "title",
@@ -271,8 +283,13 @@ impl<'a> Repository<'a> {
 
     pub async fn upsert_participant(&self, p: &Participant) -> Result<(), RepoError> {
         let dialect = self.pool.dialect();
+        let conflict_cols: &[&str] = if p.external_id.is_some() {
+            &["source_id", "external_id"]
+        } else {
+            &["participant_id"]
+        };
         let (_, conflict) = dialect.upsert_clause(
-            &["source_id", "external_id"],
+            conflict_cols,
             &[
                 "display_name",
                 "username",
@@ -648,8 +665,9 @@ impl<'a> Repository<'a> {
         };
         let rows: Vec<SearchRow> = match self.pool {
             DbPool::Sqlite(pool) => {
+                let fts_query = fts5_query(query);
                 sqlx::query_as(&sql)
-                    .bind(query)
+                    .bind(fts_query)
                     .bind(filters.chat_id.as_deref())
                     .bind(filters.chat_id.as_deref())
                     .bind(filters.project_id.as_deref())
@@ -773,8 +791,8 @@ impl SearchProvider for DbPool {
         }
         let repo = Repository::new(self);
         match repo.search_fts(query, filters).await {
-            Ok(hits) if !hits.is_empty() => Ok(hits),
-            Ok(_) | Err(_) => repo.search_like(query, filters).await,
+            Ok(hits) => Ok(hits),
+            Err(_) => repo.search_like(query, filters).await,
         }
     }
 }
@@ -858,23 +876,49 @@ fn placeholders(dialect: Dialect, count: usize) -> String {
         .join(", ")
 }
 
-fn insert_ignore(dialect: Dialect) -> &'static str {
-    if dialect == Dialect::MySql {
-        "INSERT IGNORE"
-    } else {
-        "INSERT"
-    }
+fn insert_ignore(_dialect: Dialect) -> &'static str {
+    // Plain INSERT everywhere. MySQL duplicates are handled by an
+    // ON DUPLICATE KEY UPDATE clause that is a no-op (rows_affected = 0)
+    // instead of INSERT IGNORE, which would also swallow FK/other errors.
+    "INSERT"
 }
 
 fn conflict_nothing(dialect: Dialect, columns: &[&str]) -> String {
     if dialect == Dialect::MySql {
-        String::new()
+        let pk = columns.first().copied().unwrap_or("id");
+        format!("ON DUPLICATE KEY UPDATE {pk} = {pk}")
     } else {
         dialect
             .upsert_clause(columns, &[], true)
             .expect("static conflict columns are valid")
             .1
     }
+}
+
+/// Extract searchable tokens from a raw query: whitespace split, strip
+/// quotes/FTS punctuation, lowercase.
+fn query_tokens(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .filter_map(|raw| {
+            let trimmed = raw.trim_matches(|c: char| !(c.is_alphanumeric() || c == '_'));
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_lowercase())
+            }
+        })
+        .collect()
+}
+
+/// Build a safe FTS5 MATCH expression from arbitrary user text: each token
+/// is double-quoted so FTS operators/punctuation cannot cause syntax errors.
+fn fts5_query(query: &str) -> String {
+    query_tokens(query)
+        .into_iter()
+        .map(|token| format!("\"{}\"", token.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn snippet(text: &str, query: &str) -> String {
@@ -890,43 +934,36 @@ fn snippet(text: &str, query: &str) -> String {
                 .map(move |folded_character| (folded_character, byte_offset))
         })
         .collect();
-    let folded_query: Vec<char> = query
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .chars()
-        .flat_map(|ch| ch.to_lowercase())
-        .collect();
-    let found_byte = (!folded_query.is_empty())
-        .then(|| {
-            folded_text
-                .windows(folded_query.len())
-                .position(|window| {
-                    window
-                        .iter()
-                        .map(|(folded_character, _)| *folded_character)
-                        .eq(folded_query.iter().copied())
-                })
-                .map(|folded_index| folded_text[folded_index].1)
-        })
-        .flatten();
-    // Lowercase may expand a character; the folded-text entries preserve the
-    // original byte offset to make the returned slice safe and accurate.
-    let match_char = found_byte.map(|byte_offset| text[..byte_offset].chars().count());
+    let tokens = query_tokens(query);
+    // Find the earliest occurrence of any query token; pick the longest token
+    // found earliest for the window length. This works for quoted queries,
+    // punctuation and natural-language multi-word queries.
+    let mut best: Option<(usize, usize)> = None; // (folded position, token char len)
+    for token in &tokens {
+        let folded_query: Vec<char> = token.chars().flat_map(|ch| ch.to_lowercase()).collect();
+        if folded_query.is_empty() || folded_query.len() > folded_text.len() {
+            continue;
+        }
+        if let Some(pos) = folded_text.windows(folded_query.len()).position(|window| {
+            window
+                .iter()
+                .map(|(folded_character, _)| *folded_character)
+                .eq(folded_query.iter().copied())
+        }) && best.map(|(best_pos, _)| pos < best_pos).unwrap_or(true)
+        {
+            best = Some((pos, token.chars().count()));
+        }
+    }
+    let match_char = best.map(|(folded_index, _)| {
+        let byte_offset = folded_text[folded_index].1;
+        text[..byte_offset].chars().count()
+    });
+    let token_len = best.map(|(_, len)| len).unwrap_or(0);
     let start_char = match_char
         .map(|index| index.saturating_sub(120))
         .unwrap_or(0);
     let end_char = match_char
-        .map(|index| {
-            index
-                + query
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .chars()
-                    .count()
-                + 120
-        })
+        .map(|index| index + token_len + 120)
         .unwrap_or(start_char + 240)
         .min(text_chars.len());
     let start_byte = text_chars[start_char].0;
@@ -945,7 +982,6 @@ fn snippet(text: &str, query: &str) -> String {
     }
     result
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -971,9 +1007,26 @@ mod tests {
         assert!(snippet(&format!("{} X {}", "a".repeat(130), "b".repeat(130)), "x").contains('X'));
         assert_eq!(placeholders(Dialect::Postgres, 3), "$1, $2, $3");
         assert_eq!(placeholders(Dialect::Sqlite, 2), "?, ?");
-        assert_eq!(insert_ignore(Dialect::MySql), "INSERT IGNORE");
+        assert_eq!(insert_ignore(Dialect::MySql), "INSERT");
         assert_eq!(insert_ignore(Dialect::Sqlite), "INSERT");
         assert!(conflict_nothing(Dialect::Postgres, &["id"]).contains("DO NOTHING"));
-        assert_eq!(conflict_nothing(Dialect::MySql, &["id"]), "");
+        assert_eq!(
+            conflict_nothing(Dialect::MySql, &["id"]),
+            "ON DUPLICATE KEY UPDATE id = id"
+        );
+        assert_eq!(
+            fts5_query("\"Встреча\" по* проекту"),
+            "\"встреча\" \"по\" \"проекту\""
+        );
+        assert_eq!(fts5_query("   "), "");
+        let quoted = snippet(
+            &format!(
+                "{} Встреча по проекту {}",
+                "до ".repeat(100),
+                "после ".repeat(100)
+            ),
+            "\"встреча\" по*",
+        );
+        assert!(quoted.contains("Встреча"));
     }
 }

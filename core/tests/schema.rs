@@ -143,6 +143,29 @@ async fn run_repository_checks(pool: &DbPool, verify_search: bool, test_fallback
     ))
     .await
     .unwrap();
+    // NULL external_id must be idempotent via primary-key conflict on all dialects.
+    let mut null_source = sample_source(source_id.clone());
+    null_source.external_id = None;
+    null_source.display_name = Some("Test source updated".into());
+    repo.upsert_source(&null_source).await.unwrap();
+    let mut null_chat = sample_chat(chat_id.clone(), source_id.clone());
+    null_chat.external_id = None;
+    null_chat.title = Some("Обновлённое название".into());
+    repo.upsert_chat(&null_chat).await.unwrap();
+    let mut null_participant = sample_participant(participant_id.clone(), source_id.clone());
+    null_participant.external_id = None;
+    null_participant.display_name = Some("Алиса".into());
+    repo.upsert_participant(&null_participant).await.unwrap();
+    // FK must reject an event referencing an unknown chat (real FK on PG/MySQL too).
+    let bad_event_id = new_ulid();
+    let bad_chat_id = new_ulid();
+    let fk_sql = format!(
+        "INSERT INTO events (event_id, chat_id, event_type, origin_server_ts, received_at, provenance, json) VALUES ('{bad_event_id}', '{bad_chat_id}', 'test', 0, 'x', 'live', '{{}}')"
+    );
+    assert!(
+        pool.execute(&fk_sql).await.is_err(),
+        "foreign key on events.chat_id must reject unknown chat"
+    );
 
     assert_eq!(
         repo.get_chat(&chat_id)
@@ -207,8 +230,9 @@ async fn run_repository_checks(pool: &DbPool, verify_search: bool, test_fallback
         1
     );
 
+    let file_sha = format!("{:0<64}", new_ulid().to_lowercase());
     let file = FileRecord {
-        sha256: format!("{:0<64}", "c"),
+        sha256: file_sha.clone(),
         disk_path: "files/c/c/file".into(),
         thumb_path: None,
         mime_type: "application/octet-stream".into(),
@@ -259,7 +283,7 @@ async fn run_repository_checks(pool: &DbPool, verify_search: bool, test_fallback
         );
         let hits = pool
             .search(
-                "встреча",
+                "\"встреча\" по*",
                 &MessageFilters {
                     chat_id: Some(chat_id.clone()),
                     project_id: None,
@@ -270,6 +294,10 @@ async fn run_repository_checks(pool: &DbPool, verify_search: bool, test_fallback
             .unwrap();
         assert!(hits.iter().any(|hit| hit.event_id == event_id));
         let hit = hits.iter().find(|hit| hit.event_id == event_id).unwrap();
+        assert_ne!(
+            hit.score, 0.0,
+            "FTS rank must be non-zero (not LIKE fallback)"
+        );
         assert!(hit.snippet.contains("Встреча"));
         assert!(hit.snippet.starts_with('…'));
         assert!(hit.snippet.ends_with('…'));
@@ -303,7 +331,15 @@ async fn run_repository_checks(pool: &DbPool, verify_search: bool, test_fallback
         assert!(hits.iter().any(|hit| hit.event_id == event_id));
     }
 
-    cleanup(pool, &source_id, &chat_id, &participant_id, &event_id).await;
+    cleanup(
+        pool,
+        &source_id,
+        &chat_id,
+        &participant_id,
+        &event_id,
+        &file_sha,
+    )
+    .await;
 }
 
 async fn cleanup(
@@ -312,6 +348,7 @@ async fn cleanup(
     chat_id: &str,
     participant_id: &str,
     event_id: &str,
+    file_sha: &str,
 ) {
     // Identifiers are freshly generated ULIDs, not user input.
     let statements = [
@@ -324,8 +361,7 @@ async fn cleanup(
         format!("DELETE FROM chats WHERE chat_id = '{chat_id}'"),
         format!("DELETE FROM participants WHERE participant_id = '{participant_id}'"),
         format!("DELETE FROM sources WHERE source_id = '{source_id}'"),
-        "DELETE FROM files WHERE sha256 = 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc'"
-            .into(),
+        format!("DELETE FROM files WHERE sha256 = '{file_sha}'"),
     ];
     for sql in statements {
         pool.execute(&sql).await.unwrap();

@@ -246,12 +246,13 @@ LLVM_PROFILE_FILE="$PWD/target/cov/prof/prof-%p-%m.profraw" \
 # объекты: все executable из build.json (кроме unit-test обёртки корневого бинаря)
 "$LLVM_BIN/llvm-cov" report "${ARGS[@]}" \
   --instr-profile=target/cov/merged.profdata \
-  --include-filename-regex='^/home/newuser/projects/se-memory/(core/src/|src/)'
+  --include-filename-regex='(core/src/|src/main\.rs$)'
 ```
 
-Фактический результат после задачи 03 по чистому коду (`core/src/*` +
-`src/main.rs`, тестовые файлы исключены фильтром): **91.95% строк (3049/3316),
-93.16% регионов (3757/4033), 94.65% функций (336/355)**. LLVM `Branches` =
+Фактический результат после задачи 03 (сырой `llvm-cov` по `core/src/*` +
+`src/main.rs`; фильтр включает inline `#[cfg(test)]`-модули, поэтому это
+ориентир, не только production-код): **91.95% строк (3049/3316), 93.16%
+регионов (3757/4033), 94.65% функций (336/355)**. LLVM `Branches` =
 0/n/a: стабильный rustc не эмитит LLVM branch coverage (ветвление видно в
 регионах). Непокрытая доля в основном связана с env-gated PostgreSQL/MySQL
 реализациями и OS/glue-ошибками; локально `SEMEMORY_TEST_PG_URL` и

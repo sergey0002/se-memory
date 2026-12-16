@@ -131,9 +131,11 @@ cross-process `core/tests/logging_init.rs`, 3 schema/repository tests
 
 Инструмент: `llvm-tools-preview` + `llvm-cov`/`llvm-profdata`,
 `RUSTFLAGS="-C instrument-coverage"`, `cargo test --workspace --all-targets`
-(команды — в `.doc/state/foundation.md`). Сырой результат по `core/src/*` +
-`src/main.rs`: **91.95% строк (3049/3316), 93.16% регионов (3757/4033),
-94.65% функций (336/355)**.
+(команды — в `.doc/state/foundation.md`). Внимание: фильтр `include-filename-regex`
+включает файлы `core/src/*.rs` целиком, в том числе inline `#[cfg(test)]`-модули,
+поэтому сырые **91.95% строк (3049/3316), 93.16% регионов (3757/4033), 94.65%
+функций (336/355)** — ориентир, а не покрытие только production-кода; отдельный
+замер без inline-тестов не делался.
 
 Непокрытые строки в основном:
 - **env-gated PostgreSQL/MySQL пути** `core/src/db.rs` и `core/src/repo.rs`
@@ -152,6 +154,14 @@ cross-process `core/tests/logging_init.rs`, 3 schema/repository tests
 недопустим в MySQL) — исправлено на `VARCHAR(255)`/`VARCHAR(64)`, в
 env-gated smoke добавлена проверка обеих фаз миграций (common + backend),
 валидатор имён проверяет ширину префикса (4/8 цифр).
+
+## Схема и репозитории (задача 03)
+
+Полное описание — [schema.md](schema.md): 25 таблиц в common-миграции,
+FTS5/tsvector/FULLTEXT per backend, `Repository` и `SearchProvider` в
+`core/src/repo.rs`. PK/FK — `VARCHAR` длины, FK табличные (26 ограничений,
+работают в MySQL), `messages.chat_id` с FK. Env-gated PG/MySQL smoke
+идемпотентен и проверяет FK.
 
 ## Что НЕ реализовано (не выдавать за сделанное)
 

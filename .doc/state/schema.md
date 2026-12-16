@@ -38,12 +38,12 @@ PK `core_send_txns` имеет компоненты `64 + 191 + 191 + 64 + 191 =
 `CURSOR` зарезервирован в MySQL; назначение/тип совпадают (opaque TEXT).
 Служебное время хранится как ISO-8601 TEXT/VARCHAR, event-time — BIGINT ms.
 
-Отступления/уточнения аудита: `messages.chat_id` имеет FK на `chats`; в
+FK объявлены табличными `FOREIGN KEY (...)` (26 ограничений) — это работает и в MySQL, где inline `REFERENCES` молча игнорируются; `messages.chat_id` имеет FK на `chats`; в
 `core_ai_tasks` нет `UNIQUE(prompt_hash,status)`, активные хэши хранятся в
 `core_ai_active_dedup(prompt_hash PK, task_id)`. `core_appservices` хранит
 только `token_hash` и содержит привязку к source; `core_media_map.sha256`
 ссылается на `files`. Поля `avatar_sha256` в `sources`, `chats` и
-`participants` также имеют FK на `files`.
+`participants` также имеют FK на `files`. Env-gated smoke проверяет, что вставка события с несуществующим `chat_id` отклоняется FK на всех трёх СУБД.
 
 ## Репозитории и поиск
 
@@ -55,8 +55,10 @@ PK `core_send_txns` имеет компоненты `64 + 191 + 191 + 64 + 191 =
 - `SearchProvider` реализован для `DbPool`: SQLite FTS5/BM25, PostgreSQL
   `plainto_tsquery`/`ts_rank`, MySQL FULLTEXT. При ошибке FTS или пустом
   результате используется медленный параметризованный LIKE fallback.
-- `Hit` включает `event_id`, rank и snippet. Сниппет строится в приложении из
-  `text_body`, с контекстом до 120 символов с каждой стороны первого термина.
+- `Hit` включает `event_id`, `score` и `snippet`. Сниппет строится в приложении из
+  `text_body`, с контекстом до 120 символов вокруг первого найденного токена запроса
+  (токены очищаются от кавычек/FTS-пунктуации; FTS5-запрос оборачивает каждый токен
+  в кавычки).
 - Значения SQL параметризованы; идентификаторы SQL не строятся из входных
   данных. `core_send_txns` — минимальная заготовка идемпотентности для задачи
   05, без HTTP/Matrix ingestion.
@@ -64,9 +66,11 @@ PK `core_send_txns` имеет компоненты `64 + 191 + 191 + 64 + 191 =
 ## Тесты и границы
 
 `core/tests/schema.rs` проверяет миграцию с нуля, наличие таблиц и FK,
-rowid-схему, upsert/read/list, event+projection и повтор event_id, CAS
-file/attachment, appservice/send-txn, русский FTS, LIKE fallback и snippet.
-PG/MySQL smoke запускается только при наличии соответствующего env URL.
+rowid-схему, upsert/read/list (вкл. NULL external_id), event+projection и повтор
+event_id, отклонение FK-нарушения, CAS file/attachment, appservice/send-txn,
+русский FTS с ненулевым score, LIKE fallback и snippet. PG/MySQL smoke
+запускается только при наличии соответствующего env URL и идемпотентен на
+постоянной БД (уникальные идентификаторы/checksum в cleanup).
 
 Не реализованы: Matrix-нормализация и ingest-пайплайн (задача 04), MCP
 инструменты и read API поверх этих примитивов (задача 15), загрузчик и
