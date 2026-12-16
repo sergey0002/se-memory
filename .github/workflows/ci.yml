@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    name: fmt + clippy + tests (SQLite)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo test --workspace --all-targets
+
+  # Matrix across all three SQL backends (audit M9): migrations common +
+  # per-backend apply from scratch and the env-gated DB smoke is green on
+  # each. SQL drivers are always compiled in (audit B3); only config differs.
+  test-db:
+    name: tests (${{ matrix.db }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        db: [sqlite, postgres, mysql]
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: projects
+          POSTGRES_PASSWORD: projectssecret
+          POSTGRES_DB: se_memory_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U projects -d se_memory_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: se_memory_test
+          MYSQL_USER: projects
+          MYSQL_PASSWORD: projectssecret
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -u root -proot"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cargo test workspace (sqlite)
+        if: matrix.db == 'sqlite'
+        run: cargo test --workspace --all-targets
+      - name: cargo test workspace (postgres env-gated)
+        if: matrix.db == 'postgres'
+        env:
+          SEMEMORY_TEST_PG_URL: postgres://projects:projectssecret@127.0.0.1:5432/se_memory_test
+        run: cargo test --workspace --all-targets
+      - name: cargo test workspace (mysql env-gated)
+        if: matrix.db == 'mysql'
+        env:
+          SEMEMORY_TEST_MYSQL_URL: mysql://projects:projectssecret@127.0.0.1:3307/se_memory_test
+        run: cargo test --workspace --all-targets

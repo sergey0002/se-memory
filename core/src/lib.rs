@@ -6,20 +6,44 @@
 //! Modules: [`config`] (§17 YAML config + validation + `*_env` secrets),
 //! [`logging`] (single `logs/app.log` with size rotation, `plugin=` field),
 //! [`bootstrap`] (startup seam: config -> driver/modules/plugins/HTTP),
+//! [`db`] (sqlx enum pool over SQLite/PostgreSQL/MySQL + migration runner),
 //! [`cli`] (clap shell around `serve` / stubs).
 
 pub mod bootstrap;
 pub mod cli;
 pub mod config;
+pub mod db;
 pub mod logging;
 
 pub use bootstrap::{BootstrapInfo, bootstrap};
 pub use cli::run_cli;
 pub use config::{AppConfig, DbDriver};
+pub use db::{DbPool, Dialect};
 
 /// Thin process entry point used by the root binary's `main`: collect
 /// process arguments (minus argv[0]) and delegate to [`run_cli`].
 pub fn run() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
     run_cli(args)
+}
+
+/// Generate a fresh ULID (TEXT primary key convention, NFR-4: no
+/// AUTOINCREMENT/SERIAL). Validators filled in by tasks 03+.
+pub fn new_ulid() -> String {
+    ulid::Ulid::generate().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_ulid_is_26_crockford_chars_and_unique() {
+        let a = new_ulid();
+        let b = new_ulid();
+        assert_eq!(a.len(), 26);
+        assert_eq!(b.len(), 26);
+        assert_ne!(a, b);
+        assert!(a.bytes().all(|b| b.is_ascii_alphanumeric()));
+    }
 }

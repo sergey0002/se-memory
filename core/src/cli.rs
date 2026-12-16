@@ -110,16 +110,6 @@ fn serve(config_path: &std::path::Path) -> i32 {
         return 1;
     }
 
-    tracing::info!(
-        plugin = %"core",
-        driver = %info.driver.as_str(),
-        bind = %info.bind,
-        appservice_port = info.appservice_port,
-        api_port = info.api_port,
-        mcp_port = info.mcp_port,
-        "se-memory (ChatSink) starting"
-    );
-
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -131,15 +121,45 @@ fn serve(config_path: &std::path::Path) -> i32 {
         }
     };
 
+    // Task 02: connect the SQL backend selected by `db.driver` and apply
+    // the common + per-backend migrations before serving.
+    let pool = match runtime.block_on(crate::db::init(
+        &config,
+        std::path::Path::new(crate::db::DEFAULT_MIGRATIONS_DIR),
+    )) {
+        Ok(pool) => pool,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return 1;
+        }
+    };
+
+    // Register the Ctrl-C handler before logging the startup line: tests
+    // (and scripts) wait for that line and may deliver SIGINT immediately.
     let shutdown = runtime.block_on(async {
-        match tokio::signal::ctrl_c().await {
-            Ok(()) => 0,
-            Err(err) => {
-                eprintln!("error: failed to listen for Ctrl-C: {err}");
-                1
-            }
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => match res {
+                Ok(()) => 0,
+                Err(err) => {
+                    eprintln!("error: failed to listen for Ctrl-C: {err}");
+                    1
+                }
+            },
+            _ = async {
+                tracing::info!(
+                    plugin = %"core",
+                    driver = %info.driver.as_str(),
+                    bind = %info.bind,
+                    appservice_port = info.appservice_port,
+                    api_port = info.api_port,
+                    mcp_port = info.mcp_port,
+                    "se-memory (ChatSink) starting"
+                );
+                std::future::pending::<()>().await;
+            } => unreachable!("logging branch never completes"),
         }
     });
+    drop(pool);
 
     if shutdown == 0 {
         tracing::info!(plugin = %"core", "shutdown requested, stopping");
