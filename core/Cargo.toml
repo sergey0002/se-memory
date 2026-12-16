@@ -1,0 +1,41 @@
+[package]
+name = "se-memory-core"
+version = "0.1.0"
+edition = "2024"
+description = "ChatSink core library (config, logging, CLI, bootstrap)"
+license = "Apache-2.0"
+
+[lib]
+name = "se_memory_core"
+path = "src/lib.rs"
+
+# Feature flags per spec SS14 with audit-B3 semantics.
+#
+# SQL drivers are NOT cargo features: sqlx backends sqlite+postgres+mysql
+# are always compiled into every release binary (wired unconditionally by
+# task 02 — this skeleton pulls no sqlx yet); the runtime choice is
+# `db.driver` in config.yaml only (+2-4 MB binary, 0 RAM). Layers stay
+# separate (audit M8): compile-feature = what is in the binary,
+# runtime-config = what is enabled; plugin `requires_modules` (task 09)
+# is checked against both.
+#
+# The only real feature flags are the non-SQL modules below.
+# Empty for now: the backing crates (rmcp, redb, ...) are wired by their
+# owning tasks (02+), so this skeleton pulls no optional-module deps.
+[features]
+default = ["ai", "mcp"]
+ai = []
+mcp = []
+kv = []
+vectorizer = []
+semantic = ["vectorizer"]
+graph = []
+media = []
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "registry"] }

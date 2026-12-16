@@ -1,5 +1,13 @@
 /target/
-/data/
-/logs/
+# Runtime data/log dirs are ignored, except the .gitkeep placeholders
+# that keep the skeleton layout in git.
+/data/*
+!/data/.gitkeep
+/logs/*
+!/logs/.gitkeep
+/plugins/*
+!/plugins/.gitkeep
+/matrix_connectors/*
+!/matrix_connectors/.gitkeep
 .env
 *.log

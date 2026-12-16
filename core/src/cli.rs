@@ -1,0 +1,287 @@
+//! CLI shell (clap derive). [`run_cli`] is the single testable entry point:
+//! it parses arguments (without the binary name), dispatches, and returns
+//! the process exit code instead of calling `process::exit`, so tests can
+//! exercise help/stub/error paths in-process.
+//!
+//! Exit codes: `0` success (including `--help`), `1` config/logging/startup
+//! failure, `2` CLI parse error or a not-yet-implemented stub subcommand.
+
+use std::path::PathBuf;
+
+use clap::error::ErrorKind;
+use clap::{Parser, Subcommand};
+
+use crate::bootstrap::bootstrap;
+use crate::config::AppConfig;
+use crate::logging;
+
+const ABOUT: &str =
+    "ChatSink (se-memory) — local message-history aggregator with MCP (skeleton, M0)";
+
+#[derive(Debug, Parser)]
+#[command(name = "se-memory", version, about = ABOUT, arg_required_else_help = true)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Start the ChatSink server (reads config, logs startup, waits for Ctrl-C)
+    Serve {
+        /// Path to the YAML config file
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+    },
+    /// Install a plugin from a directory (not implemented yet, task 09)
+    InstallPlugin {
+        /// Path to the plugin directory
+        path: PathBuf,
+    },
+    /// Run backfill orchestration (not implemented yet, task 21)
+    Backfill,
+    /// Import an export into the store (not implemented yet, task 22)
+    Import,
+}
+
+/// Parse `args` (without argv[0]) and run the requested subcommand.
+/// Returns the intended process exit code.
+pub fn run_cli(args: Vec<String>) -> i32 {
+    let mut argv: Vec<String> = Vec::with_capacity(args.len() + 1);
+    argv.push("se-memory".to_string());
+    argv.extend(args);
+
+    let cli = match Cli::try_parse_from(&argv) {
+        Ok(cli) => cli,
+        Err(err) => {
+            let _ = err.print();
+            return match err.kind() {
+                ErrorKind::DisplayHelp
+                | ErrorKind::DisplayVersion
+                | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => 0,
+                _ => 2,
+            };
+        }
+    };
+
+    match cli.command {
+        Command::Serve { config } => serve(&config),
+        Command::InstallPlugin { path } => {
+            println!("install-plugin {}: not implemented", path.display());
+            2
+        }
+        Command::Backfill => {
+            println!("backfill: not implemented");
+            2
+        }
+        Command::Import => {
+            println!("import: not implemented");
+            2
+        }
+    }
+}
+
+/// `serve` implementation: load + validate config, install file logging,
+/// run the bootstrap seam, log the startup line, then wait for Ctrl-C.
+/// DB drivers, HTTP routers and plugins attach here in later tasks
+/// (see [`crate::bootstrap`]).
+fn serve(config_path: &std::path::Path) -> i32 {
+    let config = match AppConfig::load_from_path(config_path) {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return 1;
+        }
+    };
+
+    if let Err(err) = logging::init_logging(&config.logging) {
+        eprintln!("error: {err}");
+        return 1;
+    }
+
+    let info = match bootstrap(&config) {
+        Ok(info) => info,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return 1;
+        }
+    };
+
+    tracing::info!(
+        plugin = %"core",
+        driver = %info.driver.as_str(),
+        bind = %info.bind,
+        appservice_port = info.appservice_port,
+        api_port = info.api_port,
+        mcp_port = info.mcp_port,
+        "se-memory (ChatSink) starting"
+    );
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("error: failed to start async runtime: {err}");
+            return 1;
+        }
+    };
+
+    let shutdown = runtime.block_on(async {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => 0,
+            Err(err) => {
+                eprintln!("error: failed to listen for Ctrl-C: {err}");
+                1
+            }
+        }
+    });
+
+    if shutdown == 0 {
+        tracing::info!(plugin = %"core", "shutdown requested, stopping");
+    }
+    shutdown
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn test_dir(tag: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "se-memory-cli-test-{tag}-{}-{n}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn no_args_shows_help_with_code_zero() {
+        assert_eq!(run_cli(args(&[])), 0);
+    }
+
+    #[test]
+    fn top_level_help_code_zero() {
+        assert_eq!(run_cli(args(&["--help"])), 0);
+        assert_eq!(run_cli(args(&["-h"])), 0);
+    }
+
+    #[test]
+    fn version_code_zero() {
+        assert_eq!(run_cli(args(&["--version"])), 0);
+    }
+
+    #[test]
+    fn subcommand_help_code_zero() {
+        for sub in ["serve", "install-plugin", "backfill", "import"] {
+            assert_eq!(run_cli(args(&[sub, "--help"])), 0, "{sub} --help");
+            assert_eq!(run_cli(args(&["help", sub])), 0, "help {sub}");
+        }
+    }
+
+    #[test]
+    fn stub_subcommands_return_not_implemented_code() {
+        assert_eq!(run_cli(args(&["install-plugin", "/tmp/some-plugin"])), 2);
+        assert_eq!(run_cli(args(&["backfill"])), 2);
+        assert_eq!(run_cli(args(&["import"])), 2);
+    }
+
+    #[test]
+    fn unknown_subcommand_is_parse_error_code_two() {
+        assert_eq!(run_cli(args(&["no-such-command"])), 2);
+    }
+
+    #[test]
+    fn unknown_flag_is_parse_error_code_two() {
+        assert_eq!(run_cli(args(&["--bogus"])), 2);
+        assert_eq!(run_cli(args(&["serve", "--bogus"])), 2);
+    }
+
+    #[test]
+    fn install_plugin_without_path_is_parse_error() {
+        assert_eq!(run_cli(args(&["install-plugin"])), 2);
+    }
+
+    #[test]
+    fn serve_with_missing_config_file_fails_with_code_one() {
+        let path = test_dir("missing").join("absent.yaml");
+        let code = run_cli(vec![
+            "serve".to_string(),
+            "--config".to_string(),
+            path.display().to_string(),
+        ]);
+        assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn serve_with_invalid_driver_config_fails_with_code_one() {
+        let dir = test_dir("baddriver");
+        let path = dir.join("config.yaml");
+        std::fs::write(&path, "db: {driver: oracle}\n").expect("write config");
+        let code = run_cli(vec![
+            "serve".to_string(),
+            "--config".to_string(),
+            path.display().to_string(),
+        ]);
+        assert_eq!(code, 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn serve_with_invalid_log_level_fails_with_code_one() {
+        let dir = test_dir("badloglevel");
+        let path = dir.join("config.yaml");
+        let yaml = format!(
+            "logging:\n  file: {}\n  level: loud\n",
+            dir.join("app.log").display()
+        );
+        std::fs::write(&path, yaml).expect("write config");
+        let code = run_cli(vec![
+            "serve".to_string(),
+            "--config".to_string(),
+            path.display().to_string(),
+        ]);
+        assert_eq!(code, 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn serve_with_duplicate_ports_fails_with_code_one() {
+        let dir = test_dir("dupports");
+        let path = dir.join("config.yaml");
+        std::fs::write(&path, "server: {api_port: 8080}\n").expect("write config");
+        let code = run_cli(vec![
+            "serve".to_string(),
+            "--config".to_string(),
+            path.display().to_string(),
+        ]);
+        assert_eq!(code, 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn serve_with_broken_yaml_fails_with_code_one() {
+        let dir = test_dir("brokenyaml");
+        let path = dir.join("config.yaml");
+        std::fs::write(&path, "server:\n  bind: [unclosed\n").expect("write config");
+        let code = run_cli(vec![
+            "serve".to_string(),
+            "--config".to_string(),
+            path.display().to_string(),
+        ]);
+        assert_eq!(code, 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
