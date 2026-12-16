@@ -1,6 +1,6 @@
 # Хранилище и SQL-слой (задача 02, M1)
 
-**Обновлено:** 2026-12-16, задачи 02–03, ветка `feat/03-core-schema`.
+**Обновлено:** 2026-12-16, задачи 02–04, ветка `feat/04-ingest`.
 Фактическое состояние кода; план SQL-слоя — `.doc/plan/se-memory/tasks/02-sqlx-drivers-migrations.md`,
 схемы и репозиториев — `.doc/plan/se-memory/tasks/03-core-schema-repositories.md`.
 
@@ -102,12 +102,13 @@ warnings`, тесты workspace на SQLite; job `test-db` — матрица
 
 ## Тесты
 
-`cargo test` (дефолтные фичи): **144** теста — 128 unit в `core`
+`cargo test` (дефолтные фичи): **151** тестов — 131 unit в `core`
 (из них 34 в `core/src/db.rs`, 2 helper/unit в `core/src/repo.rs`, остальные —
 config/logging/cli/bootstrap/lib), 10 интеграционных CLI (`tests/cli.rs`),
 2 env-gated DB migration smoke (`core/tests/db_integration.rs`), 1
 cross-process `core/tests/logging_init.rs`, 3 schema/repository tests
-(`core/tests/schema.rs`). `cargo test --no-default-features`: 143.
+(`core/tests/schema.rs`), 3 ingest tests (`core/tests/ingest.rs`).
+`cargo test --no-default-features`: 150.
 
 - `db.rs` unit: диалекты (placeholder/upsert/FTS/skip-locked), кламп пула,
   валидатор имён миграций (валидные/невалидные оба формата), sha256-чексумма,
@@ -127,19 +128,20 @@ cross-process `core/tests/logging_init.rs`, 3 schema/repository tests
 - `core/tests/schema.rs`: SQLite fresh migration + schema/repository/FTS/fallback
   проверки всегда; PostgreSQL/MySQL schema/repository/FTS checks используют
   `SEMEMORY_TEST_PG_URL`/`SEMEMORY_TEST_MYSQL_URL`, без URL пропускаются.
-### Покрытие (замер задачи 03)
+### Покрытие (замер задачи 04)
 
 Инструмент: `llvm-tools-preview` + `llvm-cov`/`llvm-profdata`,
 `RUSTFLAGS="-C instrument-coverage"`, `cargo test --workspace --all-targets`
 (команды — в `.doc/state/foundation.md`). Внимание: фильтр `include-filename-regex`
 включает файлы `core/src/*.rs` целиком, в том числе inline `#[cfg(test)]`-модули,
-поэтому сырые **91.95% строк (3049/3316), 93.16% регионов (3757/4033), 94.65%
-функций (336/355)** — ориентир, а не покрытие только production-кода; отдельный
+поэтому сырые **91.93% строк (3831/4140), 92.78% регионов (4653/4989), 94.60%
+функций (426/449)** — ориентир, а не покрытие только production-кода; отдельный
 замер без inline-тестов не делался.
 
 Непокрытые строки в основном:
-- **env-gated PostgreSQL/MySQL пути** `core/src/db.rs` и `core/src/repo.rs`
-  (диспетчеризация, биндинг и FTS-запросы) — требуют живых тестовых БД; CI job
+- **env-gated PostgreSQL/MySQL пути** `core/src/db.rs`, `core/src/repo.rs` и
+  `core/src/ingest.rs` (диспетчеризация, биндинг и FTS-запросы) — требуют живых
+  тестовых БД; CI job
   `test-db` запускает новые schema-тесты с `SEMEMORY_TEST_PG_URL` и
   `SEMEMORY_TEST_MYSQL_URL` (локально переменные не заданы);
 - **OS/glue-ошибки**: отказ `tokio::runtime::Builder::build`, ошибка
@@ -165,7 +167,8 @@ FTS5/tsvector/FULLTEXT per backend, `Repository` и `SearchProvider` в
 
 ## Что НЕ реализовано (не выдавать за сделанное)
 
-- Полная нормализация Matrix-событий и ingest pipeline — задача 04.
+- Полная нормализация Matrix через ruma — не выбрана; реализован subset на
+  `serde_json`, детали и ограничения — [ingest.md](ingest.md).
 - MCP API/tools поверх read/search primitives — задача 15.
 - Backfill API, плагины, HTTP-роутеры, MCP — задачи 05+, 08+, 15+.
 - `sqlite-vec` per-connection регистрация — место в `after_connect` готово

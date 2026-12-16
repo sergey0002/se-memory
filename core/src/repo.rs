@@ -47,6 +47,113 @@ macro_rules! insert_message_tx {
     }};
 }
 
+macro_rules! insert_event_tx {
+    ($dialect:expr, $tx:expr, $event:expr) => {{
+        if $dialect == Dialect::MySql {
+            let existing: Option<String> = sqlx::query_scalar(&format!(
+                "SELECT event_id FROM events WHERE event_id = {} FOR UPDATE",
+                $dialect.placeholder(1)
+            ))
+            .bind(&$event.event_id)
+            .fetch_optional(&mut **$tx)
+            .await?;
+            if existing.is_some() {
+                false
+            } else {
+                let sql = format!(
+                    "INSERT INTO events (event_id, chat_id, sender_id, event_type, origin_server_ts, received_at, provenance, json) VALUES ({})",
+                    placeholders($dialect, 8)
+                );
+                sqlx::query(&sql)
+                    .bind(&$event.event_id)
+                    .bind(&$event.chat_id)
+                    .bind($event.sender_id.as_deref())
+                    .bind(&$event.event_type)
+                    .bind($event.origin_server_ts)
+                    .bind(&$event.received_at)
+                    .bind(&$event.provenance)
+                    .bind(&$event.json)
+                    .execute(&mut **$tx)
+                    .await?;
+                true
+            }
+        } else {
+            let sql = format!(
+                "INSERT INTO events (event_id, chat_id, sender_id, event_type, origin_server_ts, received_at, provenance, json) VALUES ({}) {} RETURNING event_id",
+                placeholders($dialect, 8),
+                conflict_nothing($dialect, &["event_id"])
+            );
+            let stored: Option<String> = sqlx::query_scalar(&sql)
+                .bind(&$event.event_id)
+                .bind(&$event.chat_id)
+                .bind($event.sender_id.as_deref())
+                .bind(&$event.event_type)
+                .bind($event.origin_server_ts)
+                .bind(&$event.received_at)
+                .bind(&$event.provenance)
+                .bind(&$event.json)
+                .fetch_optional(&mut **$tx)
+                .await?;
+            stored.is_some()
+        }
+    }};
+}
+
+/// Robust "insert if absent" for a table with a single text primary key.
+/// SQLite/PostgreSQL use RETURNING; MySQL with FOUND_ROWS cannot use
+/// rows_affected, so it checks existence inside the same call.
+macro_rules! insert_new_bool {
+    ($pool:expr, $dialect:expr, $table:literal, $cols:literal, $ph_count:expr, $pk:literal, $returning:literal, $exists_value:expr, [$($val:expr),* $(,)?]) => {{
+        let dialect = $dialect;
+        let base = format!(
+            "INSERT INTO {} ({}) VALUES ({})",
+            $table,
+            $cols,
+            placeholders(dialect, $ph_count)
+        );
+        match $pool {
+            DbPool::Sqlite(pool) => {
+                let sql = format!(
+                    "{base} {} RETURNING {}",
+                    conflict_nothing(dialect, &[$pk]),
+                    $returning
+                );
+                let q = sqlx::query_scalar::<_, String>(&sql)$(.bind($val))*;
+                q.fetch_optional(pool).await?.is_some()
+            }
+            DbPool::Postgres(pool) => {
+                let sql = format!(
+                    "{base} {} RETURNING {}",
+                    conflict_nothing(dialect, &[$pk]),
+                    $returning
+                );
+                let q = sqlx::query_scalar::<_, String>(&sql)$(.bind($val))*;
+                q.fetch_optional(pool).await?.is_some()
+            }
+            DbPool::MySql(pool) => {
+                let exists_sql = format!(
+                    "SELECT {} FROM {} WHERE {} = {}",
+                    $returning,
+                    $table,
+                    $pk,
+                    dialect.placeholder(1)
+                );
+                let existing: Option<String> = sqlx::query_scalar(&exists_sql)
+                    .bind($exists_value)
+                    .fetch_optional(pool)
+                    .await?;
+                if existing.is_some() {
+                    false
+                } else {
+                    let q = sqlx::query(&base)$(.bind($val))*;
+                    q.execute(pool).await?;
+                    true
+                }
+            }
+        }
+    }};
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum RepoError {
     #[error(transparent)]
@@ -335,15 +442,8 @@ impl<'a> Repository<'a> {
             return Err(RepoError::EventIdMismatch);
         }
         let dialect = self.pool.dialect();
-        let event_sql = format!(
-            "{} INTO events (event_id, chat_id, sender_id, event_type, origin_server_ts, received_at, provenance, json) VALUES ({}) {}",
-            insert_ignore(dialect),
-            placeholders(dialect, 8),
-            conflict_nothing(dialect, &["event_id"])
-        );
         let message_sql = format!(
-            "{} INTO messages (event_id, chat_id, sender_id, origin_server_ts, msg_type, text_body, reply_to_event_id, thread_root_id, is_edited, is_deleted, edit_ts, provenance, project_id, metadata) VALUES ({}) {}",
-            insert_ignore(dialect),
+            "INSERT INTO messages (event_id, chat_id, sender_id, origin_server_ts, msg_type, text_body, reply_to_event_id, thread_root_id, is_edited, is_deleted, edit_ts, provenance, project_id, metadata) VALUES ({}) {}",
             placeholders(dialect, 14),
             conflict_nothing(dialect, &["event_id"])
         );
@@ -351,18 +451,7 @@ impl<'a> Repository<'a> {
         match self.pool {
             DbPool::Sqlite(pool) => {
                 let mut tx = pool.begin().await?;
-                let result = sqlx::query(&event_sql)
-                    .bind(&event.event_id)
-                    .bind(&event.chat_id)
-                    .bind(event.sender_id.as_deref())
-                    .bind(&event.event_type)
-                    .bind(event.origin_server_ts)
-                    .bind(&event.received_at)
-                    .bind(&event.provenance)
-                    .bind(&event.json)
-                    .execute(&mut *tx)
-                    .await?;
-                if result.rows_affected() == 0 {
+                if !insert_event_tx!(dialect, &mut tx, event) {
                     tx.rollback().await?;
                     return Ok(false);
                 }
@@ -372,18 +461,7 @@ impl<'a> Repository<'a> {
             }
             DbPool::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
-                let result = sqlx::query(&event_sql)
-                    .bind(&event.event_id)
-                    .bind(&event.chat_id)
-                    .bind(event.sender_id.as_deref())
-                    .bind(&event.event_type)
-                    .bind(event.origin_server_ts)
-                    .bind(&event.received_at)
-                    .bind(&event.provenance)
-                    .bind(&event.json)
-                    .execute(&mut *tx)
-                    .await?;
-                if result.rows_affected() == 0 {
+                if !insert_event_tx!(dialect, &mut tx, event) {
                     tx.rollback().await?;
                     return Ok(false);
                 }
@@ -393,18 +471,7 @@ impl<'a> Repository<'a> {
             }
             DbPool::MySql(pool) => {
                 let mut tx = pool.begin().await?;
-                let result = sqlx::query(&event_sql)
-                    .bind(&event.event_id)
-                    .bind(&event.chat_id)
-                    .bind(event.sender_id.as_deref())
-                    .bind(&event.event_type)
-                    .bind(event.origin_server_ts)
-                    .bind(&event.received_at)
-                    .bind(&event.provenance)
-                    .bind(&event.json)
-                    .execute(&mut *tx)
-                    .await?;
-                if result.rows_affected() == 0 {
+                if !insert_event_tx!(dialect, &mut tx, event) {
                     tx.rollback().await?;
                     return Ok(false);
                 }
@@ -417,15 +484,15 @@ impl<'a> Repository<'a> {
 
     pub async fn insert_file(&self, file: &FileRecord) -> Result<bool, RepoError> {
         let dialect = self.pool.dialect();
-        let sql = format!(
-            "{} INTO files (sha256, disk_path, thumb_path, mime_type, size_bytes, width, height, duration_ms, created_at) VALUES ({}) {}",
-            insert_ignore(dialect),
-            placeholders(dialect, 9),
-            conflict_nothing(dialect, &["sha256"])
-        );
-        let result = execute_bound!(
+        Ok(insert_new_bool!(
             self.pool,
-            &sql,
+            dialect,
+            "files",
+            "sha256, disk_path, thumb_path, mime_type, size_bytes, width, height, duration_ms, created_at",
+            9,
+            "sha256",
+            "sha256",
+            &file.sha256,
             [
                 &file.sha256,
                 &file.disk_path,
@@ -437,21 +504,20 @@ impl<'a> Repository<'a> {
                 file.duration_ms,
                 &file.created_at
             ]
-        );
-        Ok(result > 0)
+        ))
     }
 
     pub async fn insert_attachment(&self, attachment: &Attachment) -> Result<bool, RepoError> {
         let dialect = self.pool.dialect();
-        let sql = format!(
-            "{} INTO attachments (attachment_id, event_id, sha256, filename, role) VALUES ({}) {}",
-            insert_ignore(dialect),
-            placeholders(dialect, 5),
-            conflict_nothing(dialect, &["attachment_id"])
-        );
-        let result = execute_bound!(
+        Ok(insert_new_bool!(
             self.pool,
-            &sql,
+            dialect,
+            "attachments",
+            "attachment_id, event_id, sha256, filename, role",
+            5,
+            "attachment_id",
+            "attachment_id",
+            &attachment.attachment_id,
             [
                 &attachment.attachment_id,
                 &attachment.event_id,
@@ -459,8 +525,7 @@ impl<'a> Repository<'a> {
                 attachment.filename.as_deref(),
                 &attachment.role
             ]
-        );
-        Ok(result > 0)
+        ))
     }
 
     pub async fn upsert_appservice(&self, appservice: &Appservice) -> Result<(), RepoError> {
@@ -501,28 +566,77 @@ impl<'a> Repository<'a> {
     /// seen (idempotent response path for task 05).
     pub async fn insert_send_txn(&self, send: &SendTxn) -> Result<bool, RepoError> {
         let dialect = self.pool.dialect();
-        let sql = format!(
-            "{} INTO core_send_txns (token_hash, user_id, room_id, event_type, txn_id, event_id) VALUES ({}) {}",
-            insert_ignore(dialect),
-            placeholders(dialect, 6),
-            conflict_nothing(
-                dialect,
-                &["token_hash", "user_id", "room_id", "event_type", "txn_id"]
-            )
-        );
-        let result = execute_bound!(
-            self.pool,
-            &sql,
-            [
-                &send.token_hash,
-                &send.user_id,
-                &send.room_id,
-                &send.event_type,
-                &send.txn_id,
-                send.event_id.as_deref()
-            ]
-        );
-        Ok(result > 0)
+        match self.pool {
+            DbPool::Sqlite(pool) => {
+                let sql = format!(
+                    "INSERT INTO core_send_txns (token_hash, user_id, room_id, event_type, txn_id, event_id) VALUES ({}) {} RETURNING txn_id",
+                    placeholders(dialect, 6),
+                    conflict_nothing(
+                        dialect,
+                        &["token_hash", "user_id", "room_id", "event_type", "txn_id"]
+                    )
+                );
+                let stored: Option<String> = sqlx::query_scalar(&sql)
+                    .bind(&send.token_hash)
+                    .bind(&send.user_id)
+                    .bind(&send.room_id)
+                    .bind(&send.event_type)
+                    .bind(&send.txn_id)
+                    .bind(send.event_id.as_deref())
+                    .fetch_optional(pool)
+                    .await?;
+                Ok(stored.is_some())
+            }
+            DbPool::Postgres(pool) => {
+                let sql = format!(
+                    "INSERT INTO core_send_txns (token_hash, user_id, room_id, event_type, txn_id, event_id) VALUES ({}) {} RETURNING txn_id",
+                    placeholders(dialect, 6),
+                    conflict_nothing(
+                        dialect,
+                        &["token_hash", "user_id", "room_id", "event_type", "txn_id"]
+                    )
+                );
+                let stored: Option<String> = sqlx::query_scalar(&sql)
+                    .bind(&send.token_hash)
+                    .bind(&send.user_id)
+                    .bind(&send.room_id)
+                    .bind(&send.event_type)
+                    .bind(&send.txn_id)
+                    .bind(send.event_id.as_deref())
+                    .fetch_optional(pool)
+                    .await?;
+                Ok(stored.is_some())
+            }
+            DbPool::MySql(pool) => {
+                let exists_sql = "SELECT txn_id FROM core_send_txns WHERE token_hash = ? AND user_id = ? AND room_id = ? AND event_type = ? AND txn_id = ? FOR UPDATE";
+                let existing: Option<String> = sqlx::query_scalar(exists_sql)
+                    .bind(&send.token_hash)
+                    .bind(&send.user_id)
+                    .bind(&send.room_id)
+                    .bind(&send.event_type)
+                    .bind(&send.txn_id)
+                    .fetch_optional(pool)
+                    .await?;
+                if existing.is_some() {
+                    Ok(false)
+                } else {
+                    let sql = format!(
+                        "INSERT INTO core_send_txns (token_hash, user_id, room_id, event_type, txn_id, event_id) VALUES ({})",
+                        placeholders(dialect, 6)
+                    );
+                    sqlx::query(&sql)
+                        .bind(&send.token_hash)
+                        .bind(&send.user_id)
+                        .bind(&send.room_id)
+                        .bind(&send.event_type)
+                        .bind(&send.txn_id)
+                        .bind(send.event_id.as_deref())
+                        .execute(pool)
+                        .await?;
+                    Ok(true)
+                }
+            }
+        }
     }
 
     pub async fn get_chat(&self, chat_id: &str) -> Result<Option<Chat>, RepoError> {
@@ -876,13 +990,6 @@ fn placeholders(dialect: Dialect, count: usize) -> String {
         .join(", ")
 }
 
-fn insert_ignore(_dialect: Dialect) -> &'static str {
-    // Plain INSERT everywhere. MySQL duplicates are handled by an
-    // ON DUPLICATE KEY UPDATE clause that is a no-op (rows_affected = 0)
-    // instead of INSERT IGNORE, which would also swallow FK/other errors.
-    "INSERT"
-}
-
 fn conflict_nothing(dialect: Dialect, columns: &[&str]) -> String {
     if dialect == Dialect::MySql {
         let pk = columns.first().copied().unwrap_or("id");
@@ -1007,8 +1114,6 @@ mod tests {
         assert!(snippet(&format!("{} X {}", "a".repeat(130), "b".repeat(130)), "x").contains('X'));
         assert_eq!(placeholders(Dialect::Postgres, 3), "$1, $2, $3");
         assert_eq!(placeholders(Dialect::Sqlite, 2), "?, ?");
-        assert_eq!(insert_ignore(Dialect::MySql), "INSERT");
-        assert_eq!(insert_ignore(Dialect::Sqlite), "INSERT");
         assert!(conflict_nothing(Dialect::Postgres, &["id"]).contains("DO NOTHING"));
         assert_eq!(
             conflict_nothing(Dialect::MySql, &["id"]),
