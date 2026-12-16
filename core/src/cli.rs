@@ -36,10 +36,39 @@ enum Command {
         #[arg(long, default_value = "config.yaml")]
         config: PathBuf,
     },
-    /// Install a plugin from a directory (not implemented yet, task 09)
+    /// Install a declarative plugin from a directory
     InstallPlugin {
         /// Path to the plugin directory
         path: PathBuf,
+        /// Application config used for DB connectivity
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+    },
+    /// List installed plugins
+    ListPlugins {
+        /// Application config used for DB connectivity
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+    },
+    /// Enable an installed plugin and register its hooks
+    EnablePlugin {
+        name: String,
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+    },
+    /// Disable an installed plugin without removing its tables
+    DisablePlugin {
+        name: String,
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+    },
+    /// Uninstall a plugin; --purge-data drops its declared tables if no teardown migration exists
+    UninstallPlugin {
+        name: String,
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+        #[arg(long)]
+        purge_data: bool,
     },
     /// Run backfill orchestration (not implemented yet, task 21)
     Backfill,
@@ -69,10 +98,63 @@ pub fn run_cli(args: Vec<String>) -> i32 {
 
     match cli.command {
         Command::Serve { config } => serve(&config),
-        Command::InstallPlugin { path } => {
-            println!("install-plugin {}: not implemented", path.display());
-            2
+        Command::InstallPlugin { path, config } => {
+            run_plugin_command(&config, |loader, app_config| async move {
+                let descriptor = crate::plugins::load_manifest(&path)?;
+                let info = loader.install(&descriptor, &app_config).await?;
+                println!(
+                    "installed plugin {} {} (schema_version={})",
+                    info.name, info.version, info.schema_version
+                );
+                Ok(())
+            })
         }
+        Command::ListPlugins { config } => {
+            run_plugin_command(&config, |loader, _app_config| async move {
+                for plugin in loader.list().await? {
+                    println!(
+                        "{}\t{}\tschema={}\t{}",
+                        plugin.name,
+                        plugin.version,
+                        plugin.schema_version,
+                        if plugin.enabled {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        }
+                    );
+                }
+                Ok(())
+            })
+        }
+        Command::EnablePlugin { name, config } => {
+            run_plugin_command(&config, move |loader, app_config| async move {
+                let descriptor = crate::plugins::load_manifest(
+                    &PathBuf::from(&app_config.plugins_dir).join(&name),
+                )?;
+                loader.enable(&descriptor, &app_config).await?;
+                println!("enabled plugin {name}");
+                Ok(())
+            })
+        }
+        Command::DisablePlugin { name, config } => {
+            run_plugin_command(&config, move |loader, _app_config| async move {
+                loader.disable(&name).await?;
+                println!("disabled plugin {name}");
+                Ok(())
+            })
+        }
+        Command::UninstallPlugin {
+            name,
+            config,
+            purge_data,
+        } => run_plugin_command(&config, move |loader, app_config| async move {
+            let descriptor =
+                crate::plugins::load_manifest(&PathBuf::from(&app_config.plugins_dir).join(&name))?;
+            loader.uninstall(&descriptor, purge_data).await?;
+            println!("uninstalled plugin {name}");
+            Ok(())
+        }),
         Command::Backfill => {
             println!("backfill: not implemented");
             2
@@ -80,6 +162,47 @@ pub fn run_cli(args: Vec<String>) -> i32 {
         Command::Import => {
             println!("import: not implemented");
             2
+        }
+    }
+}
+
+fn run_plugin_command<F, Fut>(config_path: &std::path::Path, command: F) -> i32
+where
+    F: FnOnce(crate::plugins::PluginLoader, AppConfig) -> Fut,
+    Fut: std::future::Future<Output = Result<(), crate::plugins::PluginError>>,
+{
+    let app_config = match AppConfig::load_from_path(config_path) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return 1;
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("error: failed to start async runtime: {error}");
+            return 1;
+        }
+    };
+    let result = runtime.block_on(async {
+        let pool = crate::db::init(
+            &app_config,
+            std::path::Path::new(crate::db::DEFAULT_MIGRATIONS_DIR),
+        )
+        .await
+        .map_err(|error| crate::plugins::PluginError::Operation(error.to_string()))?;
+        let loader = crate::plugins::PluginLoader::new(pool, None);
+        command(loader, app_config).await
+    });
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("error: {error}");
+            1
         }
     }
 }
@@ -156,10 +279,19 @@ fn serve(config_path: &std::path::Path) -> i32 {
             return 1;
         }
     };
-    let app = crate::sink::matrix_cs::router_with_files_dir(
+    let hooks = crate::hooks::HookEngine::new(pool.clone(), config.hooks.clone());
+    let plugin_loader = crate::plugins::PluginLoader::new(pool.clone(), Some(hooks.clone()));
+    if let Err(error) = runtime
+        .block_on(plugin_loader.load_enabled(std::path::Path::new(&config.plugins_dir), &config))
+    {
+        eprintln!("error: failed to load enabled plugins: {error}");
+        return 1;
+    }
+    let app = crate::sink::matrix_cs::router_with_hooks_and_files_dir(
         Arc::new(pool),
         config.server.server_name.clone(),
         config.files_dir.clone(),
+        hooks,
     );
 
     tracing::info!(
@@ -249,15 +381,27 @@ mod tests {
 
     #[test]
     fn subcommand_help_code_zero() {
-        for sub in ["serve", "install-plugin", "backfill", "import"] {
+        for sub in [
+            "serve",
+            "install-plugin",
+            "list-plugins",
+            "enable-plugin",
+            "disable-plugin",
+            "uninstall-plugin",
+            "backfill",
+            "import",
+        ] {
             assert_eq!(run_cli(args(&[sub, "--help"])), 0, "{sub} --help");
             assert_eq!(run_cli(args(&["help", sub])), 0, "help {sub}");
         }
     }
 
     #[test]
-    fn stub_subcommands_return_not_implemented_code() {
-        assert_eq!(run_cli(args(&["install-plugin", "/tmp/some-plugin"])), 2);
+    fn plugin_subcommand_reports_path_errors_and_legacy_stubs_remain() {
+        assert_eq!(
+            run_cli(args(&["install-plugin", "missing-plugin-directory"])),
+            1
+        );
         assert_eq!(run_cli(args(&["backfill"])), 2);
         assert_eq!(run_cli(args(&["import"])), 2);
     }

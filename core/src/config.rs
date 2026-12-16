@@ -156,6 +156,10 @@ pub struct AppConfig {
     pub backfill: BackfillConfig,
     pub logging: LoggingConfig,
     pub plugins_dir: String,
+    /// Builtin plugins explicitly enabled by runtime configuration. A name
+    /// here is not sufficient by itself: the plugin must also be registered
+    /// by compiled Rust code.
+    pub builtin_plugins: Vec<String>,
     pub connectors_dir: String,
     pub files_dir: String,
 }
@@ -171,6 +175,7 @@ impl Default for AppConfig {
             backfill: BackfillConfig::default(),
             logging: LoggingConfig::default(),
             plugins_dir: "plugins".to_string(),
+            builtin_plugins: Vec::new(),
             connectors_dir: "matrix_connectors".to_string(),
             files_dir: "data/files".to_string(),
         }
@@ -379,6 +384,7 @@ impl Default for AiCacheConfig {
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(default)]
 pub struct ModulesConfig {
+    pub mcp: bool,
     pub kv: bool,
     pub vectorizer: bool,
     pub semantic: bool,
@@ -390,6 +396,7 @@ pub struct ModulesConfig {
 impl Default for ModulesConfig {
     fn default() -> Self {
         ModulesConfig {
+            mcp: true,
             kv: false,
             vectorizer: false,
             semantic: false,
@@ -666,6 +673,8 @@ mod tests {
         assert!(!cfg.modules.graph);
         assert_eq!(cfg.modules.graph_backend, None);
         assert!(cfg.modules.media);
+        assert!(cfg.modules.mcp);
+        assert!(cfg.builtin_plugins.is_empty());
         assert_eq!(cfg.hooks.pre_commit_timeout_ms, 100);
         assert_eq!(cfg.hooks.default_on_error, "rollback");
         assert_eq!(cfg.backfill.cron.as_deref(), Some("0 4 * * *"));

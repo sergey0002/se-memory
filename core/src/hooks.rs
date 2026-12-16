@@ -187,6 +187,19 @@ impl HookEngine {
             .push(binding);
     }
 
+    /// Remove all executable subscriptions and declarative bindings owned by
+    /// a plugin. Used by the plugin lifecycle when disabling/uninstalling.
+    pub fn unregister_plugin(&self, plugin: &str) {
+        self.subscribers
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|subscriber| subscriber.registration.plugin != plugin);
+        self.preprocessors
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|binding| binding.registration.plugin != plugin);
+    }
+
     pub fn preprocessor_bindings(&self) -> Vec<PreprocessorBinding> {
         self.preprocessors
             .read()
