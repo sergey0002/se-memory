@@ -387,6 +387,7 @@ async fn hs_shim_client_endpoints_and_matrix_fallback() {
     assert_eq!(ping_wrong_id.status(), StatusCode::FORBIDDEN);
 
     let unknown = app
+        .clone()
         .oneshot(authenticated_request(
             "GET",
             "/_matrix/client/v3/not-implemented?access_token=secret",
@@ -396,6 +397,20 @@ async fn hs_shim_client_endpoints_and_matrix_fallback() {
         .unwrap();
     assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
     assert_eq!(response_json(unknown).await["errcode"], "M_UNRECOGNIZED");
+
+    let wrong_method = app
+        .oneshot(authenticated_request(
+            "GET",
+            "/_matrix/client/v3/register",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        response_json(wrong_method).await["errcode"],
+        "M_UNRECOGNIZED"
+    );
 }
 
 #[tokio::test]
@@ -571,6 +586,13 @@ async fn media_upload_cas_dedup_download_and_auth_limits() {
         .await
         .unwrap();
     assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(response_json(too_large).await["errcode"], "M_TOO_LARGE");
+    let stray_uploads = std::fs::read_dir(&files_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(".upload-"))
+        .count();
+    assert_eq!(stray_uploads, 0);
 
     std::fs::remove_file(&disk_path).unwrap();
     let missing_object = app
@@ -582,4 +604,142 @@ async fn media_upload_cas_dedup_download_and_auth_limits() {
         .await
         .unwrap();
     assert_eq!(missing_object.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn media_db_errors_cleanup_only_new_cas_objects() {
+    let dir = test_dir("media-db-error");
+    let files_dir = dir.join("data/files");
+    let pool = Arc::new(setup_pool(&dir).await);
+    add_appservice(&pool).await;
+    let app = router_with_files_dir(pool.clone(), "localhost", files_dir.clone());
+
+    let trigger_sql = "CREATE TRIGGER fail_files_insert BEFORE INSERT ON files BEGIN SELECT RAISE(ABORT, 'forced failure'); END";
+    if let DbPool::Sqlite(sqlite) = pool.as_ref() {
+        sqlx::query(trigger_sql).execute(sqlite).await.unwrap();
+    }
+
+    let new_payload = b"new content that must be cleaned up";
+    let failed_upload = app
+        .clone()
+        .oneshot(authenticated_request(
+            "POST",
+            "/_matrix/media/v3/upload",
+            Body::from(new_payload.as_slice()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(failed_upload.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let new_sha = {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(new_payload))
+    };
+    let new_path = files_dir
+        .join(&new_sha[0..2])
+        .join(&new_sha[2..4])
+        .join(format!("{new_sha}.bin"));
+    assert!(!new_path.exists());
+
+    let existing_payload = b"pre-existing deduplicated CAS object";
+    let existing_sha = {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(existing_payload))
+    };
+    let existing_path = files_dir
+        .join(&existing_sha[0..2])
+        .join(&existing_sha[2..4])
+        .join(format!("{existing_sha}.bin"));
+    std::fs::create_dir_all(existing_path.parent().unwrap()).unwrap();
+    std::fs::write(&existing_path, existing_payload).unwrap();
+
+    let failed_dedup_upload = app
+        .oneshot(authenticated_request(
+            "POST",
+            "/_matrix/media/v3/upload",
+            Body::from(existing_payload.as_slice()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        failed_dedup_upload.status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(std::fs::read(&existing_path).unwrap(), existing_payload);
+}
+
+#[tokio::test]
+async fn download_with_invalid_media_rows_returns_matrix_404() {
+    let dir = test_dir("media-corrupt-rows");
+    let files_dir = dir.join("data/files");
+    let pool = Arc::new(setup_pool(&dir).await);
+    let app = router_with_files_dir(pool.clone(), "localhost", files_dir.clone());
+
+    let request_sha = "a".repeat(64);
+    let mismatched_sha = "f".repeat(64);
+    let mismatch_mxc = format!("mxc://localhost/{request_sha}");
+    let bad_disk_sha = "b".repeat(64);
+    let bad_disk_mxc = format!("mxc://localhost/{bad_disk_sha}");
+    let bad_sha_file = "not-a-sha";
+    let bad_sha_mxc = format!("mxc://localhost/{}", "c".repeat(64));
+
+    if let DbPool::Sqlite(sqlite) = pool.as_ref() {
+        sqlx::query(
+            "INSERT INTO files (sha256, disk_path, mime_type, size_bytes, created_at) VALUES (?, ?, 'image/png', 1, '2026-12-16T00:00:00Z')",
+        )
+        .bind(&mismatched_sha)
+        .bind(format!("{}/{}", &mismatched_sha[0..2], "ff"))
+        .execute(sqlite)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO core_media_map (mxc, sha256) VALUES (?, ?)")
+            .bind(&mismatch_mxc)
+            .bind(&mismatched_sha)
+            .execute(sqlite)
+            .await
+            .unwrap();
+
+        sqlx::query(
+            "INSERT INTO files (sha256, disk_path, mime_type, size_bytes, created_at) VALUES (?, ?, 'image/png', 1, '2026-12-16T00:00:00Z')",
+        )
+        .bind(&bad_disk_sha)
+        .bind("../escape.bin")
+        .execute(sqlite)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO core_media_map (mxc, sha256) VALUES (?, ?)")
+            .bind(&bad_disk_mxc)
+            .bind(&bad_disk_sha)
+            .execute(sqlite)
+            .await
+            .unwrap();
+
+        sqlx::query(
+            "INSERT INTO files (sha256, disk_path, mime_type, size_bytes, created_at) VALUES (?, ?, 'image/png', 1, '2026-12-16T00:00:00Z')",
+        )
+        .bind(bad_sha_file)
+        .bind("cc/dd/not-a-sha.bin")
+        .execute(sqlite)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO core_media_map (mxc, sha256) VALUES (?, ?)")
+            .bind(&bad_sha_mxc)
+            .bind(bad_sha_file)
+            .execute(sqlite)
+            .await
+            .unwrap();
+    }
+
+    for media_id in [request_sha, bad_disk_sha, "c".repeat(64)] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/_matrix/media/v3/download/localhost/{media_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response_json(response).await["errcode"], "M_NOT_FOUND");
+    }
 }

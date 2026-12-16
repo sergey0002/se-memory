@@ -5,11 +5,13 @@
 //! homeserver in the connector relationship.
 
 use std::fs::{self, OpenOptions};
+use std::future::poll_fn;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{DefaultBodyLimit, OriginalUri, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, Method, StatusCode};
@@ -132,6 +134,7 @@ where
             get(download_media::<H>),
         )
         .fallback(unrecognized)
+        .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
         .with_state(state)
 }
@@ -614,7 +617,7 @@ async fn upload_media<H>(
     State(state): State<AppState<H>>,
     Query(query): Query<UploadQuery>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response
 where
     H: HookDispatcher + Clone + 'static,
@@ -622,19 +625,51 @@ where
     if let Err(response) = authorize(&state, &headers, query.user_id.as_deref()).await {
         return response;
     }
-    let sha256 = hex::encode(Sha256::digest(&body));
+    if fs::create_dir_all(&state.files_dir).is_err() {
+        return internal_error();
+    }
+    let temp_path = state
+        .files_dir
+        .join(format!(".upload-{}.tmp", crate::new_ulid()));
+    let mut temp_file = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+    {
+        Ok(file) => file,
+        Err(_) => return internal_error(),
+    };
+    let mut hasher = Sha256::new();
+    let mut total_bytes = 0usize;
+    if let Err(response) =
+        stream_body_to_temp(&mut temp_file, body, &mut hasher, &mut total_bytes).await
+    {
+        drop(temp_file);
+        let _ = fs::remove_file(&temp_path);
+        return response;
+    }
+    if temp_file.sync_all().is_err() {
+        drop(temp_file);
+        let _ = fs::remove_file(&temp_path);
+        return internal_error();
+    }
+    drop(temp_file);
+
+    let sha256 = hex::encode(hasher.finalize());
     let relative_path = cas_relative_path(&sha256);
     let absolute_path = state.files_dir.join(&relative_path);
     if let Some(parent) = absolute_path.parent()
         && let Err(_) = fs::create_dir_all(parent)
     {
+        let _ = fs::remove_file(&temp_path);
         return internal_error();
     }
-    if !absolute_path.exists()
-        && let Err(_) = write_cas_atomically(&absolute_path, &sha256, &body)
-    {
+    let preexisting = absolute_path.exists();
+    if publish_cas_temp(&temp_path, &absolute_path).is_err() {
+        let _ = fs::remove_file(&temp_path);
         return internal_error();
     }
+    let created_cas_file = !preexisting;
 
     let mime_type = content_type(&headers);
     let file = FileRecord {
@@ -642,7 +677,7 @@ where
         disk_path: relative_path.to_string_lossy().replace('\\', "/"),
         thumb_path: None,
         mime_type,
-        size_bytes: body.len() as i64,
+        size_bytes: total_bytes as i64,
         width: None,
         height: None,
         duration_ms: None,
@@ -650,12 +685,52 @@ where
     };
     let mxc = format!("mxc://{}/{}", state.server_name, sha256);
     let repository = Repository::new(&state.pool);
-    if repository.insert_file(&file).await.is_err()
-        || repository.upsert_media_map(&mxc, &sha256).await.is_err()
-    {
+    if repository.insert_file(&file).await.is_err() {
+        // Best-effort cleanup: only remove an object this upload published,
+        // never a pre-existing/deduplicated CAS file. Crash/races between
+        // publication and DB insert can still leave orphans for GC.
+        if created_cas_file {
+            let _ = fs::remove_file(&absolute_path);
+        }
+        return internal_error();
+    }
+    if repository.upsert_media_map(&mxc, &sha256).await.is_err() {
+        // The published object is referenced by the inserted files row, so
+        // keep it; a retry of the same upload can recreate the media map.
         return internal_error();
     }
     (StatusCode::OK, Json(json!({"content_uri": mxc}))).into_response()
+}
+
+async fn stream_body_to_temp(
+    file: &mut fs::File,
+    mut body: Body,
+    hasher: &mut Sha256,
+    total_bytes: &mut usize,
+) -> Result<(), Response> {
+    loop {
+        let frame = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
+        let Some(frame) = frame else {
+            return Ok(());
+        };
+        let frame = frame.map_err(|_| internal_error())?;
+        let Ok(chunk) = frame.into_data() else {
+            continue;
+        };
+        if chunk.is_empty() {
+            continue;
+        }
+        if chunk.len() > MAX_UPLOAD_BYTES.saturating_sub(*total_bytes) {
+            return Err(matrix_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "M_TOO_LARGE",
+                "Media upload exceeds the 20 MiB limit",
+            ));
+        }
+        file.write_all(&chunk).map_err(|_| internal_error())?;
+        hasher.update(&chunk);
+        *total_bytes += chunk.len();
+    }
 }
 
 async fn download_media<H>(
@@ -725,32 +800,17 @@ fn content_type(headers: &HeaderMap) -> String {
         .to_owned()
 }
 
-fn write_cas_atomically(final_path: &Path, sha256: &str, body: &[u8]) -> std::io::Result<()> {
-    let parent = final_path
-        .parent()
-        .ok_or_else(|| std::io::Error::other("CAS path has no parent"))?;
-    let temp_path = parent.join(format!(".{sha256}.{}.tmp", crate::new_ulid()));
-    let write_result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)?;
-        file.write_all(body)?;
-        file.sync_all()?;
-        if final_path.exists() {
-            fs::remove_file(&temp_path)?;
-        } else {
-            // Same-directory rename publishes the completed temporary file.
-            // A concurrent upload has the same SHA-256 and therefore identical
-            // bytes; replacing that path is safe and keeps one CAS object.
-            fs::rename(&temp_path, final_path)?;
-        }
-        Ok(())
-    })();
-    if write_result.is_err() && temp_path.exists() {
-        let _ = fs::remove_file(&temp_path);
+fn publish_cas_temp(temp_path: &Path, final_path: &Path) -> std::io::Result<bool> {
+    if final_path.exists() {
+        fs::remove_file(temp_path)?;
+        Ok(false)
+    } else {
+        // Same-directory rename publishes the completed temporary file.
+        // A concurrent upload has the same SHA-256 and therefore identical
+        // bytes; replacing that path is safe and keeps one CAS object.
+        fs::rename(temp_path, final_path)?;
+        Ok(true)
     }
-    write_result
 }
 
 fn media_not_found() -> Response {
@@ -761,12 +821,16 @@ fn media_not_found() -> Response {
     )
 }
 
-async fn unrecognized(method: Method, OriginalUri(uri): OriginalUri) -> Response {
-    let path_class = if uri.path().starts_with("/_matrix/") {
+fn sanitized_path_class(path: &str) -> &'static str {
+    if path.starts_with("/_matrix/") {
         "/_matrix/*"
     } else {
         "/<unmatched>"
-    };
+    }
+}
+
+async fn unrecognized(method: Method, OriginalUri(uri): OriginalUri) -> Response {
+    let path_class = sanitized_path_class(uri.path());
     tracing::warn!(
         plugin = %"core",
         method = %method,
@@ -777,6 +841,21 @@ async fn unrecognized(method: Method, OriginalUri(uri): OriginalUri) -> Response
         StatusCode::NOT_FOUND,
         "M_UNRECOGNIZED",
         "Unrecognized request",
+    )
+}
+
+async fn method_not_allowed(method: Method, OriginalUri(uri): OriginalUri) -> Response {
+    let path_class = sanitized_path_class(uri.path());
+    tracing::warn!(
+        plugin = %"core",
+        method = %method,
+        path = path_class,
+        "method not allowed for Matrix API path"
+    );
+    matrix_error(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "M_UNRECOGNIZED",
+        "Method not allowed for this endpoint",
     )
 }
 
@@ -1151,8 +1230,13 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let path = root.join(cas_relative_path(&sha));
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        write_cas_atomically(&path, &sha, b"immutable test bytes").unwrap();
-        write_cas_atomically(&path, &sha, b"immutable test bytes").unwrap();
+        let first_temp = root.join(".first.tmp");
+        fs::write(&first_temp, b"immutable test bytes").unwrap();
+        assert!(publish_cas_temp(&first_temp, &path).unwrap());
+        let second_temp = root.join(".second.tmp");
+        fs::write(&second_temp, b"immutable test bytes").unwrap();
+        assert!(!publish_cas_temp(&second_temp, &path).unwrap());
+        assert!(!second_temp.exists());
         assert_eq!(fs::read(path).unwrap(), b"immutable test bytes");
     }
 
