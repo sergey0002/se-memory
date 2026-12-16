@@ -54,7 +54,9 @@
 - `router_with_hooks` принимает `HookDispatcher` (по умолчанию
   `NoopHookDispatcher`); HTTP send/state пути используют `Ingestor::with_hooks`,
   поэтому pre-commit hook пишет в ту же TX и его ошибка даёт `500 M_UNKNOWN` с
-  полным откатом (проверено HTTP-тестом).
+  полным откатом (проверено HTTP-тестом). `HookEngine` задачи 08 можно передать
+  тем же injection API; при rollback ошибки он пишет failure audit после
+  отката основной транзакции.
 
 ## Tests and limits
 

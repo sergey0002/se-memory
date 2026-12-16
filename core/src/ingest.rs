@@ -124,14 +124,32 @@ pub enum HookOutcome {
 #[error("{message}")]
 pub struct HookError {
     pub message: String,
+    /// Optional audit context for failures that need to be recorded after the
+    /// ingest transaction has been rolled back.
+    pub failure: Option<HookFailure>,
 }
 
 impl HookError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            failure: None,
         }
     }
+
+    pub fn with_failure(mut self, failure: HookFailure) -> Self {
+        self.failure = Some(failure);
+        self
+    }
+}
+
+/// Durable audit data for a failed hook invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookFailure {
+    pub hook: String,
+    pub plugin: String,
+    pub event_id: Option<String>,
+    pub error: String,
 }
 
 /// Transaction handle passed to `pre_commit` hooks: the hook runs inside the
@@ -182,6 +200,11 @@ pub trait HookDispatcher: Send + Sync {
     ) -> Result<HookOutcome, HookError>;
 
     async fn post_commit(&self, events: &[NormalizedEvent]);
+
+    /// Called only after ingest has rolled back its transaction. Dispatchers
+    /// that own an audit pool can persist rollback failures here. Kept
+    /// optional to preserve existing HookDispatcher implementations.
+    async fn after_rollback(&self, _failure: &HookFailure) {}
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -243,7 +266,13 @@ impl<'a, H: HookDispatcher> Ingestor<'a, H> {
                         .await?;
                 {
                     let mut hook_tx = HookTx::Sqlite(&mut tx);
-                    run_pre_commit(&self.hooks, &mut hook_tx, events).await?;
+                    if let Err(error) = run_pre_commit(&self.hooks, &mut hook_tx, events).await {
+                        tx.rollback().await?;
+                        if let Some(failure) = &error.failure {
+                            self.hooks.after_rollback(failure).await;
+                        }
+                        return Err(error.into());
+                    }
                 }
                 tx.commit().await?;
                 report
@@ -260,7 +289,13 @@ impl<'a, H: HookDispatcher> Ingestor<'a, H> {
                 .await?;
                 {
                     let mut hook_tx = HookTx::Postgres(&mut tx);
-                    run_pre_commit(&self.hooks, &mut hook_tx, events).await?;
+                    if let Err(error) = run_pre_commit(&self.hooks, &mut hook_tx, events).await {
+                        tx.rollback().await?;
+                        if let Some(failure) = &error.failure {
+                            self.hooks.after_rollback(failure).await;
+                        }
+                        return Err(error.into());
+                    }
                 }
                 tx.commit().await?;
                 report
@@ -272,7 +307,13 @@ impl<'a, H: HookDispatcher> Ingestor<'a, H> {
                         .await?;
                 {
                     let mut hook_tx = HookTx::MySql(&mut tx);
-                    run_pre_commit(&self.hooks, &mut hook_tx, events).await?;
+                    if let Err(error) = run_pre_commit(&self.hooks, &mut hook_tx, events).await {
+                        tx.rollback().await?;
+                        if let Some(failure) = &error.failure {
+                            self.hooks.after_rollback(failure).await;
+                        }
+                        return Err(error.into());
+                    }
                 }
                 tx.commit().await?;
                 report
@@ -317,7 +358,15 @@ impl<'a, H: HookDispatcher> Ingestor<'a, H> {
                 .await?;
                 {
                     let mut hook_tx = HookTx::Sqlite(&mut tx);
-                    run_pre_commit(&self.hooks, &mut hook_tx, std::slice::from_ref(event)).await?;
+                    if let Err(error) =
+                        run_pre_commit(&self.hooks, &mut hook_tx, std::slice::from_ref(event)).await
+                    {
+                        tx.rollback().await?;
+                        if let Some(failure) = &error.failure {
+                            self.hooks.after_rollback(failure).await;
+                        }
+                        return Err(error.into());
+                    }
                 }
                 tx.commit().await?;
                 self.hooks.post_commit(std::slice::from_ref(event)).await;
@@ -338,7 +387,15 @@ impl<'a, H: HookDispatcher> Ingestor<'a, H> {
                 .await?;
                 {
                     let mut hook_tx = HookTx::Postgres(&mut tx);
-                    run_pre_commit(&self.hooks, &mut hook_tx, std::slice::from_ref(event)).await?;
+                    if let Err(error) =
+                        run_pre_commit(&self.hooks, &mut hook_tx, std::slice::from_ref(event)).await
+                    {
+                        tx.rollback().await?;
+                        if let Some(failure) = &error.failure {
+                            self.hooks.after_rollback(failure).await;
+                        }
+                        return Err(error.into());
+                    }
                 }
                 tx.commit().await?;
                 self.hooks.post_commit(std::slice::from_ref(event)).await;
@@ -359,7 +416,15 @@ impl<'a, H: HookDispatcher> Ingestor<'a, H> {
                 .await?;
                 {
                     let mut hook_tx = HookTx::MySql(&mut tx);
-                    run_pre_commit(&self.hooks, &mut hook_tx, std::slice::from_ref(event)).await?;
+                    if let Err(error) =
+                        run_pre_commit(&self.hooks, &mut hook_tx, std::slice::from_ref(event)).await
+                    {
+                        tx.rollback().await?;
+                        if let Some(failure) = &error.failure {
+                            self.hooks.after_rollback(failure).await;
+                        }
+                        return Err(error.into());
+                    }
                 }
                 tx.commit().await?;
                 self.hooks.post_commit(std::slice::from_ref(event)).await;
@@ -476,10 +541,10 @@ async fn run_pre_commit<H: HookDispatcher>(
     hooks: &H,
     tx: &mut HookTx<'_>,
     events: &[NormalizedEvent],
-) -> Result<(), IngestError> {
+) -> Result<(), HookError> {
     match hooks.pre_commit(tx, events).await? {
         HookOutcome::Continue => Ok(()),
-        HookOutcome::Rollback => Err(HookError::new("hook requested rollback").into()),
+        HookOutcome::Rollback => Err(HookError::new("hook requested rollback")),
     }
 }
 
