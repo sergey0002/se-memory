@@ -1,6 +1,6 @@
 # Ingest pipeline (задача 04, M1)
 
-**Обновлено:** 2026-12-16, задачи 04–05, ветка `feat/05-matrix-cs-ingest`.
+**Обновлено:** 2026-12-16, задачи 04–08, ветка `feat/08-hook-engine`.
 Описывает реализованный единый SQL-путь записи; план и приёмка находятся в
 `.doc/plan/se-memory/tasks/04-ingest-pipeline.md`.
 
@@ -55,16 +55,22 @@
 
 ## Hooks
 
-- `HookDispatcher::{pre_commit(tx: &mut HookTx<'_>, events), post_commit(events)}` —
-  публичный async trait. `HookTx` — enum над активным соединением транзакции
-  (`Sqlite(&mut SqliteConnection)`, `Postgres(&mut PgConnection)`,
+- `HookDispatcher::{pre_commit(tx: &mut HookTx<'_>, events), post_commit(events)}`
+  — публичный async trait; обратная совместимость сохранена, `after_rollback`
+  имеет default no-op implementation. `HookTx` — enum над активным соединением
+  транзакции (`Sqlite(&mut SqliteConnection)`, `Postgres(&mut PgConnection)`,
   `MySql(&mut MySqlConnection)`) с методами `dialect()` и `execute(sql)`;
-  типизированные запросы возможны через match по вариантам. `pre_commit`
-  выполняется внутри открытой транзакции батча, поэтому хук пишет в БД
-  атомарно с ingest; `Err`/`HookOutcome::Rollback` откатывают и события, и
-  запись хука (проверено тестом `hook_tx_writes_inside_transaction_and_rolls_back_with_it`).
-  `post_commit` вызывается только после успешного commit. `NoopHookDispatcher` —
-  реализация по умолчанию. Задача 08 реализует диспетчер поверх этого трейта.
+  типизированные запросы доступны через match по вариантам.
+- Задача 08 реализовала `HookEngine` поверх этого seam: ingest автоматом
+  эмитит `message.created`, `message.updated` (m.replace) и `message.deleted`
+  (redaction); дополнительные системные/plugin events доступны через общий
+  HookEvent emit API. `pre_commit` выполняется внутри открытой транзакции;
+  `post_commit` только после успешного commit. `NoopHookDispatcher` остаётся
+  реализацией по умолчанию.
+- Для rollback failures ingest сначала явно откатывает транзакцию, потом
+  зовёт `after_rollback`; Engine записывает аудит через отдельный pool.
+  Продолженные ошибки аудируются внутри ingest TX с `rolled_back=false`.
+  Подробности API/событий/ограничений — [hooks.md](hooks.md).
 
 ## Тесты и ограничения
 
