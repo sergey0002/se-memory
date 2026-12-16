@@ -1,6 +1,6 @@
 # Ingest pipeline (задача 04, M1)
 
-**Обновлено:** 2026-12-16, задачи 04–08, ветка `feat/08-hook-engine`.
+**Обновлено:** 2026-12-16, задачи 04–08 и аудит задачи 04, ветка `fix/audit-04`.
 Описывает реализованный единый SQL-путь записи; план и приёмка находятся в
 `.doc/plan/se-memory/tasks/04-ingest-pipeline.md`.
 
@@ -18,27 +18,57 @@
   Matrix SDK и сохраняет неизвестные поля/типы без потерь. Обязательные поля
   валидируются; для import создаётся стабильный
   `import:{source_id}:{external_id}`.
+- `sender` в Matrix envelope опционален (валидация обязательности не вводилась):
+  при отсутствии `events.sender_id`/`messages.sender_id` получают `NULL`, реакции
+  без `sender` не создаются; для `m.room.member` субъект по-прежнему берётся из
+  `state_key` (с fallback на `sender`).
 - Поддержана классификация `m.room.message`, замен `m.replace`, `m.room.member`,
   `m.room.name`, `m.room.topic`, `m.room.redaction` и `m.reaction`. Неизвестные
-  типы сохраняются в `events`, но не получают проекцию.
+  типы и `m.room.encrypted` сохраняются в `events`, но не получают проекцию.
 
 ## Транзакция и проекции
 
 - Один `ingest` = одна транзакция для всего батча. Диспетчеризация выполняется
   через `DbPool::{Sqlite,Postgres,MySql}`. SQL параметризован и использует
-  dialect placeholders; PostgreSQL/SQLite применяют `ON CONFLICT DO NOTHING`,
-  MySQL — проверка существования `SELECT ... FOR UPDATE` + обычный INSERT для
-  events/messages (не `INSERT IGNORE` и не `rows_affected()`, т.к. sqlx-mysql
-  включает FOUND_ROWS и ON DUPLICATE KEY возвращает 1 даже для дубля);
-  прочие INSERT используют `ON DUPLICATE KEY UPDATE pk = pk` без `INSERT IGNORE`,
-  чтобы не проглатывать FK и другие ошибки. Аналогично исправлены вставки в
-  `core/src/repo.rs` (`insert_event_and_message`, `insert_file`,
-  `insert_attachment`, `insert_send_txn`): SQLite/PG `RETURNING`, MySQL —
-  явная проверка существования.
-- До записи события создаются placeholder chat/participant/chat-participant
-  записи; поэтому первые сообщения допускают участников-призраков. Member
-  state обновляет display name, membership, join/leave timestamps; name/topic
-  state обновляет chat.
+  dialect placeholders; PostgreSQL/SQLite применяют `ON CONFLICT (...) DO
+  NOTHING`, MySQL для events/messages — проверку существования `SELECT ...
+  FOR UPDATE` + обычный INSERT (не `INSERT IGNORE` и не `rows_affected()`, т.к.
+  sqlx-mysql включает FOUND_ROWS и ON DUPLICATE KEY возвращает 1 даже для
+  дубля). Если при MySQL INSERT events/messages всё же возникает гонка, код
+  ошибки `ER_DUP_ENTRY` (1062) трактуется как duplicate: events → `inserted =
+  false` без проекции, messages → `projected = false`; остальные ошибки
+  пробрасываются, транзакция при 1062 не считается аварийной.
+- Чаты и участники резолвятся внутри уже открытой TX, а не через
+  `conflict_nothing`: для `chats` ищется существующая строка по
+  `(source_id, external_id = event.chat)` или по `chat_id = event.chat`; для
+  `participants` — по `(source_id, external_id)` или `participant_id`. Если
+  строка найдена (в т.ч. предсозданная `Repository` с ULID PK и
+  `external_id = Some(...)`, либо с `chat_id`/`participant_id` = Matrix ID и
+  `external_id = NULL`), используется её фактический PK; если не найдена —
+  выполняется обычный INSERT с `chat_id = external_id = event.chat`
+  (participant аналогично) и этот PK используется дальше. Резолв кэшируется в
+  `HashMap` на батч и применяется во всех последующих записях: `events`,
+  `messages`, `chat_participants`, `reactions`, state updates, attachment и
+  поиске `project_id`; события одного батча видят созданные ранее
+  чаты/участников. Поэтому оба уникальных ограничения закрыты без PK-хака.
+  Для остальных идемпотентных INSERT (`events`/`messages` SQLite/PG,
+  `attachments`, `reactions`, `chat_participants`) `conflict_nothing` на
+  SQLite/PG даёт `ON CONFLICT (...) DO NOTHING`, а на MySQL — no-op `ON
+  DUPLICATE KEY UPDATE <первая колонка> = <первая колонка>` без `INSERT
+  IGNORE` (это первая колонка переданного ключа, а не обязательно PK; FK и
+  прочие ошибки не проглатываются).
+- В `core/src/repo.rs` MySQL-хелперы `insert_new_bool!` (`insert_file`,
+  `insert_attachment`) и `insert_send_txn` неатомарный SELECT+INSERT заменены
+  на обычный INSERT без `ON DUPLICATE KEY`/`INSERT IGNORE`: только ошибка
+  `ER_DUP_ENTRY` (код 1062) возвращает `false`, остальные ошибки (включая FK)
+  пробрасываются. SQLite/PG по-прежнему используют `RETURNING` + `ON CONFLICT
+  DO NOTHING`. `insert_event_and_message` сохраняет проверку существования
+  `SELECT ... FOR UPDATE` в MySQL TX.
+- До записи события резолвятся (или создаются как placeholder) chat, участники
+  `sender`/member-subject и `chat_participants`; поэтому первые сообщения
+  допускают участников-призраков. Member state обновляет display name,
+  membership, join/leave timestamps по фактическому `participant_id`; name/topic
+  state обновляет chat по фактическому `chat_id`.
 - Проекции выполняются только если строка `events` реально вставлена. Message
   body берётся из `content.body`, для замены — из `m.new_content`; проекция
   хранит тип, reply/thread, provenance, content metadata и fast-path
@@ -75,11 +105,15 @@
 ## Тесты и ограничения
 
 - `core/tests/ingest.rs`: SQLite интеграционный тест; env-gated PostgreSQL и
-  MySQL smoke через `SEMEMORY_TEST_PG_URL` / `SEMEMORY_TEST_MYSQL_URL`.
-  Проверяются batch member/message/reply, повторы, edit/redaction, missing
-  original, FK rollback, hook rollback/commit и запись хука в TX, mxc→CAS
-  attachment, metadata-only, импортные ID, реакции, thread и multi-project
-  fast-path.
+  MySQL smoke через `SEMEMORY_TEST_PG_URL` / `SEMEMORY_TEST_MYSQL_URL` (общий
+  `ingest_scenarios` гоняется на всех трёх бэкендах). Проверяются batch
+  member/message/reply, повторы (включая повтор edit/redaction новым батчем),
+  edit/redaction, missing original, повтор старого edit не откатывает новое
+  состояние, `m.room.encrypted`/неизвестные типы только в `events`, FK rollback,
+  hook rollback/commit и запись хука в TX, mxc→CAS attachment, metadata-only,
+  импортные ID, реакции, thread, multi-project fast-path, а также резолв
+  предсозданных чатов/участников (ULID PK + `external_id`, PK = Matrix ID +
+  `external_id = NULL`).
 - HTTP sink подключён задачей 05; hook engine — задача 08; media upload — задача 06.
   Шифрованные `m.room.encrypted` и неизвестные Matrix event types сохраняются
   как raw events без проекции. Source registration не является частью ingest.

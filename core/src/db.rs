@@ -69,6 +69,16 @@ pub enum DbError {
     InvalidUpsert(String),
 }
 
+/// Whether a sqlx error is MySQL `ER_DUP_ENTRY` (SQLSTATE 23000, code 1062).
+/// Used to turn concurrent duplicate inserts into idempotent `false` results
+/// without masking foreign-key or other database errors.
+pub(crate) fn is_mysql_duplicate(error: &sqlx::Error) -> bool {
+    matches!(
+        error,
+        sqlx::Error::Database(database) if database.code().as_deref() == Some("1062")
+    )
+}
+
 /// Portable syntax rules derived from the active backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dialect {

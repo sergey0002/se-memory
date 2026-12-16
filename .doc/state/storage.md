@@ -1,6 +1,6 @@
 # Хранилище и SQL-слой (задача 02, M1)
 
-**Обновлено:** 2026-12-16, задачи 02–04, ветка `feat/04-ingest`.
+**Обновлено:** 2026-12-16, задачи 02–04 и аудит задачи 04, ветка `fix/audit-04`.
 Фактическое состояние кода; план SQL-слоя — `.doc/plan/se-memory/tasks/02-sqlx-drivers-migrations.md`,
 схемы и репозиториев — `.doc/plan/se-memory/tasks/03-core-schema-repositories.md`.
 
@@ -112,12 +112,15 @@ warnings`, тесты workspace на SQLite; job `test-db` — матрица
 
 ## Тесты
 
-`cargo test` (дефолтные фичи): **158** тестов — 134 unit в `core`,
-10 интеграционных CLI (`tests/cli.rs`), 2 env-gated DB migration smoke
-(`core/tests/db_integration.rs`), 1 cross-process `core/tests/logging_init.rs`,
-3 schema/repository tests (`core/tests/schema.rs`), 4 ingest tests
-(`core/tests/ingest.rs`), 4 CS-ingest tests (`core/tests/cs_ingest.rs`).
-`cargo test --no-default-features`: 157.
+`cargo test` (дефолтные фичи): **182** теста (проверено
+`cargo test --workspace -- --list`) — 139 unit в `core` и 43 интеграционных:
+10 CLI (`tests/cli.rs`), 2 env-gated DB migration smoke
+(`core/tests/db_integration.rs`), 4 CS-ingest (`core/tests/cs_ingest.rs`),
+17 hooks (`core/tests/hooks.rs`), 2 HS-shim (`core/tests/hs_shim.rs`),
+4 ingest (`core/tests/ingest.rs`), 1 cross-process
+(`core/tests/logging_init.rs`), 3 schema/repository (`core/tests/schema.rs`).
+`cargo test --no-default-features`: **181** (138 unit + 43; без `ai`/`mcp`
+на один cfg-тест меньше в `bootstrap::compiled_modules`).
 
 - `db.rs` unit: диалекты (placeholder/upsert/FTS/skip-locked), кламп пула,
   валидатор имён миграций (валидные/невалидные оба формата), sha256-чексумма,
