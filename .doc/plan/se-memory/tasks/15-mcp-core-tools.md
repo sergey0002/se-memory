@@ -13,7 +13,7 @@ Read-side §15 ТЗ: rmcp-сервер, stdio + Streamable HTTP на loopback с
 ## Работы
 
 - [ ] Транспорты: stdio (CLI-агенты) и Streamable HTTP `127.0.0.1:{mcp_port}/mcp` с bearer из `mcp_bearer_env`; bind только loopback по умолчанию (NFR-6)
-- [ ] Tools v1: `list_projects`, `list_sources`, `list_chats`, `get_messages`, `search_messages`, `get_context`, `get_thread`, `get_coverage` (параметры/ответы — таблица §15)
+- [ ] Tools v1: `list_projects`, `list_sources`, `list_chats`, `get_messages`, `search_messages`, `get_context`, `get_thread`, `get_coverage`, плюс недорогие `list_participants(chat_id)` и `get_chat_info(chat_id)` (аудит X-M5: «кто участвовал в чате» — частый агентский запрос, данные уже в core) (параметры/ответы — таблица §15 для core; два последних — по тому же компактному стилю)
 - [ ] Экономия токенов: обязательный `limit` у всех списочных tools (потолки: chats ≤50, messages ≤100, hits ≤50), курсор `(origin_server_ts,event_id)` вместо offset, проекция `fields`, сниппеты ±120 символов в поиске, компактный JSON без обёрток
 - [ ] `search_messages` через `SearchProvider` задачи 03: провайдер возвращает только `event_id`+score на своём диалекте (FTS5/tsvector/FULLTEXT; LIKE-fallback — с пометкой в ответе), сниппет ±120 симв вокруг совпадения собирает приложение из `text_body` (для сессионных сообщений — из `normalized_body`, если заполнен: задача 19, аудит B3), чтобы все три бэкенда отдавали одинаково устроенный ответ
 - [ ] `get_messages`: лента по фильтрам chat/project/date/sender; удалённые (`is_deleted`) не отдаются; вложения — только ссылки/метаданные, не контент

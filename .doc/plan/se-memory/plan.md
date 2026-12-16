@@ -20,11 +20,12 @@
 4. **Session Memory не входит в M1–M7 ТЗ.** По «Бесконечным сессиям» вставляется как **M4.5** между M4 и M5; её JSONL-парсер переиспользуется bulk-импортёром в M5 (не пишется дважды).
 5. **Эмбеддинги/LLM** — только через единый OpenAI-compatible endpoint из конфига (как в ТЗ §18), без ML-фреймворков в бинарнике; конкретные имена моделей в примерах конфига ТЗ — плейсхолдеры, фактические значения берутся из env/конфига узла.
 6. **Ladybug** — не «берём», а валидируем на M6 (задача 24): до валидации GraphStore реализован поверх SQL, схема графа от этого не зависит.
+7. **Направление Matrix-интеграции (внешняя ревизия, пункт B1; сверено со спецификацией Matrix Appservice API):** вариант α — sink = mini-homeserver. Основной приём — **CS API от мостов** (`as_token` + `?user_id=` identity assertion: `/rooms/{id}/send`, `/state`, register, media upload, §8.2 ТЗ); endpoint `PUT /_matrix/app/v1/transactions/{txnId}` на приём **не реализуется** — по спецификации его шлёт homeserver appservice-у, не наоборот (ТЗ §8.1/FR-1.1 в этой части фактически неверны, задачи 05/06 переписаны). Токены: входящие от моста — `as_token`, исходящие sink→мост (если понадобятся) — `hs_token`. Все мосты — только с `encryption: false` (B4).
 
 ## Целевая архитектура (кратко)
 
 ```
-mautrix-мосты / agent-bridges ──PUT /_matrix/app/v1/transactions/{txnId}──► SINK (axum)
+mautrix-мосты / agent-bridges ──CS API (as_token+user_id): send/state/register/media──► SINK (axum)
 importers (JSONL/экспорты)    ──ingest(provenance)────────────────────────►   │
                                                                               ▼
                                           ingest() → events (raw JSON) + messages (проекция)
@@ -55,11 +56,11 @@ importers (JSONL/экспорты)    ──ingest(provenance)──────
 | 02 | Драйверы sqlx (SQLite/PostgreSQL/MySQL), `SqlDriver`/`Dialect`, пулы, раннер миграций (common + per-backend) | [tasks/02-sqlx-drivers-migrations.md](tasks/02-sqlx-drivers-migrations.md) | 01 |
 | 03 | Схема ядра по ТЗ §7: доменные и `core_*` таблицы, индексы, ULID, репозитории, FTS-миграции | [tasks/03-core-schema-repositories.md](tasks/03-core-schema-repositories.md) | 02 |
 | 04 | Ingest-пайплайн: `NormalizedEvent`, `ingest()` для live/backfill/import, проекция в messages, правки/удаления, дедуп транзакций, CAS-заглушка медиа | [tasks/04-ingest-pipeline.md](tasks/04-ingest-pipeline.md) | 03 |
-| 05 | Matrix-sink: `PUT /_matrix/app/v1/transactions/{txnId}`, проверка `as_token`, одна TX на батч, идемпотентный повтор | [tasks/05-matrix-sink-transactions.md](tasks/05-matrix-sink-transactions.md) | 04 |
-| 06 | Минимальный homeserver-shim (§8.2 ТЗ) + CAS-файловое хранилище (SHA-256, дедуп, очередь загрузки медиа) | [tasks/06-hs-shim-and-media-cas.md](tasks/06-hs-shim-and-media-cas.md) | 05 |
+| 05 | CS-приём от мостов: identity assertion (`as_token`+`user_id`), маппинг токен→source (`core_appservices`), `/rooms/{id}/send` и `/state` → `ingest()`, идемпотентность send-txnId. Входящий `/transactions` НЕ реализуется (направление HS→AS) | [tasks/05-matrix-cs-ingest.md](tasks/05-matrix-cs-ingest.md) | 04 |
+| 06 | HS-shim: фаза A — спайк по логам реального моста (контракт CS-вызовов, гейт: мост стартует и доставляет ≥1 событие), фаза B — полный shim + media upload→CAS с картой mxc↔sha (очередь скачивания медиа не нужна) | [tasks/06-hs-shim-and-media-cas.md](tasks/06-hs-shim-and-media-cas.md) | 05 |
 | 07 | Smoke с mautrix-telegram: live-сообщение end-to-end, лог CS-вызовов → догрузка shim, замер RAM, повтор транзакции без дублей | [tasks/07-mautrix-telegram-live-smoke.md](tasks/07-mautrix-telegram-live-smoke.md) | 05, 06 |
 
-**Критерий M1:** TG-сообщение → `events`+`messages` < 50 мс; повтор txn без дублей; RAM ≤ 30 МБ (SQLite idle); переключение sqlite↔pg↔mysql только конфигом.
+**Критерий M1:** TG-сообщение → `events`+`messages` < 50 мс; повтор send-txnId/транзакции без дублей и без «ядовитого» ретрая (в т.ч. новый txnId при том же event_id, S1); RAM ≤ 30 МБ (SQLite idle); переключение sqlite↔pg↔mysql только конфигом (все три драйвера в бинаре всегда, B3); CI-матрица ×3 СУБД: миграции + ingest-тесты (M9); гейт спайка фазы A задачи 06 пройден до фазы B (B5).
 
 ### M2. Plugin engine
 
