@@ -562,6 +562,58 @@ impl<'a> Repository<'a> {
         Ok(())
     }
 
+    /// Fetch an appservice registration by the SHA-256 hash of its as_token.
+    /// Callers must never pass or log the plaintext token beyond the hash step.
+    pub async fn get_appservice_by_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<Appservice>, RepoError> {
+        let sql = format!(
+            "SELECT token_hash, source_id, appservice_id, connector, sender_localpart, namespaces, registered_at FROM core_appservices WHERE token_hash = {}",
+            self.pool.dialect().placeholder(1)
+        );
+        let row: Option<(String, String, String, String, String, String, String)> = match self.pool
+        {
+            DbPool::Sqlite(pool) => {
+                sqlx::query_as(&sql)
+                    .bind(token_hash)
+                    .fetch_optional(pool)
+                    .await?
+            }
+            DbPool::Postgres(pool) => {
+                sqlx::query_as(&sql)
+                    .bind(token_hash)
+                    .fetch_optional(pool)
+                    .await?
+            }
+            DbPool::MySql(pool) => {
+                sqlx::query_as(&sql)
+                    .bind(token_hash)
+                    .fetch_optional(pool)
+                    .await?
+            }
+        };
+        Ok(row.map(
+            |(
+                token_hash,
+                source_id,
+                appservice_id,
+                connector,
+                sender_localpart,
+                namespaces,
+                registered_at,
+            )| Appservice {
+                token_hash,
+                source_id,
+                appservice_id,
+                connector,
+                sender_localpart,
+                namespaces,
+                registered_at,
+            },
+        ))
+    }
+
     /// Insert a Matrix client send transaction key. False means it was already
     /// seen (idempotent response path for task 05).
     pub async fn insert_send_txn(&self, send: &SendTxn) -> Result<bool, RepoError> {

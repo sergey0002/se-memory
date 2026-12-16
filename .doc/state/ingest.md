@@ -1,6 +1,6 @@
 # Ingest pipeline (задача 04, M1)
 
-**Обновлено:** 2026-12-16, ветка `feat/04-ingest`.
+**Обновлено:** 2026-12-16, задачи 04–05, ветка `feat/05-matrix-cs-ingest`.
 Описывает реализованный единый SQL-путь записи; план и приёмка находятся в
 `.doc/plan/se-memory/tasks/04-ingest-pipeline.md`.
 
@@ -74,6 +74,6 @@
   original, FK rollback, hook rollback/commit и запись хука в TX, mxc→CAS
   attachment, metadata-only, импортные ID, реакции, thread и multi-project
   fast-path.
-- HTTP sink — задача 05; hook engine — задача 08; media upload — задача 06.
+- HTTP sink подключён задачей 05; hook engine — задача 08; media upload — задача 06.
   Шифрованные `m.room.encrypted` и неизвестные Matrix event types сохраняются
   как raw events без проекции. Source registration не является частью ingest.

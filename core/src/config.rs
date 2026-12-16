@@ -179,6 +179,7 @@ impl Default for AppConfig {
 #[serde(default)]
 pub struct ServerConfig {
     pub bind: String,
+    pub server_name: String,
     pub appservice_port: u16,
     pub api_port: u16,
     pub mcp_port: u16,
@@ -190,6 +191,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         ServerConfig {
             bind: "127.0.0.1".to_string(),
+            server_name: "localhost".to_string(),
             appservice_port: 8080,
             api_port: 8085,
             mcp_port: 8090,
@@ -629,6 +631,7 @@ mod tests {
     fn empty_yaml_yields_spec_defaults() {
         let cfg = AppConfig::load_from_str("{}").expect("empty doc must load");
         assert_eq!(cfg.server.bind, "127.0.0.1");
+        assert_eq!(cfg.server.server_name, "localhost");
         assert_eq!(cfg.server.appservice_port, 8080);
         assert_eq!(cfg.server.api_port, 8085);
         assert_eq!(cfg.server.mcp_port, 8090);
@@ -678,6 +681,7 @@ mod tests {
         let yaml = r#"
 server:
   bind: 127.0.0.1
+  server_name: matrix.example.org
   appservice_port: 18080
   api_port: 18085
   mcp_port: 18090
@@ -715,6 +719,7 @@ plugins_dir: plugins
 connectors_dir: matrix_connectors
 "#;
         let cfg = AppConfig::load_from_str(yaml).expect("spec yaml must load");
+        assert_eq!(cfg.server.server_name, "matrix.example.org");
         assert_eq!(cfg.server.appservice_port, 18080);
         assert_eq!(cfg.server.api_port, 18085);
         assert_eq!(cfg.server.mcp_port, 18090);

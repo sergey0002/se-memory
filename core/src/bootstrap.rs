@@ -41,6 +41,7 @@ pub struct BootstrapInfo {
     /// (see [`compiled_modules`]); step 3 of the bootstrap order.
     pub compiled_modules: Vec<&'static str>,
     pub bind: IpAddr,
+    pub server_name: String,
     pub appservice_port: u16,
     pub api_port: u16,
     pub mcp_port: u16,
@@ -57,6 +58,7 @@ pub fn bootstrap(config: &AppConfig) -> Result<BootstrapInfo, ConfigError> {
         driver,
         compiled_modules: compiled_modules(),
         bind,
+        server_name: config.server.server_name.clone(),
         appservice_port: config.server.appservice_port,
         api_port: config.server.api_port,
         mcp_port: config.server.mcp_port,
@@ -76,6 +78,7 @@ mod tests {
         let info = bootstrap(&cfg).expect("bootstrap ok");
         assert_eq!(info.driver, DbDriver::Sqlite);
         assert_eq!(info.bind, "127.0.0.1".parse::<IpAddr>().unwrap());
+        assert_eq!(info.server_name, "localhost");
         assert_eq!(info.appservice_port, 8080);
         assert_eq!(info.api_port, 8085);
         assert_eq!(info.mcp_port, 8090);
@@ -87,7 +90,7 @@ mod tests {
     #[test]
     fn bootstrap_propagates_custom_config_values() {
         let yaml = r#"
-server: {bind: "::1", appservice_port: 18080, api_port: 18085, mcp_port: 18090}
+server: {bind: "::1", server_name: "matrix.example.org", appservice_port: 18080, api_port: 18085, mcp_port: 18090}
 db: {driver: postgres}
 logging: {file: var/app.log, level: debug, rotate_mb: 5, keep_files: 2}
 plugins_dir: my_plugins
@@ -97,6 +100,7 @@ connectors_dir: my_connectors
         let info = bootstrap(&cfg).expect("bootstrap ok");
         assert_eq!(info.driver, DbDriver::Postgres);
         assert_eq!(info.bind, "::1".parse::<IpAddr>().unwrap());
+        assert_eq!(info.server_name, "matrix.example.org");
         assert_eq!(info.appservice_port, 18080);
         assert_eq!(info.api_port, 18085);
         assert_eq!(info.mcp_port, 18090);

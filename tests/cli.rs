@@ -6,6 +6,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+fn free_ports(count: usize) -> Vec<u16> {
+    let listeners: Vec<_> = (0..count)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("reserve a free port"))
+        .collect();
+    listeners
+        .iter()
+        .map(|listener| listener.local_addr().unwrap().port())
+        .collect()
+}
+
 fn binary() -> PathBuf {
     option_env!("CARGO_BIN_EXE_se-memory")
         .or_else(|| option_env!("CARGO_BIN_EXE_se_memory"))
@@ -147,8 +157,12 @@ fn serve_writes_startup_line_to_log_and_waits() {
     let log = dir.join("logs/app.log");
     let cfg = dir.join("config.yaml");
     let db_path = dir.join("chatsink.db");
+    let ports = free_ports(3);
     let yaml = format!(
-        "logging:\n  file: {}\n  level: info\n  rotate_mb: 50\n  keep_files: 7\ndb:\n  driver: sqlite\n  sqlite:\n    path: {}\n",
+        "server:\n  appservice_port: {}\n  api_port: {}\n  mcp_port: {}\nlogging:\n  file: {}\n  level: info\n  rotate_mb: 50\n  keep_files: 7\ndb:\n  driver: sqlite\n  sqlite:\n    path: {}\n",
+        ports[0],
+        ports[1],
+        ports[2],
         log.display(),
         db_path.display()
     );
