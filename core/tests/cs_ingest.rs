@@ -1,3 +1,4 @@
+use async_trait::async_trait;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -59,7 +60,7 @@ async fn add_appservice(pool: &DbPool) {
             sender_localpart: "bridge".into(),
             namespaces: json!({
                 "users": [
-                    {"exclusive": true, "regex": "@(?:alice|bridge):localhost"}
+                    {"exclusive": true, "regex": "@alice:localhost"}
                 ],
                 "aliases": [],
                 "rooms": []
@@ -258,7 +259,7 @@ async fn cs_api_auth_send_idempotency_state_and_r0_alias() {
     let state = app
         .clone()
         .oneshot(
-            Request::put("/_matrix/client/v3/rooms/!room:localhost/state/m.room.name/")
+            Request::put("/_matrix/client/v3/rooms/!room:localhost/state/m.room.name")
                 .header("authorization", format!("Bearer {TOKEN}"))
                 .body(Body::from(r#"{"name":"General"}"#))
                 .unwrap(),
@@ -339,6 +340,7 @@ async fn send_transaction_and_ingest_roll_back_together_on_pre_commit_failure() 
 
     struct RejectHook;
 
+    #[async_trait]
     impl HookDispatcher for RejectHook {
         async fn pre_commit(
             &self,
@@ -382,6 +384,49 @@ async fn send_transaction_and_ingest_roll_back_together_on_pre_commit_failure() 
             .await
             .is_err()
     );
+    assert_eq!(count(&pool, "events").await, 0);
+    assert_eq!(count(&pool, "messages").await, 0);
+    assert_eq!(count(&pool, "core_send_txns").await, 0);
+    drop(pool);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn http_router_with_hooks_returns_500_and_rolls_back_batch() {
+    use se_memory_core::ingest::{HookDispatcher, HookError, HookOutcome, HookTx, NormalizedEvent};
+    use se_memory_core::sink::matrix_cs::router_with_hooks;
+
+    #[derive(Clone, Copy)]
+    struct RejectHttpHook;
+
+    #[async_trait]
+    impl HookDispatcher for RejectHttpHook {
+        async fn pre_commit(
+            &self,
+            _tx: &mut HookTx<'_>,
+            _events: &[NormalizedEvent],
+        ) -> Result<HookOutcome, HookError> {
+            Err(HookError::new("http hook rollback"))
+        }
+
+        async fn post_commit(&self, _events: &[NormalizedEvent]) {}
+    }
+
+    let dir = test_dir("http-hook");
+    let pool = Arc::new(setup_pool(&dir).await);
+    add_appservice(&pool).await;
+    let app = router_with_hooks(pool.clone(), "localhost", RejectHttpHook);
+    let response = app
+        .oneshot(
+            Request::put("/_matrix/client/v3/rooms/!room:localhost/send/m.room.message/tx-hook?user_id=@alice:localhost")
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .body(Body::from(r#"{"msgtype":"m.text","body":"hook must roll back"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(response_json(response).await["errcode"], "M_UNKNOWN");
     assert_eq!(count(&pool, "events").await, 0);
     assert_eq!(count(&pool, "messages").await, 0);
     assert_eq!(count(&pool, "core_send_txns").await, 0);

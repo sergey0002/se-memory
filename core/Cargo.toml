@@ -33,6 +33,7 @@ graph = []
 media = []
 
 [dependencies]
+async-trait = "0.1"
 axum = { version = "0.8", features = ["json"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive"] }

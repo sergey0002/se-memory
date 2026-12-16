@@ -6,6 +6,7 @@
 
 use crate::db::{DbPool, Dialect};
 use crate::repo::{RepoError, SendTxn};
+use async_trait::async_trait;
 use serde_json::{Value, json};
 use sqlx::{MySql, Postgres, Sqlite, Transaction};
 
@@ -172,7 +173,7 @@ impl HookTx<'_> {
 /// Stable hook seam for task 08. `pre_commit` runs inside the batch
 /// transaction (receives [`HookTx`]); `post_commit` runs only after a
 /// successful commit and must not fail the ingest.
-#[allow(async_fn_in_trait)]
+#[async_trait]
 pub trait HookDispatcher: Send + Sync {
     async fn pre_commit(
         &self,
@@ -186,6 +187,7 @@ pub trait HookDispatcher: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoopHookDispatcher;
 
+#[async_trait]
 impl HookDispatcher for NoopHookDispatcher {
     async fn pre_commit(
         &self,

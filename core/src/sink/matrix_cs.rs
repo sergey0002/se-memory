@@ -20,21 +20,32 @@ use sha2::{Digest, Sha256};
 
 use crate::config::AppConfig;
 use crate::db::DbPool;
-use crate::ingest::{IngestError, Ingestor, NormalizedEvent};
+use crate::ingest::{HookDispatcher, IngestError, Ingestor, NoopHookDispatcher, NormalizedEvent};
 use crate::repo::{Appservice, Repository, SendTxn, Source};
 
 #[derive(Clone)]
-struct AppState {
+struct AppState<H> {
     pool: Arc<DbPool>,
     server_name: String,
+    hooks: H,
 }
 
-/// Build the appservice CS API router. The returned router can be mounted in
-/// the main server or exercised directly with Tower's `oneshot`.
+/// Build the appservice CS API router with the default no-op hook
+/// dispatcher. Task 08 injects its dispatcher via [`router_with_hooks`].
 pub fn router(pool: Arc<DbPool>, server_name: impl Into<String>) -> Router {
+    router_with_hooks(pool, server_name, NoopHookDispatcher)
+}
+
+/// Build the CS API router with an injected [`HookDispatcher`], so the HTTP
+/// path runs the same pre/post-commit hooks as `Ingestor::with_hooks`.
+pub fn router_with_hooks<H>(pool: Arc<DbPool>, server_name: impl Into<String>, hooks: H) -> Router
+where
+    H: HookDispatcher + Clone + 'static,
+{
     let state = AppState {
         pool,
         server_name: server_name.into(),
+        hooks,
     };
     Router::new()
         .route(
@@ -49,8 +60,12 @@ pub fn router(pool: Arc<DbPool>, server_name: impl Into<String>) -> Router {
             "/_matrix/client/v3/rooms/{room_id}/state/{event_type}/{state_key}",
             put(state_event),
         )
-        // Matrix permits an empty state_key; support the trailing-slash form
-        // because a path parameter cannot otherwise represent an empty value.
+        // Matrix permits an empty state_key: canonical path without a
+        // trailing slash, plus the trailing-slash form for compatibility.
+        .route(
+            "/_matrix/client/v3/rooms/{room_id}/state/{event_type}",
+            put(state_event_empty_key),
+        )
         .route(
             "/_matrix/client/v3/rooms/{room_id}/state/{event_type}/",
             put(state_event_empty_key),
@@ -63,13 +78,16 @@ struct SendQuery {
     user_id: Option<String>,
 }
 
-async fn send_event(
-    State(state): State<AppState>,
+async fn send_event<H>(
+    State(state): State<AppState<H>>,
     AxumPath((room_id, event_type, txn_id)): AxumPath<(String, String, String)>,
     Query(query): Query<SendQuery>,
     headers: HeaderMap,
     body: Bytes,
-) -> Response {
+) -> Response
+where
+    H: HookDispatcher + Clone + 'static,
+{
     let auth = match authorize(&state, &headers, query.user_id.as_deref()).await {
         Ok(auth) => auth,
         Err(response) => return response,
@@ -101,7 +119,7 @@ async fn send_event(
         txn_id,
         event_id: Some(event_id),
     };
-    match Ingestor::new(&state.pool)
+    match Ingestor::with_hooks(&state.pool, state.hooks.clone())
         .ingest_send(&auth.appservice.source_id, &event, &send)
         .await
     {
@@ -110,23 +128,29 @@ async fn send_event(
     }
 }
 
-async fn state_event(
-    State(state): State<AppState>,
+async fn state_event<H>(
+    State(state): State<AppState<H>>,
     AxumPath((room_id, event_type, state_key)): AxumPath<(String, String, String)>,
     Query(query): Query<SendQuery>,
     headers: HeaderMap,
     body: Bytes,
-) -> Response {
+) -> Response
+where
+    H: HookDispatcher + Clone + 'static,
+{
     write_state_event(state, room_id, event_type, state_key, query, headers, body).await
 }
 
-async fn state_event_empty_key(
-    State(state): State<AppState>,
+async fn state_event_empty_key<H>(
+    State(state): State<AppState<H>>,
     AxumPath((room_id, event_type)): AxumPath<(String, String)>,
     Query(query): Query<SendQuery>,
     headers: HeaderMap,
     body: Bytes,
-) -> Response {
+) -> Response
+where
+    H: HookDispatcher + Clone + 'static,
+{
     write_state_event(
         state,
         room_id,
@@ -139,15 +163,18 @@ async fn state_event_empty_key(
     .await
 }
 
-async fn write_state_event(
-    state: AppState,
+async fn write_state_event<H>(
+    state: AppState<H>,
     room_id: String,
     event_type: String,
     state_key: String,
     query: SendQuery,
     headers: HeaderMap,
     body: Bytes,
-) -> Response {
+) -> Response
+where
+    H: HookDispatcher + Clone + 'static,
+{
     let auth = match authorize(&state, &headers, query.user_id.as_deref()).await {
         Ok(auth) => auth,
         Err(response) => return response,
@@ -171,7 +198,7 @@ async fn write_state_event(
             Ok(event) => event,
             Err(err) => return ingest_error_response(err),
         };
-    match Ingestor::new(&state.pool)
+    match Ingestor::with_hooks(&state.pool, state.hooks.clone())
         .ingest(&auth.appservice.source_id, "live", &[event])
         .await
     {
@@ -203,8 +230,8 @@ struct AuthorizedAppservice {
     user_id: String,
 }
 
-async fn authorize(
-    state: &AppState,
+async fn authorize<H>(
+    state: &AppState<H>,
     headers: &HeaderMap,
     requested_user_id: Option<&str>,
 ) -> Result<AuthorizedAppservice, Response> {
@@ -222,10 +249,16 @@ async fn authorize(
         .map_err(|_| internal_error())?
         .ok_or_else(unknown_token)?;
 
-    let user_id = requested_user_id
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("@{}:{}", appservice.sender_localpart, state.server_name));
-    if !is_in_users_namespace(&appservice.namespaces, &user_id) {
+    let (user_id, explicit) = match requested_user_id {
+        Some(user_id) => (user_id.to_owned(), true),
+        None => (
+            format!("@{}:{}", appservice.sender_localpart, state.server_name),
+            false,
+        ),
+    };
+    // The appservice's own sender_localpart identity is always allowed;
+    // only an explicitly asserted ?user_id= must fall into the users namespace.
+    if explicit && !is_in_users_namespace(&appservice.namespaces, &user_id) {
         return Err(matrix_error(
             StatusCode::FORBIDDEN,
             "M_FORBIDDEN",
@@ -353,6 +386,12 @@ pub async fn load_and_register(
     }
     registration_paths.sort();
 
+    // A rescan replaces the appservice registry: rotated as_token hashes and
+    // removed connectors must not remain valid. Server startup runs this
+    // before listening, so no requests observe the brief empty window.
+    pool.execute("DELETE FROM core_appservices")
+        .await
+        .map_err(crate::repo::RepoError::from)?;
     let repository = Repository::new(pool);
     for path in &registration_paths {
         let contents = std::fs::read_to_string(path)?;

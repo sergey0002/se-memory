@@ -191,11 +191,11 @@ api_port=8085 mcp_port=8090`), SIGINT → строка shutdown, код 0.
 
 ## Тесты
 
-Всего **151** при дефолтных фичах (`ai`+`mcp`) было после задачи 04: 131 unit в
-`core` + 19 интеграционных (10 против бинаря, 2 env-gated DB smoke,
+Всего **158** при дефолтных фичах (`ai`+`mcp`) после задачи 05: 134 unit в
+`core` + 24 интеграционных (10 против бинаря, 2 env-gated DB smoke,
 1 cross-process `core/tests/logging_init.rs`, 3 `core/tests/schema.rs`,
-3 `core/tests/ingest.rs`). Doc-тестов нет. `cargo test --no-default-features`
-— **150** (130 unit + 19).
+4 `core/tests/ingest.rs`, 4 `core/tests/cs_ingest.rs`). Doc-тестов нет.
+`cargo test --no-default-features` — **157** (133 unit + 24).
 `--all-features` проверяется CI; cfg-тесты `compiled_modules` проверяют
 включённые и выключенные `ai`/`mcp`/`kv`.
 

@@ -2,6 +2,7 @@
 //! fresh temp database; PostgreSQL/MySQL use the same env-gated convention as
 //! `schema.rs`.
 
+use async_trait::async_trait;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,7 +13,7 @@ use se_memory_core::ingest::{
     HookDispatcher, HookError, HookOutcome, HookTx, IngestError, Ingestor, NormalizedEvent,
     deterministic_import_event_id,
 };
-use se_memory_core::repo::{FileRecord, Repository, Source};
+use se_memory_core::repo::{FileRecord, Repository, SendTxn, Source};
 use se_memory_core::{DbDriver, new_ulid};
 use serde_json::{Value, json};
 
@@ -209,6 +210,7 @@ impl TestHooks {
     }
 }
 
+#[async_trait]
 impl HookDispatcher for TestHooks {
     async fn pre_commit(
         &self,
@@ -830,12 +832,52 @@ async fn ingest_scenarios(pool: &DbPool) {
             .unwrap()
             .is_some()
     );
+
+    // CS-send idempotency path (also exercised by env-gated PG/MySQL smoke).
+    let send_event_id = event_id(&source_id, "send-cs");
+    let send_event = event(
+        &source_id,
+        "live",
+        "$send-cs",
+        &room_id,
+        "@alice:example.org",
+        "m.room.message",
+        1_765_843_240_000,
+        json!({"msgtype":"m.text", "body":"send cs body"}),
+    );
+    let send = SendTxn {
+        token_hash: format!("send-token-{source_id}"),
+        user_id: "@alice:example.org".into(),
+        room_id: room_id.clone(),
+        event_type: "m.room.message".into(),
+        txn_id: "send-txn-1".into(),
+        event_id: Some(send_event_id.clone()),
+    };
+    let ingestor = Ingestor::new(pool);
+    let first = ingestor
+        .ingest_send(&source_id, &send_event, &send)
+        .await
+        .unwrap();
+    assert_eq!(first, send_event_id);
+    let repeat = ingestor
+        .ingest_send(&source_id, &send_event, &send)
+        .await
+        .unwrap();
+    assert_eq!(repeat, send_event_id);
+    assert!(
+        repository
+            .get_message(&send_event_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 struct TxWritingHooks {
     fail: bool,
 }
 
+#[async_trait]
 impl HookDispatcher for TxWritingHooks {
     async fn pre_commit(
         &self,
