@@ -13,14 +13,14 @@
 
 ## Работы
 
-- [ ] Решение по имени: пакет/репозиторий остаётся `se-memory` (уже создан `cargo init`), отображаемое имя продукта — ChatSink; переименование — только отдельным решением, бинарь при этом не ломаем
-- [ ] Cargo workspace из двух членов (аудит C2): корневой тонкий бинарь `se-memory` (`main` только вызывает `core::run`) и библиотека `core/` по структуре §16 ТЗ — builtin-плагины живут модулями внутри `core` (аудит A1); feature flags из §14 с исправленной семантикой (аудит B3): SQL-драйверы `sqlite`/`postgres`/`mysql` — это sqlx-фичи бэкендов, в release-сборке включены **всегда все три** (переключение СУБД — только конфигом `db.driver`, +2–4 МБ бинаря, 0 RAM); feature-флагами остаются только не-SQL модули `ai`/`mcp`/`kv`/`vectorizer`/`semantic`/`graph`/`media` (default: ai, mcp). Слои не смешивать (аудит M8): compile-feature = что в бинаре, runtime-config = что включено; `requires_modules` плагина (задача 09) сверяется с обоими слоями
-- [ ] Bootstrap и сборка сервера (аудит B8): `core::bootstrap` в фиксированном порядке config → драйвер БД → модули по флагам → плагины/коннекторы → HTTP; роутеры sink (appservice), API и MCP собираются отдельными `Router` в одном axum-процессе по портам конфига §17 — каждая следующая задача подключается только в свой шов, а не создаёт свой сервер
-- [ ] `config.yaml` по §17: server/db/ai/modules/hooks/backfill/logging/plugins_dir; секреты только как `*_env`, сам файл без секретов; имена URL-переменных зафиксированы как в §17 (`PG_URL`, `MY_URL` — аудит C1) и едины для всех задач
-- [ ] Загрузка конфига (`config` + env overlay), валидация на старте с понятными ошибками
-- [ ] Единый лог `logs/app.log`: tracing + tracing-subscriber/appender, ротация по размеру (50 МБ, keep 7), поле `plugin=`
-- [ ] CLI-каркас (clap): подкоманды `serve`, `install-plugin`, `backfill`, `import` — пока заглушки с `not implemented` и кодом выхода
-- [ ] `.gitignore` (`target/`, `data/`, `logs/`), `data/` и `logs/` с `.gitkeep`, README-заготовка на 5 строк
+- [x] Решение по имени: пакет/репозиторий остаётся `se-memory` (уже создан `cargo init`), отображаемое имя продукта — ChatSink; переименование — только отдельным решением, бинарь при этом не ломаем
+- [x] Cargo workspace из двух членов (аудит C2): корневой тонкий бинарь `se-memory` (`main` только вызывает `core::run`) и библиотека `core/` по структуре §16 ТЗ — builtin-плагины живут модулями внутри `core` (аудит A1); feature flags из §14 с исправленной семантикой (аудит B3): SQL-драйверы `sqlite`/`postgres`/`mysql` — это sqlx-фичи бэкендов, в release-сборке включены **всегда все три** (переключение СУБД — только конфигом `db.driver`, +2–4 МБ бинаря, 0 RAM); feature-флагами остаются только не-SQL модули `ai`/`mcp`/`kv`/`vectorizer`/`semantic`/`graph`/`media` (default: ai, mcp). Слои не смешивать (аудит M8): compile-feature = что в бинаре, runtime-config = что включено; `requires_modules` плагина (задача 09) сверяется с обоими слоями
+- [x] Bootstrap и сборка сервера (аудит B8): `core::bootstrap` в фиксированном порядке config → драйвер БД → модули по флагам → плагины/коннекторы → HTTP; роутеры sink (appservice), API и MCP собираются отдельными `Router` в одном axum-процессе по портам конфига §17 — каждая следующая задача подключается только в свой шов, а не создаёт свой сервер
+- [x] `config.yaml` по §17: server/db/ai/modules/hooks/backfill/logging/plugins_dir; секреты только как `*_env`, сам файл без секретов; имена URL-переменных зафиксированы как в §17 (`PG_URL`, `MY_URL` — аудит C1) и едины для всех задач
+- [x] Загрузка конфига (`config` + env overlay), валидация на старте с понятными ошибками
+- [x] Единый лог `logs/app.log`: tracing + tracing-subscriber/appender, ротация по размеру (50 МБ, keep 7), поле `plugin=`
+- [x] CLI-каркас (clap): подкоманды `serve`, `install-plugin`, `backfill`, `import` — пока заглушки с `not implemented` и кодом выхода
+- [x] `.gitignore` (`target/`, `data/`, `logs/`), `data/` и `logs/` с `.gitkeep`, README-заготовка на 5 строк
 
 ## Не входит
 
@@ -28,10 +28,10 @@
 
 ## Приёмка
 
-- [ ] `cargo run -- serve` стартует, читает `config.yaml`, пишет стартовую строку в `logs/app.log`, останавливается по Ctrl-C
-- [ ] `cargo run -- --help` показывает подкоманды
-- [ ] Битый конфиг (неверный `db.driver`) — отказ на старте с внятной ошибкой, не паника
-- [ ] Имя пакета/продукта зафиксирован в README и в этом файле
+- [x] `cargo run -- serve` стартует, читает `config.yaml`, пишет стартовую строку в `logs/app.log`, останавливается по Ctrl-C
+- [x] `cargo run -- --help` показывает подкоманды
+- [x] Битый конфиг (неверный `db.driver`) — отказ на старте с внятной ошибкой, не паника
+- [x] Имя пакета/продукта зафиксирован в README и в этом файле
 
 ## Проверка
 
@@ -40,3 +40,5 @@ cargo run --quiet -- --help
 cargo run --quiet -- serve   # Ctrl-C через секунду, проверить logs/app.log
 cargo test --quiet && cargo clippy --all-targets -- -D warnings && cargo fmt --check
 ```
+
+**Итог 2026-12-16 (аудит):** принято без блокеров. Сознательные отклонения: (1) env-overlay не вводится — секреты только через `*_env`-lookup (см. `.doc/state/foundation.md`); (2) вместо `tracing-appender` собственный `RotatingMakeWriter` ради ротации по размеру.
