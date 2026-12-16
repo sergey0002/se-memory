@@ -28,6 +28,7 @@
 | `core/src/bootstrap.rs` | Bootstrap-шов (аудит B8): валидация конфига → `BootstrapInfo`. |
 | `core/src/db.rs` | SQL-слой задачи 02: `DbPool` (SQLite/PostgreSQL/MySQL), `Dialect`, пулы и `after_connect`, раннер миграций; см. [storage.md](storage.md). |
 | `core/src/repo.rs` | Репозитории схемы и `SearchProvider` задачи 03; см. [schema.md](schema.md). |
+| `core/src/ingest.rs` | Matrix-нормализация, единый пакетный ingest и hook seam задачи 04; см. [ingest.md](ingest.md). |
 | `tests/cli.rs` | Интеграционные тесты реального бинаря. |
 | `config.yaml` | Конфиг по §17, без секретов (только имена env-переменных). |
 | `core/migrations/{common,sqlite,postgres,mysql}/` | Common core schema и per-backend FTS migrations из задачи 03; раннер миграций реализован в задаче 02. |
@@ -191,10 +192,11 @@ api_port=8085 mcp_port=8090`), SIGINT → строка shutdown, код 0.
 
 ## Тесты
 
-Всего **144** при дефолтных фичах (`ai`+`mcp`) после задачи 03: 128 unit в
-`core` + 16 интеграционных (10 против бинаря, 2 env-gated DB smoke,
-1 cross-process `core/tests/logging_init.rs`, 3 `core/tests/schema.rs`).
-Doc-тестов нет. `cargo test --no-default-features` — **143** (127 unit + 16).
+Всего **150** при дефолтных фичах (`ai`+`mcp`) после задачи 04: 131 unit в
+`core` + 19 интеграционных (10 против бинаря, 2 env-gated DB smoke,
+1 cross-process `core/tests/logging_init.rs`, 3 `core/tests/schema.rs`,
+3 `core/tests/ingest.rs`). Doc-тестов нет. `cargo test --no-default-features`
+— **149** (130 unit + 19).
 `--all-features` проверяется CI; cfg-тесты `compiled_modules` проверяют
 включённые и выключенные `ai`/`mcp`/`kv`.
 
@@ -218,6 +220,8 @@ writer: append, ротация перед записью, oversized-чанк, с
 парсинга=2, serve: нет файла/битый driver/битый YAML/дубли портов/невалидный
 уровень лога=1), bootstrap 12 при дефолтных фичах (проброс дефолтов и
 кастомных значений, отказы, compiled_modules вкл. cfg-проверки фич),
+ingest 3 (Matrix envelope/import ID, event classification, relation/media
+helpers),
 интеграционные 10 против бинаря (help/version, заглушки, serve с битым
 конфигом=1 без паники, smoke `serve`: стартовая строка с `plugin=core` в
 логе, процесс жив до SIGINT, корректный выход 0 и строка shutdown) +
@@ -249,10 +253,11 @@ LLVM_PROFILE_FILE="$PWD/target/cov/prof/prof-%p-%m.profraw" \
   --include-filename-regex='(core/src/|src/main\.rs$)'
 ```
 
-Фактический результат после задачи 03 (сырой `llvm-cov` по `core/src/*` +
+Фактический результат после задачи 04 (сырой `llvm-cov` по `core/src/*` +
 `src/main.rs`; фильтр включает inline `#[cfg(test)]`-модули, поэтому это
-ориентир, не только production-код): **91.95% строк (3049/3316), 93.16%
-регионов (3757/4033), 94.65% функций (336/355)**. LLVM `Branches` =
+ориентир, не только production-код): **91.93% строк (3831/4140), 92.78%
+регионов (4653/4989), 94.60% функций (426/449)**. В `ingest.rs`: 91.67%
+строк, 89.65% регионов, 94.12% функций. LLVM `Branches` =
 0/n/a: стабильный rustc не эмитит LLVM branch coverage (ветвление видно в
 регионах). Непокрытая доля в основном связана с env-gated PostgreSQL/MySQL
 реализациями и OS/glue-ошибками; локально `SEMEMORY_TEST_PG_URL` и
@@ -284,13 +289,14 @@ Ctrl-C/shutdown) покрыты интеграционным smoke с реаль
 
 ## Что НЕ реализовано (не выдавать за сделанное)
 
-- **Схема, FTS и базовые репозитории** реализованы в задаче 03 — см.
-  [schema.md](schema.md); Matrix-нормализация и ingest остаются задачей 04.
+- **Схема, FTS, базовые репозитории и ingest** реализованы в задачах 03–04 —
+  см. [schema.md](schema.md) и [ingest.md](ingest.md).
 - **HTTP**: axum, три роутера (sink/API/MCP), эндпоинты — задачи 05+/06/15;
   порты в конфиге и `BootstrapInfo` — только шов.
 - **Плагины/коннекторы**: загрузчик, жизненный цикл, хуки, `requires_modules` —
   задачи 08–11; `plugins/` и `matrix_connectors/` — пустые runtime-каталоги.
 - **Модули ai/mcp/kv/vectorizer/semantic/graph/media**: только feature-флаги
   и runtime-тогглы конфига; самого кода модулей нет (задачи 13/15/23…).
-- **Ingest, backfill, import** — задачи 04/21/22, сейчас только CLI-заглушки.
+- **Backfill/import orchestration** — задачи 21/22; ingest API готов, CLI всё
+  ещё заглушки до подключения этих задач.
 - **tracing-appender** — не подключён сознательно (см. «Единый лог»).

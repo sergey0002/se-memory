@@ -13,6 +13,7 @@ pub mod bootstrap;
 pub mod cli;
 pub mod config;
 pub mod db;
+pub mod ingest;
 pub mod logging;
 pub mod repo;
 
@@ -20,6 +21,7 @@ pub use bootstrap::{BootstrapInfo, bootstrap};
 pub use cli::run_cli;
 pub use config::{AppConfig, DbDriver};
 pub use db::{DbPool, Dialect};
+pub use ingest::{HookDispatcher, Ingestor, NoopHookDispatcher, NormalizedEvent};
 pub use repo::{Hit, MessageFilters, Repository, SearchProvider};
 
 /// Thin process entry point used by the root binary's `main`: collect

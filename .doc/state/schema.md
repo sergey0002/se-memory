@@ -1,6 +1,6 @@
 # Core schema, repositories, and search (задача 03, M1)
 
-**Обновлено:** 2026-12-16, ветка `feat/03-core-schema`.
+**Обновлено:** 2026-12-16, задачи 03–04, ветка `feat/04-ingest`.
 Фактическое состояние реализации; roadmap — `.doc/plan/se-memory/`.
 
 ## Миграции и таблицы
@@ -52,6 +52,9 @@ FK объявлены табличными `FOREIGN KEY (...)` (26 ограни�
 - `Repository`: upsert source/chat/participant/appservice; атомарная вставка
   event + message projection; вставка file/attachment и идемпотентной
   `core_send_txns`; `get_chat`, `get_message`, `list_messages`.
+- Единый пакетный Matrix ingest и его event→message projection реализованы в
+  [`ingest.md`](ingest.md); schema/repository остаются базовым SQL/read-side
+  слоем.
 - `SearchProvider` реализован для `DbPool`: SQLite FTS5/BM25, PostgreSQL
   `plainto_tsquery`/`ts_rank`, MySQL FULLTEXT. При ошибке FTS или пустом
   результате используется медленный параметризованный LIKE fallback.
@@ -72,6 +75,5 @@ event_id, отклонение FK-нарушения, CAS file/attachment, appse
 запускается только при наличии соответствующего env URL и идемпотентен на
 постоянной БД (уникальные идентификаторы/checksum в cleanup).
 
-Не реализованы: Matrix-нормализация и ingest-пайплайн (задача 04), MCP
-инструменты и read API поверх этих примитивов (задача 15), загрузчик и
-исполнение плагинов (задачи 08+), HTTP/CS API (задача 05+).
+Не реализованы: MCP инструменты и read API поверх этих примитивов (задача 15),
+загрузчик и исполнение плагинов (задачи 08+), HTTP/CS API (задача 05+).
