@@ -651,11 +651,11 @@ where
         Ok(None) => return media_not_found(),
         Err(_) => return internal_error(),
     };
+    if !is_sha256(&file.sha256) || file.sha256 != media_id {
+        return media_not_found();
+    }
     let expected_path = cas_relative_path(&file.sha256);
-    if file.sha256 != media_id
-        || !is_sha256(&file.sha256)
-        || Path::new(&file.disk_path) != expected_path
-    {
+    if Path::new(&file.disk_path) != expected_path {
         return media_not_found();
     }
     let bytes = match fs::read(state.files_dir.join(expected_path)) {

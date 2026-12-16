@@ -480,6 +480,30 @@ async fn media_upload_cas_dedup_download_and_auth_limits() {
         .join(format!("{sha256}.bin"));
     assert_eq!(std::fs::read(&disk_path).unwrap(), bytes);
 
+    // One uploaded file referenced by two messages: one CAS file row and one
+    // physical file, but two attachment links after ingest.
+    for txn in ["media-tx-1", "media-tx-2"] {
+        let sent = app
+            .clone()
+            .oneshot(
+                Request::put(format!(
+                    "/_matrix/client/v3/rooms/!media:localhost/send/m.room.message/{txn}?user_id=@alice:localhost"
+                ))
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .body(Body::from(format!(
+                    r#"{{"msgtype":"m.image","body":"photo.jpg","url":"{mxc}"}}"#
+                )))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent.status(), StatusCode::OK);
+    }
+    assert_eq!(count(&pool, "files").await, 1);
+    assert_eq!(count(&pool, "attachments").await, 2);
+    assert_eq!(count(&pool, "core_media_map").await, 1);
+    assert!(disk_path.is_file());
+
     let downloaded = app
         .clone()
         .oneshot(
