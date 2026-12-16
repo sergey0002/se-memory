@@ -9,6 +9,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::error::ErrorKind;
 use clap::{Parser, Subcommand};
@@ -178,20 +179,28 @@ fn serve(config_path: &std::path::Path) -> i32 {
         "se-memory (ChatSink) starting"
     );
 
+    let signal_failed = Arc::new(AtomicBool::new(false));
+    let signal_failed_for_shutdown = signal_failed.clone();
     let result = runtime.block_on(async {
         axum::serve(listener, app)
-            .with_graceful_shutdown(async {
+            .with_graceful_shutdown(async move {
                 if let Err(err) = tokio::signal::ctrl_c().await {
                     eprintln!("error: failed to listen for Ctrl-C: {err}");
+                    signal_failed_for_shutdown.store(true, Ordering::SeqCst);
                 }
             })
             .await
     });
+    shutdown_exit_code(result, signal_failed.load(Ordering::SeqCst))
+}
+
+fn shutdown_exit_code(result: Result<(), std::io::Error>, signal_failed: bool) -> i32 {
     match result {
-        Ok(()) => {
+        Ok(()) if !signal_failed => {
             tracing::info!(plugin = %"core", "shutdown requested, stopping");
             0
         }
+        Ok(()) => 1,
         Err(err) => {
             eprintln!("error: Matrix CS API server failed: {err}");
             1
@@ -324,6 +333,16 @@ mod tests {
         ]);
         assert_eq!(code, 1);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn shutdown_exit_code_preserves_sigint_and_reports_signal_failure() {
+        assert_eq!(shutdown_exit_code(Ok(()), false), 0);
+        assert_eq!(shutdown_exit_code(Ok(()), true), 1);
+        assert_eq!(
+            shutdown_exit_code(Err(std::io::Error::other("server failed")), false),
+            1
+        );
     }
 
     #[test]

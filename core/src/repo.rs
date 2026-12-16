@@ -25,6 +25,67 @@ macro_rules! execute_bound {
     }};
 }
 
+macro_rules! upsert_source_tx {
+    ($tx:expr, $dialect:expr, $source:expr) => {{
+        let exists_sql = format!(
+            "SELECT source_id FROM sources WHERE source_id = {}",
+            $dialect.placeholder(1)
+        );
+        let existing: Option<String> = sqlx::query_scalar(&exists_sql)
+            .bind(&$source.source_id)
+            .fetch_optional(&mut **$tx)
+            .await?;
+        let conflict_cols: &[&str] = if existing.is_some() {
+            &["source_id"]
+        } else if $source.external_id.is_some() {
+            &["source_type", "external_id"]
+        } else {
+            &["source_id"]
+        };
+        let (_, conflict) = $dialect.upsert_clause(
+            conflict_cols,
+            &[
+                "external_id",
+                "display_name",
+                "avatar_sha256",
+                "config",
+                "updated_at",
+            ],
+            false,
+        )?;
+        let sql = format!(
+            "INSERT INTO sources (source_id, source_type, external_id, display_name, avatar_sha256, config, created_at, updated_at) VALUES ({}) {conflict}",
+            placeholders($dialect, 8)
+        );
+        sqlx::query(&sql)
+            .bind(&$source.source_id)
+            .bind(&$source.source_type)
+            .bind($source.external_id.as_deref())
+            .bind($source.display_name.as_deref())
+            .bind($source.avatar_sha256.as_deref())
+            .bind($source.config.as_deref())
+            .bind(&$source.created_at)
+            .bind(&$source.updated_at)
+            .execute(&mut **$tx)
+            .await?;
+    }};
+}
+
+macro_rules! upsert_appservice_tx {
+    ($tx:expr, $sql:expr, $appservice:expr) => {{
+        sqlx::query($sql)
+            .bind(&$appservice.token_hash)
+            .bind(&$appservice.source_id)
+            .bind(&$appservice.appservice_id)
+            .bind(&$appservice.connector)
+            .bind(&$appservice.sender_localpart)
+            .bind(&$appservice.namespaces)
+            .bind(&$appservice.registered_at)
+            .execute(&mut **$tx)
+            .await?;
+    }};
+}
+
 macro_rules! insert_message_tx {
     ($tx:expr, $sql:expr, $m:expr) => {{
         sqlx::query($sql)
@@ -729,6 +790,70 @@ impl<'a> Repository<'a> {
                 &appservice.registered_at
             ]
         );
+        Ok(())
+    }
+
+    /// Atomically replace the appservice registry with the given source and
+    /// appservice rows: delete old `core_appservices` entries, then upsert all
+    /// sources and appservices in one transaction. Any SQL failure rolls the
+    /// whole replacement back, leaving the previous registry intact.
+    pub async fn replace_appservice_registry(
+        &self,
+        entries: &[(Source, Appservice)],
+    ) -> Result<(), RepoError> {
+        let dialect = self.pool.dialect();
+        let (_, conflict) = dialect.upsert_clause(
+            &["token_hash"],
+            &[
+                "source_id",
+                "appservice_id",
+                "connector",
+                "sender_localpart",
+                "namespaces",
+                "registered_at",
+            ],
+            false,
+        )?;
+        let appservice_sql = format!(
+            "INSERT INTO core_appservices (token_hash, source_id, appservice_id, connector, sender_localpart, namespaces, registered_at) VALUES ({}) {conflict}",
+            placeholders(dialect, 7)
+        );
+
+        match self.pool {
+            DbPool::Sqlite(pool) => {
+                let mut tx = pool.begin().await?;
+                sqlx::query("DELETE FROM core_appservices")
+                    .execute(&mut *tx)
+                    .await?;
+                for (source, appservice) in entries {
+                    upsert_source_tx!(&mut tx, dialect, source);
+                    upsert_appservice_tx!(&mut tx, &appservice_sql, appservice);
+                }
+                tx.commit().await?;
+            }
+            DbPool::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                sqlx::query("DELETE FROM core_appservices")
+                    .execute(&mut *tx)
+                    .await?;
+                for (source, appservice) in entries {
+                    upsert_source_tx!(&mut tx, dialect, source);
+                    upsert_appservice_tx!(&mut tx, &appservice_sql, appservice);
+                }
+                tx.commit().await?;
+            }
+            DbPool::MySql(pool) => {
+                let mut tx = pool.begin().await?;
+                sqlx::query("DELETE FROM core_appservices")
+                    .execute(&mut *tx)
+                    .await?;
+                for (source, appservice) in entries {
+                    upsert_source_tx!(&mut tx, dialect, source);
+                    upsert_appservice_tx!(&mut tx, &appservice_sql, appservice);
+                }
+                tx.commit().await?;
+            }
+        }
         Ok(())
     }
 

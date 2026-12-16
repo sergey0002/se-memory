@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::body::Bytes;
+use axum::extract::rejection::QueryRejection;
 use axum::extract::{DefaultBodyLimit, OriginalUri, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -140,16 +141,30 @@ struct SendQuery {
     user_id: Option<String>,
 }
 
+fn send_query(query: Result<Query<SendQuery>, QueryRejection>) -> Result<SendQuery, Response> {
+    query.map(|Query(query)| query).map_err(|_| {
+        matrix_error(
+            StatusCode::BAD_REQUEST,
+            "M_INVALID_PARAM",
+            "Invalid query parameters",
+        )
+    })
+}
+
 async fn send_event<H>(
     State(state): State<AppState<H>>,
     AxumPath((room_id, event_type, txn_id)): AxumPath<(String, String, String)>,
-    Query(query): Query<SendQuery>,
+    query: Result<Query<SendQuery>, QueryRejection>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response
 where
     H: HookDispatcher + Clone + 'static,
 {
+    let query = match send_query(query) {
+        Ok(query) => query,
+        Err(response) => return response,
+    };
     let auth = match authorize(&state, &headers, query.user_id.as_deref()).await {
         Ok(auth) => auth,
         Err(response) => return response,
@@ -193,26 +208,34 @@ where
 async fn state_event<H>(
     State(state): State<AppState<H>>,
     AxumPath((room_id, event_type, state_key)): AxumPath<(String, String, String)>,
-    Query(query): Query<SendQuery>,
+    query: Result<Query<SendQuery>, QueryRejection>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response
 where
     H: HookDispatcher + Clone + 'static,
 {
+    let query = match send_query(query) {
+        Ok(query) => query,
+        Err(response) => return response,
+    };
     write_state_event(state, room_id, event_type, state_key, query, headers, body).await
 }
 
 async fn state_event_empty_key<H>(
     State(state): State<AppState<H>>,
     AxumPath((room_id, event_type)): AxumPath<(String, String)>,
-    Query(query): Query<SendQuery>,
+    query: Result<Query<SendQuery>, QueryRejection>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response
 where
     H: HookDispatcher + Clone + 'static,
 {
+    let query = match send_query(query) {
+        Ok(query) => query,
+        Err(response) => return response,
+    };
     write_state_event(
         state,
         room_id,
@@ -934,18 +957,16 @@ pub async fn load_and_register(
                 }
             }
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        // A missing connectors directory means an empty registry: the atomic
+        // replacement below still clears stale appservice token hashes.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(err.into()),
     }
     registration_paths.sort();
 
-    // A rescan replaces the appservice registry: rotated as_token hashes and
-    // removed connectors must not remain valid. Server startup runs this
-    // before listening, so no requests observe the brief empty window.
-    pool.execute("DELETE FROM core_appservices")
-        .await
-        .map_err(crate::repo::RepoError::from)?;
-    let repository = Repository::new(pool);
+    // Read and validate every registration before touching the database so
+    // a broken connector cannot clear or partially replace a working registry.
+    let mut entries = Vec::with_capacity(registration_paths.len());
     for path in &registration_paths {
         let contents = std::fs::read_to_string(path)?;
         let registration: RegistrationFile = serde_yaml::from_str(&contents)
@@ -971,8 +992,8 @@ pub async fn load_and_register(
             .to_owned();
         let source_id = source_id_for(connector_dir, &registration.id)?;
         let now = chrono::Utc::now().to_rfc3339();
-        repository
-            .upsert_source(&Source {
+        entries.push((
+            Source {
                 source_id: source_id.clone(),
                 source_type: "matrix".into(),
                 external_id: Some(registration.id.clone()),
@@ -981,10 +1002,8 @@ pub async fn load_and_register(
                 config: None,
                 created_at: now.clone(),
                 updated_at: now.clone(),
-            })
-            .await?;
-        repository
-            .upsert_appservice(&Appservice {
+            },
+            Appservice {
                 token_hash: hash_token(&registration.as_token),
                 source_id,
                 appservice_id: registration.id,
@@ -993,9 +1012,12 @@ pub async fn load_and_register(
                 namespaces: serde_json::to_string(&registration.namespaces)
                     .expect("Value serialization cannot fail"),
                 registered_at: now,
-            })
-            .await?;
+            },
+        ));
     }
+    Repository::new(pool)
+        .replace_appservice_registry(&entries)
+        .await?;
     Ok(registration_paths.len())
 }
 
