@@ -156,6 +156,38 @@ async fn run_repository_checks(pool: &DbPool, verify_search: bool, test_fallback
     null_participant.external_id = None;
     null_participant.display_name = Some("Алиса".into());
     repo.upsert_participant(&null_participant).await.unwrap();
+    // NULL -> Some external_id on an existing PK row must update in place on
+    // every dialect instead of violating the PK or leaving NULL behind.
+    null_source.external_id = Some("matrix-hs-renamed".into());
+    repo.upsert_source(&null_source).await.unwrap();
+    assert_eq!(
+        pool.fetch(&format!(
+            "SELECT COUNT(*) FROM sources WHERE source_id = '{source_id}' AND external_id = 'matrix-hs-renamed'"
+        ))
+        .await
+        .unwrap(),
+        1
+    );
+    null_chat.external_id = Some("!schema-test-renamed:example.org".into());
+    repo.upsert_chat(&null_chat).await.unwrap();
+    assert_eq!(
+        pool.fetch(&format!(
+            "SELECT COUNT(*) FROM chats WHERE chat_id = '{chat_id}' AND external_id = '!schema-test-renamed:example.org'"
+        ))
+        .await
+        .unwrap(),
+        1
+    );
+    null_participant.external_id = Some("@alice-renamed:example.org".into());
+    repo.upsert_participant(&null_participant).await.unwrap();
+    assert_eq!(
+        pool.fetch(&format!(
+            "SELECT COUNT(*) FROM participants WHERE participant_id = '{participant_id}' AND external_id = '@alice-renamed:example.org'"
+        ))
+        .await
+        .unwrap(),
+        1
+    );
     // FK must reject an event referencing an unknown chat (real FK on PG/MySQL too).
     let bad_event_id = new_ulid();
     let bad_chat_id = new_ulid();

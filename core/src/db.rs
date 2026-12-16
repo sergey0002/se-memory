@@ -183,12 +183,12 @@ impl Dialect {
                     }
                     let sets = update_cols
                         .iter()
-                        .map(|c| format!("`{c}` = VALUES(`{c}`)"))
+                        .map(|c| format!("`{c}` = `new`.`{c}`"))
                         .collect::<Vec<_>>()
                         .join(", ");
                     Ok((
                         UpsertStyle::OnDuplicateKeyUpdate,
-                        format!("ON DUPLICATE KEY UPDATE {sets}"),
+                        format!("AS new ON DUPLICATE KEY UPDATE {sets}"),
                     ))
                 }
             }
@@ -440,7 +440,8 @@ pub fn checksum_hex(bytes: &[u8]) -> String {
 
 /// Load all `*.sql` migrations from `dir` in lexicographic (numeric
 /// prefix) order. A missing directory is an error; an empty one yields no
-/// migrations. Non-`.sql` files (e.g. `.gitkeep`) are ignored.
+/// migrations. Non-`.sql` files (e.g. `.gitkeep`) are ignored; a non-UTF-8
+/// filename with a `.sql` suffix is an invalid migration name.
 pub fn load_migration_files(dir: &Path, expected_tag: &str) -> Result<Vec<MigrationFile>, DbError> {
     let entries = std::fs::read_dir(dir).map_err(|source| DbError::ReadDir {
         path: dir.to_path_buf(),
@@ -454,6 +455,11 @@ pub fn load_migration_files(dir: &Path, expected_tag: &str) -> Result<Vec<Migrat
         })?;
         let file_name = entry.file_name();
         let Some(name) = file_name.to_str() else {
+            if file_name.as_encoded_bytes().ends_with(b".sql") {
+                return Err(DbError::InvalidMigrationName(
+                    file_name.to_string_lossy().into_owned(),
+                ));
+            }
             continue;
         };
         if name.ends_with(".sql") {
@@ -740,7 +746,7 @@ mod tests {
         assert_eq!(my_style, UpsertStyle::OnDuplicateKeyUpdate);
         assert_eq!(
             my_sql,
-            "ON DUPLICATE KEY UPDATE `summary` = VALUES(`summary`), `topics` = VALUES(`topics`)"
+            "AS new ON DUPLICATE KEY UPDATE `summary` = `new`.`summary`, `topics` = `new`.`topics`"
         );
 
         let (ignore_style, ignore_sql) = Dialect::MySql
@@ -1299,7 +1305,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn load_migration_files_skips_non_utf8_filenames() {
+    fn load_migration_files_errors_on_non_utf8_sql_filename() {
         use std::os::unix::ffi::OsStringExt;
         let dir = test_dir("nonutf8-name");
         let common = dir.join("common");
@@ -1307,9 +1313,10 @@ mod tests {
         let bad = std::ffi::OsString::from_vec(vec![0xff, b'.', b's', b'q', b'l']);
         std::fs::write(common.join(bad), "SELECT 1;").unwrap();
         std::fs::write(common.join("0001_common_ok.sql"), "SELECT 1;").unwrap();
-        let files = load_migration_files(&common, "common").unwrap();
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].name, "0001_common_ok.sql");
+        assert!(matches!(
+            load_migration_files(&common, "common"),
+            Err(DbError::InvalidMigrationName(_))
+        ));
         std::fs::remove_dir_all(&dir).ok();
     }
 
