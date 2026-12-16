@@ -5,7 +5,8 @@
 //! while preserving the original JSON is important for forward compatibility.
 
 use crate::db::{DbPool, Dialect};
-use crate::repo::RepoError;
+use crate::repo::{RepoError, SendTxn};
+use async_trait::async_trait;
 use serde_json::{Value, json};
 use sqlx::{MySql, Postgres, Sqlite, Transaction};
 
@@ -172,7 +173,7 @@ impl HookTx<'_> {
 /// Stable hook seam for task 08. `pre_commit` runs inside the batch
 /// transaction (receives [`HookTx`]); `post_commit` runs only after a
 /// successful commit and must not fail the ingest.
-#[allow(async_fn_in_trait)]
+#[async_trait]
 pub trait HookDispatcher: Send + Sync {
     async fn pre_commit(
         &self,
@@ -186,6 +187,7 @@ pub trait HookDispatcher: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoopHookDispatcher;
 
+#[async_trait]
 impl HookDispatcher for NoopHookDispatcher {
     async fn pre_commit(
         &self,
@@ -279,6 +281,195 @@ impl<'a, H: HookDispatcher> Ingestor<'a, H> {
         self.hooks.post_commit(events).await;
         Ok(report)
     }
+
+    /// Atomically reserve a CS API send transaction and ingest its event.
+    /// An existing key returns its original event id without invoking hooks or
+    /// writing any part of the retry payload.
+    pub async fn ingest_send(
+        &self,
+        source_id: &str,
+        event: &NormalizedEvent,
+        send: &SendTxn,
+    ) -> Result<String, IngestError> {
+        let event_id = send.event_id.as_deref().ok_or_else(|| {
+            IngestError::InvalidEvent("send transaction requires event_id".into())
+        })?;
+        if event_id != event.event_id {
+            return Err(IngestError::InvalidEvent(
+                "send transaction event_id does not match normalized event".into(),
+            ));
+        }
+
+        match self.pool {
+            DbPool::Sqlite(pool) => {
+                let mut tx = pool.begin().await?;
+                if let Some(existing) = reserve_send_sqlite(&mut tx, send).await? {
+                    tx.rollback().await?;
+                    return Ok(existing);
+                }
+                write_batch_sqlite(
+                    &mut tx,
+                    self.pool.dialect(),
+                    source_id,
+                    "live",
+                    std::slice::from_ref(event),
+                )
+                .await?;
+                {
+                    let mut hook_tx = HookTx::Sqlite(&mut tx);
+                    run_pre_commit(&self.hooks, &mut hook_tx, std::slice::from_ref(event)).await?;
+                }
+                tx.commit().await?;
+                self.hooks.post_commit(std::slice::from_ref(event)).await;
+            }
+            DbPool::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                if let Some(existing) = reserve_send_postgres(&mut tx, send).await? {
+                    tx.rollback().await?;
+                    return Ok(existing);
+                }
+                write_batch_postgres(
+                    &mut tx,
+                    self.pool.dialect(),
+                    source_id,
+                    "live",
+                    std::slice::from_ref(event),
+                )
+                .await?;
+                {
+                    let mut hook_tx = HookTx::Postgres(&mut tx);
+                    run_pre_commit(&self.hooks, &mut hook_tx, std::slice::from_ref(event)).await?;
+                }
+                tx.commit().await?;
+                self.hooks.post_commit(std::slice::from_ref(event)).await;
+            }
+            DbPool::MySql(pool) => {
+                let mut tx = pool.begin().await?;
+                if let Some(existing) = reserve_send_mysql(&mut tx, send).await? {
+                    tx.rollback().await?;
+                    return Ok(existing);
+                }
+                write_batch_mysql(
+                    &mut tx,
+                    self.pool.dialect(),
+                    source_id,
+                    "live",
+                    std::slice::from_ref(event),
+                )
+                .await?;
+                {
+                    let mut hook_tx = HookTx::MySql(&mut tx);
+                    run_pre_commit(&self.hooks, &mut hook_tx, std::slice::from_ref(event)).await?;
+                }
+                tx.commit().await?;
+                self.hooks.post_commit(std::slice::from_ref(event)).await;
+            }
+        }
+        Ok(event_id.to_owned())
+    }
+}
+
+async fn reserve_send_sqlite(
+    tx: &mut Transaction<'_, Sqlite>,
+    send: &SendTxn,
+) -> Result<Option<String>, IngestError> {
+    let inserted: Option<String> = sqlx::query_scalar(
+        "INSERT INTO core_send_txns (token_hash, user_id, room_id, event_type, txn_id, event_id) \
+         VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (token_hash, user_id, room_id, event_type, txn_id) \
+         DO NOTHING RETURNING txn_id",
+    )
+    .bind(&send.token_hash)
+    .bind(&send.user_id)
+    .bind(&send.room_id)
+    .bind(&send.event_type)
+    .bind(&send.txn_id)
+    .bind(send.event_id.as_deref())
+    .fetch_optional(&mut **tx)
+    .await?;
+    if inserted.is_some() {
+        Ok(None)
+    } else {
+        let existing: Option<String> = sqlx::query_scalar(
+            "SELECT event_id FROM core_send_txns WHERE token_hash = ? AND user_id = ? AND room_id = ? AND event_type = ? AND txn_id = ?",
+        )
+        .bind(&send.token_hash)
+        .bind(&send.user_id)
+        .bind(&send.room_id)
+        .bind(&send.event_type)
+        .bind(&send.txn_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        existing.map(Some).ok_or_else(|| {
+            IngestError::InvalidEvent("send transaction conflict has no stored event_id".into())
+        })
+    }
+}
+
+async fn reserve_send_postgres(
+    tx: &mut Transaction<'_, Postgres>,
+    send: &SendTxn,
+) -> Result<Option<String>, IngestError> {
+    let inserted: Option<String> = sqlx::query_scalar(
+        "INSERT INTO core_send_txns (token_hash, user_id, room_id, event_type, txn_id, event_id) \
+         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (token_hash, user_id, room_id, event_type, txn_id) \
+         DO NOTHING RETURNING txn_id",
+    )
+    .bind(&send.token_hash)
+    .bind(&send.user_id)
+    .bind(&send.room_id)
+    .bind(&send.event_type)
+    .bind(&send.txn_id)
+    .bind(send.event_id.as_deref())
+    .fetch_optional(&mut **tx)
+    .await?;
+    if inserted.is_some() {
+        Ok(None)
+    } else {
+        let existing: Option<String> = sqlx::query_scalar(
+            "SELECT event_id FROM core_send_txns WHERE token_hash = $1 AND user_id = $2 AND room_id = $3 AND event_type = $4 AND txn_id = $5",
+        )
+        .bind(&send.token_hash)
+        .bind(&send.user_id)
+        .bind(&send.room_id)
+        .bind(&send.event_type)
+        .bind(&send.txn_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        existing.map(Some).ok_or_else(|| {
+            IngestError::InvalidEvent("send transaction conflict has no stored event_id".into())
+        })
+    }
+}
+
+async fn reserve_send_mysql(
+    tx: &mut Transaction<'_, MySql>,
+    send: &SendTxn,
+) -> Result<Option<String>, IngestError> {
+    let existing: Option<String> = sqlx::query_scalar(
+        "SELECT event_id FROM core_send_txns WHERE token_hash = ? AND user_id = ? AND room_id = ? AND event_type = ? AND txn_id = ? FOR UPDATE",
+    )
+    .bind(&send.token_hash)
+    .bind(&send.user_id)
+    .bind(&send.room_id)
+    .bind(&send.event_type)
+    .bind(&send.txn_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(existing) = existing {
+        return Ok(Some(existing));
+    }
+    sqlx::query(
+        "INSERT INTO core_send_txns (token_hash, user_id, room_id, event_type, txn_id, event_id) VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&send.token_hash)
+    .bind(&send.user_id)
+    .bind(&send.room_id)
+    .bind(&send.event_type)
+    .bind(&send.txn_id)
+    .bind(send.event_id.as_deref())
+    .execute(&mut **tx)
+    .await?;
+    Ok(None)
 }
 
 async fn run_pre_commit<H: HookDispatcher>(

@@ -16,6 +16,7 @@ pub mod db;
 pub mod ingest;
 pub mod logging;
 pub mod repo;
+pub mod sink;
 
 pub use bootstrap::{BootstrapInfo, bootstrap};
 pub use cli::run_cli;

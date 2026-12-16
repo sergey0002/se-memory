@@ -13,7 +13,7 @@ path = "src/lib.rs"
 #
 # SQL drivers are NOT cargo features: sqlx backends sqlite+postgres+mysql
 # are always compiled into every release binary (wired unconditionally by
-# task 02 — this skeleton pulls no sqlx yet); the runtime choice is
+# task 02); the runtime choice is
 # `db.driver` in config.yaml only (+2-4 MB binary, 0 RAM). Layers stay
 # separate (audit M8): compile-feature = what is in the binary,
 # runtime-config = what is enabled; plugin `requires_modules` (task 09)
@@ -33,9 +33,12 @@ graph = []
 media = []
 
 [dependencies]
+async-trait = "0.1"
+axum = { version = "0.8", features = ["json"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
@@ -48,7 +51,10 @@ sqlx = { version = "0.8.6", default-features = false, features = [
     "json",
 ] }
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "registry"] }
 ulid = "3"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

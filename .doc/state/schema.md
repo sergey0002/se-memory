@@ -1,6 +1,6 @@
 # Core schema, repositories, and search (задача 03, M1)
 
-**Обновлено:** 2026-12-16, задачи 03–04, ветка `feat/04-ingest`.
+**Обновлено:** 2026-12-16, задачи 03–05, ветка `feat/05-matrix-cs-ingest`.
 Фактическое состояние реализации; roadmap — `.doc/plan/se-memory/`.
 
 ## Миграции и таблицы
@@ -49,9 +49,9 @@ FK объявлены табличными `FOREIGN KEY (...)` (26 ограни�
 
 `core/src/repo.rs`, экспортирован `se_memory_core::repo`:
 
-- `Repository`: upsert source/chat/participant/appservice; атомарная вставка
-  event + message projection; вставка file/attachment и идемпотентной
-  `core_send_txns`; `get_chat`, `get_message`, `list_messages`.
+- `Repository`: upsert source/chat/participant/appservice; lookup appservice по
+  hash as_token; атомарная вставка event + message projection; вставка
+  file/attachment и `core_send_txns`; `get_chat`, `get_message`, `list_messages`.
 - Единый пакетный Matrix ingest и его event→message projection реализованы в
   [`ingest.md`](ingest.md); schema/repository остаются базовым SQL/read-side
   слоем.
@@ -63,8 +63,7 @@ FK объявлены табличными `FOREIGN KEY (...)` (26 ограни�
   (токены очищаются от кавычек/FTS-пунктуации; FTS5-запрос оборачивает каждый токен
   в кавычки).
 - Значения SQL параметризованы; идентификаторы SQL не строятся из входных
-  данных. `core_send_txns` — минимальная заготовка идемпотентности для задачи
-  05, без HTTP/Matrix ingestion.
+  данных. `core_send_txns` применяется задачей 05 совместно с ingest в одной TX.
 
 ## Тесты и границы
 
@@ -76,4 +75,4 @@ event_id, отклонение FK-нарушения, CAS file/attachment, appse
 постоянной БД (уникальные идентификаторы/checksum в cleanup).
 
 Не реализованы: MCP инструменты и read API поверх этих примитивов (задача 15),
-загрузчик и исполнение плагинов (задачи 08+), HTTP/CS API (задача 05+).
+загрузчик и исполнение плагинов (задачи 08+).

@@ -6,7 +6,9 @@
 //! Exit codes: `0` success (including `--help`), `1` config/logging/startup
 //! failure, `2` CLI parse error or a not-yet-implemented stub subcommand.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use clap::error::ErrorKind;
 use clap::{Parser, Subcommand};
@@ -82,9 +84,8 @@ pub fn run_cli(args: Vec<String>) -> i32 {
 }
 
 /// `serve` implementation: load + validate config, install file logging,
-/// run the bootstrap seam, log the startup line, then wait for Ctrl-C.
-/// DB drivers, HTTP routers and plugins attach here in later tasks
-/// (see [`crate::bootstrap`]).
+/// run the bootstrap seam, initialize connectors, serve the Matrix CS API,
+/// then stop gracefully on Ctrl-C.
 fn serve(config_path: &std::path::Path) -> i32 {
     // Read YAML first, then let bootstrap validate the whole config so
     // validation errors have a single owner before any file side effects
@@ -134,43 +135,64 @@ fn serve(config_path: &std::path::Path) -> i32 {
         }
     };
 
+    let appservices = match runtime.block_on(
+        crate::sink::matrix_cs::register_configured_connectors(&pool, &config),
+    ) {
+        Ok(count) => count,
+        Err(err) => {
+            eprintln!("error: failed to load Matrix appservice registrations: {err}");
+            return 1;
+        }
+    };
+
+    let listener = match runtime.block_on(tokio::net::TcpListener::bind(SocketAddr::new(
+        info.bind,
+        info.appservice_port,
+    ))) {
+        Ok(listener) => listener,
+        Err(err) => {
+            eprintln!("error: failed to bind Matrix CS API: {err}");
+            return 1;
+        }
+    };
+    let app = crate::sink::matrix_cs::router(Arc::new(pool), config.server.server_name.clone());
+
     tracing::info!(
         plugin = %"core",
-        driver = %pool.driver().as_str(),
+        appservices,
         "database ready"
     );
 
-    // Register the Ctrl-C handler before logging the startup line: tests
-    // (and scripts) wait for that line and may deliver SIGINT immediately.
-    let shutdown = runtime.block_on(async {
-        tokio::select! {
-            res = tokio::signal::ctrl_c() => match res {
-                Ok(()) => 0,
-                Err(err) => {
-                    eprintln!("error: failed to listen for Ctrl-C: {err}");
-                    1
-                }
-            },
-            _ = async {
-                tracing::info!(
-                    plugin = %"core",
-                    driver = %info.driver.as_str(),
-                    bind = %info.bind,
-                    appservice_port = info.appservice_port,
-                    api_port = info.api_port,
-                    mcp_port = info.mcp_port,
-                    "se-memory (ChatSink) starting"
-                );
-                std::future::pending::<()>().await;
-            } => unreachable!("logging branch never completes"),
-        }
-    });
-    drop(pool);
+    tracing::info!(
+        plugin = %"core",
+        driver = %info.driver.as_str(),
+        bind = %info.bind,
+        server_name = %config.server.server_name,
+        appservice_port = info.appservice_port,
+        api_port = info.api_port,
+        mcp_port = info.mcp_port,
+        "se-memory (ChatSink) starting"
+    );
 
-    if shutdown == 0 {
-        tracing::info!(plugin = %"core", "shutdown requested, stopping");
+    let result = runtime.block_on(async {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                if let Err(err) = tokio::signal::ctrl_c().await {
+                    eprintln!("error: failed to listen for Ctrl-C: {err}");
+                }
+            })
+            .await
+    });
+    match result {
+        Ok(()) => {
+            tracing::info!(plugin = %"core", "shutdown requested, stopping");
+            0
+        }
+        Err(err) => {
+            eprintln!("error: Matrix CS API server failed: {err}");
+            1
+        }
     }
-    shutdown
 }
 
 #[cfg(test)]

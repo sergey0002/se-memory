@@ -65,7 +65,7 @@ Builtin-плагины по аудиту A1 будут жить модулями
 
 ## Конфиг (`config.yaml`, §17)
 
-Секции: `server` (bind, три порта, `mcp_bearer_env`), `db` (`driver`,
+Секции: `server` (bind, `server_name` — default `localhost`, три порта, `mcp_bearer_env`), `db` (`driver`,
 `sqlite{path,wal,pool}`, `postgres{url_env,pool}`, `mysql{url_env,pool}`),
 `ai` (enabled, base_url, `api_key_env`, model, queue, cache), `modules`
 (kv/vectorizer/semantic/graph/media/graph_backend), `hooks`
@@ -88,7 +88,8 @@ Builtin-плагины по аудиту A1 будут жить модулями
   частично заданная секция `db.mysql` без `url_env` получает `MY_URL`, а не
   `PG_URL`, и наоборот). Прочие: `CHATSINK_MCP_TOKEN`
   (`server.mcp_bearer_env`), `CHATSINK_AI_KEY` (`ai.api_key_env`).
-- Дефолты из примера §17: bind `127.0.0.1`, порты 8080/8085/8090,
+- Дефолты из примера §17: bind `127.0.0.1`, homeserver `server_name=localhost`,
+  порты 8080/8085/8090,
   sqlite `data/chatsink.db` wal pool 3, pg/my pool 5, AI
   `http://127.0.0.1:8081/v1` модель `qwen4-35b-a3b` (workers 2, 30 rpm,
   3 попытки; кеш 30 дней), модули: media=true, остальные false,
@@ -148,7 +149,7 @@ Builtin-плагины по аудиту A1 будут жить модулями
 
 | Подкоманда | Поведение сейчас |
 |---|---|
-| `serve [--config <path>]` (дефолт `config.yaml`) | Читает YAML, bootstrap валидирует конфиг (единая точка ошибок до файловых побочных эффектов), ставит лог, пишет стартовую строку `plugin=core … starting` (driver/bind/три порта), ждёт Ctrl-C, пишет `shutdown requested, stopping`, выход 0. Ошибки чтения/валидации конфига/уровня лога — stderr-сообщение и код 1, без паники. |
+| `serve [--config <path>]` (дефолт `config.yaml`) | Читает YAML, bootstrap валидирует конфиг, ставит лог, подключает/мигрирует БД, сканирует `connectors_dir`, поднимает Matrix CS router на `bind:appservice_port`, обслуживает запросы до Ctrl-C и выполняет graceful shutdown. Startup-ошибки — stderr и код 1. |
 | `install-plugin <path>` | Заглушка: `<path>: not implemented`, код 2 (реализация — задача 09). |
 | `backfill` | Заглушка: `not implemented`, код 2 (задача 21). |
 | `import` | Заглушка: `not implemented`, код 2 (задача 22). |
@@ -162,17 +163,15 @@ Builtin-плагины по аудиту A1 будут жить модулями
 `bootstrap::bootstrap(&AppConfig) -> Result<BootstrapInfo, ConfigError>` —
 чистая функция (без I/O, сокетов и пулов), фиксированный порядок аудита B8:
 config → драйвер БД → модули по флагам → плагины/коннекторы → HTTP.
-Сейчас реализованы шаги 1–2 и сериализация шага 3: `BootstrapInfo` несёт
+Сейчас реализованы в bootstrap шаги 1–2 и сериализация шага 3: `BootstrapInfo` несёт
 `driver` (парсеный `DbDriver`), `compiled_modules` (см. feature flags),
-`bind` (`IpAddr`), три порта, `plugins_dir`/`connectors_dir` (`PathBuf`),
+`bind` (`IpAddr`), `server_name`, три порта, `plugins_dir`/`connectors_dir` (`PathBuf`),
 клон `LoggingConfig`. Существующие тесты обеспечивают проброс значений
 и отказ bootstrap при невалидном конфиге (driver/порты/bind).
 
-**Шов для будущих роутеров (B8):** sink (appservice), API и MCP будут
-собираться отдельными `Router` в **одном** axum-процессе на портах
-`appservice_port`/`api_port`/`mcp_port` из конфига; HTTP-сервера и axum-зависимости
-в скелете нет — каждая следующая задача подключается в свой шов bootstrap,
-а не создаёт собственный сервер.
+Matrix CS sink (appservice) реализован отдельным axum `Router` и запускается
+на `appservice_port`; API и MCP роутеры будут подключены отдельными задачами
+в том же процессе и на соответствующих портах.
 
 ## Как запустить
 
@@ -192,11 +191,11 @@ api_port=8085 mcp_port=8090`), SIGINT → строка shutdown, код 0.
 
 ## Тесты
 
-Всего **151** при дефолтных фичах (`ai`+`mcp`) после задачи 04: 131 unit в
-`core` + 19 интеграционных (10 против бинаря, 2 env-gated DB smoke,
+Всего **158** при дефолтных фичах (`ai`+`mcp`) после задачи 05: 134 unit в
+`core` + 24 интеграционных (10 против бинаря, 2 env-gated DB smoke,
 1 cross-process `core/tests/logging_init.rs`, 3 `core/tests/schema.rs`,
-3 `core/tests/ingest.rs`). Doc-тестов нет. `cargo test --no-default-features`
-— **150** (130 unit + 19).
+4 `core/tests/ingest.rs`, 4 `core/tests/cs_ingest.rs`). Doc-тестов нет.
+`cargo test --no-default-features` — **157** (133 unit + 24).
 `--all-features` проверяется CI; cfg-тесты `compiled_modules` проверяют
 включённые и выключенные `ai`/`mcp`/`kv`.
 
@@ -291,8 +290,8 @@ Ctrl-C/shutdown) покрыты интеграционным smoke с реаль
 
 - **Схема, FTS, базовые репозитории и ingest** реализованы в задачах 03–04 —
   см. [schema.md](schema.md) и [ingest.md](ingest.md).
-- **HTTP**: axum, три роутера (sink/API/MCP), эндпоинты — задачи 05+/06/15;
-  порты в конфиге и `BootstrapInfo` — только шов.
+- **HTTP**: Matrix CS sink реализован в задаче 05; остальной HS-shim,
+  backfill API и MCP — задачи 06/15/21.
 - **Плагины/коннекторы**: загрузчик, жизненный цикл, хуки, `requires_modules` —
   задачи 08–11; `plugins/` и `matrix_connectors/` — пустые runtime-каталоги.
 - **Модули ai/mcp/kv/vectorizer/semantic/graph/media**: только feature-флаги
