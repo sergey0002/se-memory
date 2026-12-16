@@ -43,6 +43,8 @@ plugin}`. `require_approval` — fail-closed точка эмиссии: ошиб
 
 - Глобальные настройки — `HooksConfig`: default timeout 100 ms и
   `default_on_error=rollback`; registration override имеет приоритет.
+  Известное ограничение: тот же timeout сейчас применяется и к `post_commit`
+  (по ТЗ §§9.2 он нужен для pre_commit; выделенный post-commit timeout — TODO).
 - Pre-commit `rollback`: ingest явно откатывает DB transaction, после чего
   `HookDispatcher::after_rollback` пишет `core_hook_failures` через отдельный
   pool/connection. Поэтому audit row переживает rollback исходного батча.
@@ -74,4 +76,7 @@ LLVM coverage `core/src/hooks.rs`: **79.49% строк, 82.36% регионов,
 образом PostgreSQL/MySQL branches (sqlite-only обязательные тесты), отказные
 ветви DB begin/commit/audit/lock poisoning; LLVM не учитывает вызовы внутри
 tracing macro expansions, хотя проверка лога подтверждает `plugin=` и
-`rolled_back=true`. PG/MySQL integration остаются env-gated.
+`rolled_back=true`. PG/MySQL-ветви SQL в `hooks.rs` пока не имеют env-gated
+smoke в `core/tests/hooks.rs` — это известный пробел, CI-проверка этих ветвей
+не выполняется. Дополнительно не покрыты отдельными тестами: timeout→rollback,
+`plugin=` для `continue` и payload `approval.required`.
