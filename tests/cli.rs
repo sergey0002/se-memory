@@ -1,0 +1,227 @@
+//! End-to-end CLI tests against the real `se-memory` binary:
+//! help output, stub subcommand exit codes, invalid-config refusal, and a
+//! `serve` smoke test that checks the startup line lands in the log file.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+fn binary() -> PathBuf {
+    option_env!("CARGO_BIN_EXE_se-memory")
+        .or_else(|| option_env!("CARGO_BIN_EXE_se_memory"))
+        .map(PathBuf::from)
+        .expect("cargo must set CARGO_BIN_EXE_<name> for integration tests")
+}
+
+fn run(args: &[&str]) -> Output {
+    Command::new(binary())
+        .args(args)
+        .output()
+        .expect("spawn se-memory binary")
+}
+
+fn test_dir(tag: &str) -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "se-memory-itest-{tag}-{}-{n}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+#[test]
+fn help_lists_subcommands() {
+    let out = run(&["--help"]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stdout);
+    for sub in ["serve", "install-plugin", "backfill", "import"] {
+        assert!(text.contains(sub), "help must list '{sub}':\n{text}");
+    }
+}
+
+#[test]
+fn no_args_shows_help_and_exits_zero() {
+    let out = run(&[]);
+    assert_eq!(out.status.code(), Some(0));
+    // Clap prints missing-argument help to stderr; accept either stream.
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    assert!(text.contains("serve"), "no-args help:\n{text}");
+}
+
+#[test]
+fn version_exits_zero_and_names_package() {
+    let out = run(&["--version"]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("se-memory"), "version output:\n{text}");
+}
+
+#[test]
+fn duplicate_ports_config_exits_one_without_panic() {
+    let dir = test_dir("dupports");
+    let cfg = dir.join("config.yaml");
+    std::fs::write(&cfg, "server: {appservice_port: 9000, mcp_port: 9000}\n")
+        .expect("write config");
+    let out = run(&["serve", "--config", cfg.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("must differ"), "stderr: {stderr}");
+    assert!(!stderr.contains("panic"), "stderr: {stderr}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn broken_yaml_exits_one_without_panic() {
+    let dir = test_dir("brokenyaml");
+    let cfg = dir.join("config.yaml");
+    std::fs::write(&cfg, "server:\n  bind: [unclosed\n").expect("write config");
+    let out = run(&["serve", "--config", cfg.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("failed to parse config YAML"),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("panic"), "stderr: {stderr}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn serve_help_mentions_config_option() {
+    let out = run(&["serve", "--help"]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("--config"), "serve help:\n{text}");
+    assert!(text.contains("config.yaml"), "serve help:\n{text}");
+}
+
+#[test]
+fn stub_subcommands_print_not_implemented_and_exit_two() {
+    for args in [
+        vec!["install-plugin", "some/path"],
+        vec!["backfill"],
+        vec!["import"],
+    ] {
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(2), "args={args:?}");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("not implemented"), "args={args:?}: {text}");
+    }
+}
+
+#[test]
+fn invalid_driver_config_exits_one_without_panic() {
+    let dir = test_dir("baddriver");
+    let cfg = dir.join("config.yaml");
+    std::fs::write(&cfg, "db: {driver: oracle}\n").expect("write config");
+    let out = run(&["serve", "--config", cfg.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("db.driver"), "stderr: {stderr}");
+    assert!(stderr.contains("oracle"), "stderr: {stderr}");
+    assert!(!stderr.contains("panic"), "stderr: {stderr}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn missing_config_file_exits_one() {
+    let dir = test_dir("missing");
+    let cfg = dir.join("absent.yaml");
+    let out = run(&["serve", "--config", cfg.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("absent.yaml"), "stderr: {stderr}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn serve_writes_startup_line_to_log_and_waits() {
+    let dir = test_dir("serve");
+    let log = dir.join("logs/app.log");
+    let cfg = dir.join("config.yaml");
+    let yaml = format!(
+        "logging:\n  file: {}\n  level: info\n  rotate_mb: 50\n  keep_files: 7\n",
+        log.display()
+    );
+    std::fs::write(&cfg, yaml).expect("write config");
+
+    let mut child = Command::new(binary())
+        .args(["serve", "--config", cfg.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn serve");
+
+    // Poll until the startup line appears (or the child dies / times out).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut contents = String::new();
+    while Instant::now() < deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        if let Ok(text) = std::fs::read_to_string(&log) {
+            contents = text;
+            if contents.contains("starting") {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let still_running = matches!(child.try_wait(), Ok(None));
+    assert!(
+        contents.contains("plugin=core"),
+        "log must carry plugin=core field:\n{contents}"
+    );
+    assert!(
+        contents.contains("starting"),
+        "log must contain startup line:\n{contents}"
+    );
+    assert!(still_running, "serve must keep running until Ctrl-C");
+
+    // Graceful SIGINT exercises the shutdown path and lets the process
+    // exit 0 (also flushing coverage profiles in coverage runs).
+    let kill_status = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .expect("invoke kill -INT");
+    assert!(kill_status.success(), "kill -INT failed");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    assert_eq!(
+        status.and_then(|s| s.code()),
+        Some(0),
+        "serve exits 0 on Ctrl-C"
+    );
+    let final_log = std::fs::read_to_string(&log).unwrap_or(contents);
+    assert!(
+        final_log.contains("shutdown requested, stopping"),
+        "log must contain shutdown line:\n{final_log}"
+    );
+    cleanup(&dir);
+}
+
+fn cleanup(dir: &Path) {
+    std::fs::remove_dir_all(dir).ok();
+}

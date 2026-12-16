@@ -1,6 +1,28 @@
+[workspace]
+resolver = "2"
+members = [".", "core"]
+default-members = [".", "core"]
+
 [package]
 name = "se-memory"
 version = "0.1.0"
 edition = "2024"
+description = "ChatSink (se-memory): local message-history aggregator with MCP"
+license = "Apache-2.0"
+
+# Thin binary: forwards audit-B3 feature flags to the core library so the
+# release binary's module set is selectable at build time
+# (`cargo build --no-default-features`, `--all-features`, ...).
+# SQL drivers are never features (see core/Cargo.toml).
+[features]
+default = ["ai", "mcp"]
+ai = ["se-memory-core/ai"]
+mcp = ["se-memory-core/mcp"]
+kv = ["se-memory-core/kv"]
+vectorizer = ["se-memory-core/vectorizer"]
+semantic = ["se-memory-core/semantic"]
+graph = ["se-memory-core/graph"]
+media = ["se-memory-core/media"]
 
 [dependencies]
+se-memory-core = { path = "core", default-features = false }

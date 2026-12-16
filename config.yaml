@@ -1,0 +1,47 @@
+# ChatSink (se-memory) main config — spec SS17.
+# Secrets never live in this file: *_env fields hold only env var NAMES.
+server:
+  bind: 127.0.0.1
+  appservice_port: 8080
+  api_port: 8085
+  mcp_port: 8090
+  mcp_bearer_env: CHATSINK_MCP_TOKEN
+
+db:
+  driver: sqlite                     # sqlite | postgres | mysql
+  sqlite: {path: data/chatsink.db, wal: true, pool: 3}
+  postgres: {url_env: PG_URL, pool: 5}
+  mysql: {url_env: MY_URL, pool: 5}
+
+ai:
+  enabled: true
+  base_url: "http://127.0.0.1:8081/v1"
+  api_key_env: CHATSINK_AI_KEY
+  model: qwen4-35b-a3b
+  queue: {workers: 2, rate_limit_rpm: 30, max_attempts: 3}
+  cache: {enabled: true, ttl_days: 30}
+
+modules:
+  kv: false
+  vectorizer: false
+  semantic: false
+  graph: false                       # true -> SQL-relations projection; backend below
+  # graph_backend: sql               # sql | ladybug | neo4j (after M6 validation)
+  media: true
+
+hooks:
+  pre_commit_timeout_ms: 100
+  default_on_error: rollback         # global default; per-plugin override in manifest
+
+backfill:
+  cron: "0 4 * * *"
+  batch_pause_ms: 500
+
+logging:
+  file: logs/app.log
+  level: info
+  rotate_mb: 50
+  keep_files: 7
+
+plugins_dir: plugins
+connectors_dir: matrix_connectors

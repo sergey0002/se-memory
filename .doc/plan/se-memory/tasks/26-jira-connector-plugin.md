@@ -13,6 +13,7 @@
 ## Работы
 
 - [ ] Директория `plugins/jira_connector/`: manifest, config (инстанс Jira, креды только через env-ключи), миграции `jira_connector_issues` (+комментарные связи при необходимости)
+- [ ] Разделение driver/plugin (внешняя ревизия X-S5): poll/webhook-источник — **builtin-модуль драйвера в ядре** (вид (б) из задачи 09, реализует `ConnectorDriver` из задачи 21: HTTP-клиент, расписание, пагинация, вызовы `ingest()`); плагин `jira_connector` в директории — только таблицы `jira_connector_*`, маппинг свойств задачи и декларативный MCP-tool `get_issue`. Плагин сам HTTP/расписание не получает (PluginApi из задачи 10 их намеренно не даёт) — в манифесте источник не декларируется, driver включается секцией коннекторов в конфиге ядра
 - [ ] Источник в MVP — **только polling** (аудит B7: webhook — stretch после приёмки, не в MVP-объёме): JQL из конфига, пагинация `startAt/maxResults`, инкремент по `updated` с курсором per-issue, auth — email + API-token только из env (Cloud) / персональный PAT (Server-DC) по типу инстанса из конфига; события ведут в `ingest()`: задача → `chats{chat_type:'issue', external_id:'PROJ-123'}`, свойства (status/assignee/priority/sprint/…) → `jira_connector_issues`; описание/комментарий/переход статуса → `messages{msg_type:'comment'|'system'}`
 - [ ] Инкрементальность: курсор обновления per-issue (updated после курсора), идемпотентные `event_id` из id комментариев/версий задачи; правки комментариев — через тот же edit-путь ingest (04)
 - [ ] Вложения задачи/комментариев → CAS (06), ссылки в сообщениях

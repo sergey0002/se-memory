@@ -13,7 +13,7 @@
 
 ## Работы
 
-- [ ] Стенд: mautrix-telegram **зафиксированной версии** (пин в driver.yaml, бинарь/образ не «latest») с `homeserver.url` на наш sink (127.0.0.1:8080); `registration.yaml` генерируется штатной командой моста и прописывается в `matrix_connectors/telegram/`; `as_token`/`hs_token` — не в git (env/локальный файл 0600); тестовый TG-аккаунт отдельный от основного
+- [ ] Стенд: mautrix-telegram **зафиксированной версии** (пин в driver.yaml, бинарь/образ не «latest») с `homeserver.url` на наш sink (127.0.0.1:8080); `registration.yaml` генерируется штатной командой моста и прописывается в `matrix_connectors/telegram/`; `as_token`/`hs_token` — не в git (env/локальный файл 0600); тестовый TG-аккаунт отдельный от основного; в конфиге моста обязателен `encryption: false` (аудит X-B4: HS-shim шифрованные комнаты не тянет, мосты сами расшифровывают и отдают plaintext); тип моста зафиксирован по upstream на момент стенда (аудит X-M10: mautrix-telegram legacy-Python vs bridgev2-Go — проверить, какой релиз maintained и совместим с bridgekit-контрактом задачи 06, выбор и версия — в driver.yaml)
 - [ ] Включить лог обращений моста к homeserver (shim WARN/404-лог из 06); прогнать логин → создать чат → отправить себе сообщение из Telegram
 - [ ] По логу дореализовать недостающие CS-вызовы в shim (06) до чистого live-потока; зафиксировать итоговый список в `matrix_connectors/telegram/driver.yaml`
 - [ ] Проверить: повторная доставка транзакции (рестарт моста) не плодит дубли; эдит и удаление в Telegram видны в проекции
