@@ -1,6 +1,6 @@
 # Хранилище и SQL-слой (задача 02, M1)
 
-**Обновлено:** 2026-12-16, задачи 02–04 и аудит задачи 04, ветка `fix/audit-04`.
+**Обновлено:** 2026-12-16, задачи 02–04, аудит задачи 04 и plugin lifecycle task 09, ветка `feat/09-plugin-loader`.
 Фактическое состояние кода; план SQL-слоя — `.doc/plan/se-memory/tasks/02-sqlx-drivers-migrations.md`,
 схемы и репозиториев — `.doc/plan/se-memory/tasks/03-core-schema-repositories.md`.
 
@@ -84,7 +84,10 @@
   уже выполненный DDL при ошибке следующей части миграции, и повторный запуск
   после частичного применения должен быть безопасным. Повторный запуск — no-op
   (пустой список).
-  Core schema и FTS созданы задачей 03.
+   Core schema и FTS созданы задачей 03. Задача 09 использует существующие
+   `core_plugins(name, version, schema_version, enabled, config_hash,
+   installed_at, updated_at)` и `core_plugin_migrations(plugin, version,
+   checksum, applied_at)`; schema migration для этих таблиц не менялась.
 - `connect(config)`/`init(config, migrations_dir)` — через реальное окружение;
   `connect_with_env(config, lookup)` — подключение с внедряемым `lookup` для
   тестов без мутации env; `init_with_env(config, migrations_dir, lookup)` — то же
@@ -112,14 +115,15 @@ warnings`, тесты workspace на SQLite; job `test-db` — матрица
 
 ## Тесты
 
-`cargo test` (дефолтные фичи): **182** теста (проверено
-`cargo test --workspace -- --list`) — 139 unit в `core` и 43 интеграционных:
-10 CLI (`tests/cli.rs`), 2 env-gated DB migration smoke
-(`core/tests/db_integration.rs`), 4 CS-ingest (`core/tests/cs_ingest.rs`),
-17 hooks (`core/tests/hooks.rs`), 2 HS-shim (`core/tests/hs_shim.rs`),
+`cargo test --workspace`: **207** тестов — 140 unit в `core` и 67
+интеграционных: 11 CLI (`tests/cli.rs`), 2 env-gated DB migration smoke
+(`core/tests/db_integration.rs`), 8 CS-ingest (`core/tests/cs_ingest.rs`),
+17 hooks (`core/tests/hooks.rs`), 4 HS-shim (`core/tests/hs_shim.rs`),
 4 ingest (`core/tests/ingest.rs`), 1 cross-process
-(`core/tests/logging_init.rs`), 3 schema/repository (`core/tests/schema.rs`).
-`cargo test --no-default-features`: **181** (138 unit + 43; без `ai`/`mcp`
+(`core/tests/logging_init.rs`), 17 plugin lifecycle
+(`core/tests/plugins_lifecycle.rs`), 3 schema/repository
+(`core/tests/schema.rs`). Doc-тестов нет.
+`cargo test --workspace --no-default-features`: **206** (139 unit + 67; без `ai`/`mcp`
 на один cfg-тест меньше в `bootstrap::compiled_modules`).
 
 - `db.rs` unit: диалекты (placeholder/upsert/FTS/skip-locked), кламп пула,
@@ -183,7 +187,8 @@ FTS5/tsvector/FULLTEXT per backend, `Repository` и `SearchProvider` в
 - Полная нормализация Matrix через ruma — не выбрана; реализован subset на
   `serde_json`, детали и ограничения — [ingest.md](ingest.md).
 - MCP API/tools поверх read/search primitives — задача 15.
-- Backfill API, плагины, HTTP-роутеры, MCP — задачи 05+, 08+, 15+.
+- Backfill API — задача 21, Plugin API/mapper — задача 10, MCP API/tools —
+  задачи 15–16; plugin lifecycle loader реализован в задаче 09.
 - `sqlite-vec` per-connection регистрация — место в `after_connect` готово
   (шов), сама регистрация — задача 23.
 - PostgreSQL/MySQL connect на реальных стендах локально не проверялся (нет

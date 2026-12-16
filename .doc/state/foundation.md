@@ -24,11 +24,12 @@
 | `core/src/lib.rs` | Точка входа библиотеки: модули + `run()` (argv без argv[0] → `cli::run_cli`). |
 | `core/src/config.rs` | Конфиг §17: структуры, дефолты, валидация, `*_env`-секреты. |
 | `core/src/logging.rs` | Единый лог `logs/app.log`, ротация по размеру, поле `plugin=`. |
-| `core/src/cli.rs` | Clap-каркас: `serve` (работает) + три заглушки; коды выхода. |
+| `core/src/cli.rs` | `serve` и plugin lifecycle CLI; `backfill`/`import` пока заглушки. |
 | `core/src/bootstrap.rs` | Bootstrap-шов (аудит B8): валидация конфига → `BootstrapInfo`. |
 | `core/src/db.rs` | SQL-слой задачи 02: `DbPool` (SQLite/PostgreSQL/MySQL), `Dialect`, пулы и `after_connect`, раннер миграций; см. [storage.md](storage.md). |
 | `core/src/repo.rs` | Репозитории схемы и `SearchProvider` задачи 03; см. [schema.md](schema.md). |
 | `core/src/ingest.rs` | Matrix-нормализация, единый пакетный ingest и hook seam задачи 04; см. [ingest.md](ingest.md). |
+| `core/src/plugins.rs` | Manifest loader, semver/module checks, SQL AST prefix guard, config и lifecycle задачи 09; см. [plugins.md](plugins.md). |
 | `tests/cli.rs` | Интеграционные тесты реального бинаря. |
 | `config.yaml` | Конфиг по §17, без секретов (только имена env-переменных). |
 | `core/migrations/{common,sqlite,postgres,mysql}/` | Common core schema и per-backend FTS migrations из задачи 03; раннер миграций реализован в задаче 02. |
@@ -56,9 +57,9 @@ Builtin-плагины по аудиту A1 будут жить модулями
   управляется именно корневыми флагами:
   `cargo build` (ai+mcp), `cargo build --no-default-features`,
   `cargo build --all-features` — все три комбинации проверяются.
-- Runtime-переключатели модулей (`modules.kv/vectorizer/semantic/graph/media`,
+- Runtime-переключатели модулей (`modules.mcp/kv/vectorizer/semantic/graph/media`,
   `ai.enabled`) — отдельный слой в конфиге; сверка плагинных
-  `requires_modules` с **обоими** слоями — задача 09.
+  `requires_modules` с **обоими** слоями реализована задачей 09.
 - Флаги пока декларативны: ни один модуль ещё не гейтится `#[cfg(feature)]`
   в продуктовом коде (единственное место — `compiled_modules()` в bootstrap).
   Бэкенд-крейты (rmcp, redb и т.д.) подключают их владельцы-задачи (23 и др.).
@@ -68,7 +69,8 @@ Builtin-плагины по аудиту A1 будут жить модулями
 Секции: `server` (bind, `server_name` — default `localhost`, три порта, `mcp_bearer_env`), `db` (`driver`,
 `sqlite{path,wal,pool}`, `postgres{url_env,pool}`, `mysql{url_env,pool}`),
 `ai` (enabled, base_url, `api_key_env`, model, queue, cache), `modules`
-(kv/vectorizer/semantic/graph/media/graph_backend), `hooks`
+(mcp/kv/vectorizer/semantic/graph/media/graph_backend), `builtin_plugins`
+(явный opt-in список compiled builtin plugins), `hooks`
 (pre_commit_timeout_ms, default_on_error), `backfill` (cron, batch_pause_ms),
 `logging` (file, level, rotate_mb, keep_files), `plugins_dir`, `connectors_dir`,
 `files_dir` (local media CAS root, default `data/files`; see
@@ -152,9 +154,17 @@ Builtin-плагины по аудиту A1 будут жить модулями
 | Подкоманда | Поведение сейчас |
 |---|---|
 | `serve [--config <path>]` (дефолт `config.yaml`) | Читает YAML, bootstrap валидирует конфиг, ставит лог, подключает/мигрирует БД, сканирует `connectors_dir`, поднимает объединённый Matrix CS/HS-shim router на `bind:appservice_port`, CAS root берёт из `files_dir`; обслуживает запросы до Ctrl-C и выполняет graceful shutdown. Startup-ошибки — stderr и код 1. |
-| `install-plugin <path>` | Заглушка: `<path>: not implemented`, код 2 (реализация — задача 09). |
+| `install-plugin <path> [--config <path>]` | Устанавливает каталог через SQL lifecycle loader задачи 09; ошибки операции — код 1. |
+| `list-plugins [--config <path>]` | Выводит установленные плагины, версии, schema_version и enabled. |
+| `enable-plugin <name> [--config <path>]` | Включает ранее установленный plugin и восстанавливает его subscriptions. |
+| `disable-plugin <name> [--config <path>]` | Снимает subscriptions; таблицы данных остаются. |
+| `uninstall-plugin <name> [--purge-data] [--config <path>]` | Проверяет uninstall.sql; без неё data сохраняются, если не передан purge flag. |
 | `backfill` | Заглушка: `not implemented`, код 2 (задача 21). |
 | `import` | Заглушка: `not implemented`, код 2 (задача 22). |
+
+`install-plugin <path> [--config <path>]` устанавливает каталог в выбранную БД;
+`list-plugins`, `enable-plugin`, `disable-plugin`, `uninstall-plugin` также
+работают через этот config. Ошибки plugin operation возвращают код 1.
 
 Без аргументов clap печатает справку (в stderr) и процесс выходит с 0;
 `--help`/`-h`, `--version`/`-V`, `help <подкоманда>` — код 0; неизвестная
@@ -178,7 +188,7 @@ Matrix CS sink (appservice) реализован отдельным axum `Router
 ## Как запустить
 
 ```bash
-cargo run -- --help                 # справка (подкоманды serve/install-plugin/backfill/import)
+cargo run -- --help                 # справка (serve, install/list/enable/disable/uninstall plugin, backfill, import)
 cargo run -- serve                  # ./config.yaml, лог в logs/app.log, Ctrl-C — выход 0
 cargo run -- serve --config <path>  # другой конфиг
 cargo run -- backfill               # заглушка: not implemented, код 2
@@ -193,14 +203,14 @@ api_port=8085 mcp_port=8090`), SIGINT → строка shutdown, код 0.
 
 ## Тесты
 
-Всего **182** при дефолтных фичах (`ai`+`mcp`) после задачи 08 (проверено
-`cargo test --workspace -- --list`): 139 unit в `core` + 43 интеграционных
-(10 против бинаря `tests/cli.rs`, 2 env-gated DB smoke
-`core/tests/db_integration.rs`, 4 `core/tests/cs_ingest.rs`,
-17 `core/tests/hooks.rs`, 2 `core/tests/hs_shim.rs`,
+Всего **207** при дефолтных фичах (`ai`+`mcp`): 140 unit в `core` + 67
+интеграционных (11 против бинаря `tests/cli.rs`, 2 env-gated DB smoke
+`core/tests/db_integration.rs`, 8 `core/tests/cs_ingest.rs`,
+17 `core/tests/hooks.rs`, 4 `core/tests/hs_shim.rs`,
 4 `core/tests/ingest.rs`, 1 cross-process `core/tests/logging_init.rs`,
-3 `core/tests/schema.rs`). Doc-тестов нет.
-`cargo test --no-default-features` — **181** (138 unit + 43): без
+17 `core/tests/plugins_lifecycle.rs`, 3 `core/tests/schema.rs`).
+Doc-тестов нет.
+`cargo test --no-default-features` — **206** (139 unit + 67): без
 `ai`/`mcp` на один cfg-тест меньше в `bootstrap::compiled_modules`.
 `--all-features` проверяется CI; cfg-тесты `compiled_modules` проверяют
 включённые и выключенные `ai`/`mcp`/`kv`.
@@ -270,8 +280,8 @@ Ctrl-C/shutdown) покрыты интеграционным smoke с реаль
 - Резолв `db_url` в `serve` теперь выполняется при `db::init` (задача 02);
   `ai_api_key` и `mcp_bearer` пока не вызываются — нет AI/HTTP/MCP-клиентов
   (задачи 12, 15); функции резолва покрыты тестами конфига.
-- Конфигурация модулей/плагинов (`requires_modules` и т.п.) — только шов,
-  см. ниже.
+- Runtime/compile module validation and plugin lifecycle are implemented in
+  task 09; Plugin API/mapper and execution remain deferred (see below).
 
 ## Что НЕ реализовано (не выдавать за сделанное)
 
@@ -279,8 +289,10 @@ Ctrl-C/shutdown) покрыты интеграционным smoke с реаль
   см. [schema.md](schema.md) и [ingest.md](ingest.md).
 - **HTTP**: Matrix CS sink реализован в задаче 05; остальной HS-shim,
   backfill API и MCP — задачи 06/15/21.
-- **Плагины/коннекторы**: загрузчик, жизненный цикл, хуки, `requires_modules` —
-  задачи 08–11; `plugins/` и `matrix_connectors/` — пустые runtime-каталоги.
+- **Плагины/коннекторы**: Hook Engine и plugin loader/lifecycle реализованы
+  задачами 08–09 ([hooks.md](hooks.md), [plugins.md](plugins.md)); Plugin
+  API/mapper, AI execution и builtin demo — задачи 10/13/11. Runtime каталоги
+  `plugins/` и `matrix_connectors/` не содержат bundled plugin/process code.
 - **Модули ai/mcp/kv/vectorizer/semantic/graph/media**: только feature-флаги
   и runtime-тогглы конфига; самого кода модулей нет (задачи 13/15/23…).
 - **Backfill/import orchestration** — задачи 21/22; ingest API готов, CLI всё

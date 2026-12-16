@@ -23,6 +23,7 @@ ai:
   cache: {enabled: true, ttl_days: 30}
 
 modules:
+  mcp: true
   kv: false
   vectorizer: false
   semantic: false
@@ -45,5 +46,6 @@ logging:
   keep_files: 7
 
 plugins_dir: plugins
+builtin_plugins: []                  # explicit opt-in; code registration is also required
 connectors_dir: matrix_connectors
 files_dir: data/files

@@ -16,6 +16,12 @@
   разрешены, API AI/очереди нет. `PostCommit` получает событие без транзакции.
 - `register_preprocessor` хранит декларативные bindings (config ref + event)
   как метаданные. Их исполнение/постановка в AI-очередь не реализована.
+- Задача 09 добавила `unregister_plugin(name)` для удаления всех подписок и
+  preprocessor bindings владельца. `PluginLoader` использует его при disable,
+  uninstall и перед повторной регистрацией включённых manifest hooks.
+- Declarative manifest hooks становятся только preprocessor metadata;
+  `handler: internal` принимается лишь builtin-плагином с совпадающим
+  handler/event/phase, зарегистрированным Rust-кодом. Подробности — [plugins.md](plugins.md).
 
 ## События
 
@@ -59,7 +65,7 @@ plugin}`. `require_approval` — fail-closed точка эмиссии: ошиб
 
 ## Границы
 
-Не реализованы: Plugin loader/manifest lifecycle (задача 09), исполнение
+Не реализованы: Plugin API/mapper (задача 10), исполнение
 AI-preprocessors через очередь (задача 13), approval UI/workflow. Произвольный
 код из директорий плагинов не исполняется; executable handlers — только
 скомпилированный Rust-код.
@@ -69,7 +75,8 @@ wildcard, payload, pre/post, rollback и durable audit, continue, timeout,
 approval fail-closed, plugin log field); ещё 3 unit-теста покрывают политику,
 wildcard и преобразование Matrix payload.
 
-Проверка: `cargo test` — 182 теста; `cargo test --no-default-features` — 181;
+Проверка после задачи 09: `cargo test --workspace` — 207 тестов;
+`cargo test --workspace --no-default-features` — 206;
 `cargo fmt --check` и `cargo clippy --all-targets -- -D warnings` успешны.
 LLVM coverage `core/src/hooks.rs`: **79.49% строк, 82.36% регионов, 85.06%
 функций** (instrument-coverage, unit + hooks integration). Непокрыты главным

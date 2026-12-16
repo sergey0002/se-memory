@@ -1,5 +1,5 @@
 //! End-to-end CLI tests against the real `se-memory` binary:
-//! help output, stub subcommand exit codes, invalid-config refusal, and a
+//! help output, plugin lifecycle CLI, invalid-config refusal, and a
 //! `serve` smoke test that checks the startup line lands in the log file.
 
 use std::path::{Path, PathBuf};
@@ -50,7 +50,16 @@ fn help_lists_subcommands() {
     let out = run(&["--help"]);
     assert_eq!(out.status.code(), Some(0));
     let text = String::from_utf8_lossy(&out.stdout);
-    for sub in ["serve", "install-plugin", "backfill", "import"] {
+    for sub in [
+        "serve",
+        "install-plugin",
+        "list-plugins",
+        "enable-plugin",
+        "disable-plugin",
+        "uninstall-plugin",
+        "backfill",
+        "import",
+    ] {
         assert!(text.contains(sub), "help must list '{sub}':\n{text}");
     }
 }
@@ -113,17 +122,67 @@ fn serve_help_mentions_config_option() {
 }
 
 #[test]
-fn stub_subcommands_print_not_implemented_and_exit_two() {
-    for args in [
-        vec!["install-plugin", "some/path"],
-        vec!["backfill"],
-        vec!["import"],
-    ] {
+fn legacy_stub_subcommands_print_not_implemented_and_exit_two() {
+    for args in [vec!["backfill"], vec!["import"]] {
         let out = run(&args);
         assert_eq!(out.status.code(), Some(2), "args={args:?}");
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(text.contains("not implemented"), "args={args:?}: {text}");
     }
+}
+
+#[test]
+fn install_plugin_and_list_plugins_use_temporary_config_and_sqlite_database() {
+    let dir = test_dir("plugin-cli");
+    let plugins = dir.join("plugins");
+    let plugin = plugins.join("cli_demo");
+    std::fs::create_dir_all(plugin.join("migrations")).unwrap();
+    std::fs::write(
+        plugin.join("manifest.yaml"),
+        "name: cli_demo\nversion: 1.0.0\ncore_version: '>=0.1.0, <2.0.0'\ntables: [cli_demo_items]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        plugin.join("migrations/install.sql"),
+        "CREATE TABLE cli_demo_items(id TEXT PRIMARY KEY);",
+    )
+    .unwrap();
+    let config = dir.join("config.yaml");
+    std::fs::write(
+        &config,
+        format!(
+            "plugins_dir: {}\ndb:\n  driver: sqlite\n  sqlite:\n    path: {}\n    wal: false\n",
+            plugins.display(),
+            dir.join("database.sqlite").display()
+        ),
+    )
+    .unwrap();
+
+    let install = Command::new(binary())
+        .args([
+            "install-plugin",
+            plugin.to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        install.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr)
+    );
+    assert!(String::from_utf8_lossy(&install.stdout).contains("installed plugin cli_demo"));
+
+    let list = Command::new(binary())
+        .args(["list-plugins", "--config", config.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(list.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&list.stdout).contains("cli_demo\t1.0.0\tschema=1\tenabled"));
+    cleanup(&dir);
 }
 
 #[test]

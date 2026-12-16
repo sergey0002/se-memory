@@ -16,6 +16,7 @@ pub mod db;
 pub mod hooks;
 pub mod ingest;
 pub mod logging;
+pub mod plugins;
 pub mod repo;
 pub mod sink;
 
