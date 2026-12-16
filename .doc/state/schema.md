@@ -1,0 +1,77 @@
+# Core schema, repositories, and search (задача 03, M1)
+
+**Обновлено:** 2026-12-16, ветка `feat/03-core-schema`.
+Фактическое состояние реализации; roadmap — `.doc/plan/se-memory/`.
+
+## Миграции и таблицы
+
+Миграции применяются через `db::migrate()` после общей фазы и активной
+backend-фазы, с checksum-контролем в `_sememory_migrations`:
+
+- `core/migrations/common/0001_common_core_schema.sql` — 25 таблиц: доменные
+  `projects`, `sources`, `chats`, `participants`, `chat_participants`,
+  `project_chats`, `project_sources`, `project_participants`, `events`,
+  `messages`, `files`, `attachments`, `reactions`, `mentions`; служебные
+  `core_transactions`, `core_plugins`, `core_plugin_migrations`,
+  `core_ai_tasks`, `core_ai_active_dedup`, `core_ai_cache`,
+  `core_backfill_jobs`, `core_hook_failures`, `core_appservices`,
+  `core_send_txns`, `core_media_map`.
+- `sqlite/00000001_sqlite_messages_fts.sql` — FTS5 external-content по
+  `messages.rowid`, триггеры вставки/обновления/удаления. `messages` — обычная
+  rowid-таблица.
+- `postgres/00000001_postgres_messages_fts.sql` — generated `tsvector`
+  (`russian` + `english`) и GIN.
+- `mysql/00000001_mysql_messages_fts.sql` — FULLTEXT индекс по `text_body`.
+
+Первый интеграционный тест применяет миграции на новой SQLite-БД из временного
+каталога и проверяет повторный no-op. Env-gated тесты используют
+`SEMEMORY_TEST_PG_URL` и `SEMEMORY_TEST_MYSQL_URL` для миграций, репозиториев и
+поиска; без URL пропускаются.
+
+### Портабельность ключей
+
+PK/FK используют совместимые `VARCHAR` длины вместо неиндексируемого в MySQL
+`TEXT`; обычные идентификаторы — до 255 символов, SHA-256 — 64. Композитный
+PK `core_send_txns` имеет компоненты `64 + 191 + 191 + 64 + 191 = 701`
+символов, то есть 2804 байта при utf8mb4 (меньше лимита InnoDB 3072 байта).
+`core_backfill_jobs.job_cursor` — имя колонки вместо `cursor` из §7.2, так как
+`CURSOR` зарезервирован в MySQL; назначение/тип совпадают (opaque TEXT).
+Служебное время хранится как ISO-8601 TEXT/VARCHAR, event-time — BIGINT ms.
+
+FK объявлены табличными `FOREIGN KEY (...)` (26 ограничений) — это работает и в MySQL, где inline `REFERENCES` молча игнорируются; `messages.chat_id` имеет FK на `chats`; в
+`core_ai_tasks` нет `UNIQUE(prompt_hash,status)`, активные хэши хранятся в
+`core_ai_active_dedup(prompt_hash PK, task_id)`. `core_appservices` хранит
+только `token_hash` и содержит привязку к source; `core_media_map.sha256`
+ссылается на `files`. Поля `avatar_sha256` в `sources`, `chats` и
+`participants` также имеют FK на `files`. Env-gated smoke проверяет, что вставка события с несуществующим `chat_id` отклоняется FK на всех трёх СУБД.
+
+## Репозитории и поиск
+
+`core/src/repo.rs`, экспортирован `se_memory_core::repo`:
+
+- `Repository`: upsert source/chat/participant/appservice; атомарная вставка
+  event + message projection; вставка file/attachment и идемпотентной
+  `core_send_txns`; `get_chat`, `get_message`, `list_messages`.
+- `SearchProvider` реализован для `DbPool`: SQLite FTS5/BM25, PostgreSQL
+  `plainto_tsquery`/`ts_rank`, MySQL FULLTEXT. При ошибке FTS или пустом
+  результате используется медленный параметризованный LIKE fallback.
+- `Hit` включает `event_id`, `score` и `snippet`. Сниппет строится в приложении из
+  `text_body`, с контекстом до 120 символов вокруг первого найденного токена запроса
+  (токены очищаются от кавычек/FTS-пунктуации; FTS5-запрос оборачивает каждый токен
+  в кавычки).
+- Значения SQL параметризованы; идентификаторы SQL не строятся из входных
+  данных. `core_send_txns` — минимальная заготовка идемпотентности для задачи
+  05, без HTTP/Matrix ingestion.
+
+## Тесты и границы
+
+`core/tests/schema.rs` проверяет миграцию с нуля, наличие таблиц и FK,
+rowid-схему, upsert/read/list (вкл. NULL external_id), event+projection и повтор
+event_id, отклонение FK-нарушения, CAS file/attachment, appservice/send-txn,
+русский FTS с ненулевым score, LIKE fallback и snippet. PG/MySQL smoke
+запускается только при наличии соответствующего env URL и идемпотентен на
+постоянной БД (уникальные идентификаторы/checksum в cleanup).
+
+Не реализованы: Matrix-нормализация и ingest-пайплайн (задача 04), MCP
+инструменты и read API поверх этих примитивов (задача 15), загрузчик и
+исполнение плагинов (задачи 08+), HTTP/CS API (задача 05+).
