@@ -193,40 +193,25 @@ api_port=8085 mcp_port=8090`), SIGINT → строка shutdown, код 0.
 
 ## Тесты
 
-Всего **158** при дефолтных фичах (`ai`+`mcp`) после задачи 05: 134 unit в
-`core` + 24 интеграционных (10 против бинаря, 2 env-gated DB smoke,
-1 cross-process `core/tests/logging_init.rs`, 3 `core/tests/schema.rs`,
-4 `core/tests/ingest.rs`, 4 `core/tests/cs_ingest.rs`). Doc-тестов нет.
-`cargo test --no-default-features` — **157** (133 unit + 24).
+Всего **182** при дефолтных фичах (`ai`+`mcp`) после задачи 08 (проверено
+`cargo test --workspace -- --list`): 139 unit в `core` + 43 интеграционных
+(10 против бинаря `tests/cli.rs`, 2 env-gated DB smoke
+`core/tests/db_integration.rs`, 4 `core/tests/cs_ingest.rs`,
+17 `core/tests/hooks.rs`, 2 `core/tests/hs_shim.rs`,
+4 `core/tests/ingest.rs`, 1 cross-process `core/tests/logging_init.rs`,
+3 `core/tests/schema.rs`). Doc-тестов нет.
+`cargo test --no-default-features` — **181** (138 unit + 43): без
+`ai`/`mcp` на один cfg-тест меньше в `bootstrap::compiled_modules`.
 `--all-features` проверяется CI; cfg-тесты `compiled_modules` проверяют
 включённые и выключенные `ai`/`mcp`/`kv`.
 
-По модулям (дефолтные фичи): config 37 (дефолты/полный/частичный YAML,
-частичные секции `db.mysql`/`db.postgres` с раздельными дефолтами
-`MY_URL`/`PG_URL`, битый YAML и типы вкл. битый тип внутри `db`, неизвестный/
-пустой/регистровый driver, нулевые и одинаковые порты, bind IPv4/IPv6,
-отсутствующий файл, ошибка валидации из `load_from_path`, round-trip через
-диск, все варианты `ConfigError` — Display и PartialEq, `db_url` для трёх
-драйверов вкл. fallback на `PG_URL`/`MY_URL` при отсутствующей секции,
-кастомные `*_env`, env-lookup), logging 29 (ротация: ниже/на/выше лимита,
-сдвиг архивов, keep 1/0, чистка устаревших архивов выше уменьшенного keep
-и при keep 0, отсутствующий файл/родитель, не-dir родитель, не-UTF8,
-overflow-суффикс и посторонние соседние файлы, отключённая ротация,
-propagation ошибок metadata/remove/rename через read-only каталог;
-writer: append, ротация перед записью, oversized-чанк, создание каталогов,
-пустой/каталожный путь, keep на нескольких ротациях, reopen пустого хэндла
-и его ошибка, отравленный мьютекс, невалидный уровень, IO-ошибка до
-установки, однократная установка и short-circuit повторов, ошибка записи
-на `/dev/full`), cli 13 (help/version/подкоманды, заглушки=2, ошибки
-парсинга=2, serve: нет файла/битый driver/битый YAML/дубли портов/невалидный
-уровень лога=1), bootstrap 12 при дефолтных фичах (проброс дефолтов и
-кастомных значений, отказы, compiled_modules вкл. cfg-проверки фич),
-ingest 3 (Matrix envelope/import ID, event classification, relation/media
-helpers),
-интеграционные 10 против бинаря (help/version, заглушки, serve с битым
-конфигом=1 без паники, smoke `serve`: стартовая строка с `plugin=core` в
-логе, процесс жив до SIGINT, корректный выход 0 и строка shutdown) +
-1 cross-process (внешний глобальный подписчик → `init_logging` = `Ok(false)`).
+По модулям unit-тестов `core` (дефолтные фичи): config 37, logging 29,
+cli 13, bootstrap 12, db 34, hooks 3, ingest 3, sink::matrix_cs 5, repo 2,
+lib root 1. Интеграционные файлы дополнительно покрывают сценарии
+ingest/схем/хуков/CS-сценариев (подробности — в `ingest.md`, `schema.md`,
+`hooks.md`); 10 интеграционных тестов против бинаря проверяют
+help/version, заглушки, `serve` с битыми конфигами и smoke `serve` со
+стартовой строкой `plugin=core`, ожиданием SIGINT и корректным выходом 0.
 
 ## Покрытие тестами
 

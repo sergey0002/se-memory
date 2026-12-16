@@ -13,7 +13,7 @@ use se_memory_core::ingest::{
     HookDispatcher, HookError, HookOutcome, HookTx, IngestError, Ingestor, NormalizedEvent,
     deterministic_import_event_id,
 };
-use se_memory_core::repo::{FileRecord, Repository, SendTxn, Source};
+use se_memory_core::repo::{Chat, FileRecord, Participant, Repository, SendTxn, Source};
 use se_memory_core::{DbDriver, new_ulid};
 use serde_json::{Value, json};
 
@@ -180,6 +180,59 @@ async fn count_reactions_for_event(pool: &DbPool, event_id: &str) -> i64 {
             .await
             .unwrap(),
         DbPool::MySql(mysql) => sqlx::query_scalar(&sql)
+            .bind(event_id)
+            .fetch_one(mysql)
+            .await
+            .unwrap(),
+    }
+}
+
+async fn count_chat_participant(pool: &DbPool, chat_id: &str, participant_id: &str) -> i64 {
+    let dialect = pool.dialect();
+    let sql = format!(
+        "SELECT COUNT(*) FROM chat_participants WHERE chat_id = {} AND participant_id = {}",
+        dialect.placeholder(1),
+        dialect.placeholder(2)
+    );
+    match pool {
+        DbPool::Sqlite(sqlite) => sqlx::query_scalar(&sql)
+            .bind(chat_id)
+            .bind(participant_id)
+            .fetch_one(sqlite)
+            .await
+            .unwrap(),
+        DbPool::Postgres(postgres) => sqlx::query_scalar(&sql)
+            .bind(chat_id)
+            .bind(participant_id)
+            .fetch_one(postgres)
+            .await
+            .unwrap(),
+        DbPool::MySql(mysql) => sqlx::query_scalar(&sql)
+            .bind(chat_id)
+            .bind(participant_id)
+            .fetch_one(mysql)
+            .await
+            .unwrap(),
+    }
+}
+
+async fn event_sender_id(pool: &DbPool, event_id: &str) -> Option<String> {
+    let sql = format!(
+        "SELECT sender_id FROM events WHERE event_id = {}",
+        pool.dialect().placeholder(1)
+    );
+    match pool {
+        DbPool::Sqlite(sqlite) => sqlx::query_scalar::<_, Option<String>>(&sql)
+            .bind(event_id)
+            .fetch_one(sqlite)
+            .await
+            .unwrap(),
+        DbPool::Postgres(postgres) => sqlx::query_scalar::<_, Option<String>>(&sql)
+            .bind(event_id)
+            .fetch_one(postgres)
+            .await
+            .unwrap(),
+        DbPool::MySql(mysql) => sqlx::query_scalar::<_, Option<String>>(&sql)
             .bind(event_id)
             .fetch_one(mysql)
             .await
@@ -398,7 +451,10 @@ async fn ingest_scenarios(pool: &DbPool) {
             "m.relates_to":{"rel_type":"m.replace", "event_id":"$first"}
         }),
     );
-    ingestor.ingest(&source_id, "live", &[edit]).await.unwrap();
+    ingestor
+        .ingest(&source_id, "live", std::slice::from_ref(&edit))
+        .await
+        .unwrap();
     let edited = repository
         .get_message(&event_id(&source_id, "first"))
         .await
@@ -407,6 +463,19 @@ async fn ingest_scenarios(pool: &DbPool) {
     assert_eq!(edited.text_body.as_deref(), Some("Исправленный текст"));
     assert!(edited.is_edited);
     assert_eq!(edited.edit_ts, Some(1_765_843_204_000));
+    let repeated_edit = ingestor.ingest(&source_id, "live", &[edit]).await.unwrap();
+    assert_eq!(repeated_edit.inserted_events, 0);
+    assert_eq!(repeated_edit.projected_messages, 0);
+    let edited_after_repeat = repository
+        .get_message(&event_id(&source_id, "first"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        edited_after_repeat.text_body.as_deref(),
+        Some("Исправленный текст")
+    );
+    assert_eq!(edited_after_repeat.edit_ts, Some(1_765_843_204_000));
 
     let redaction = normalize(
         &source_id,
@@ -424,9 +493,23 @@ async fn ingest_scenarios(pool: &DbPool) {
     )
     .unwrap();
     ingestor
+        .ingest(&source_id, "live", std::slice::from_ref(&redaction))
+        .await
+        .unwrap();
+    assert!(
+        repository
+            .get_message(&event_id(&source_id, "reply"))
+            .await
+            .unwrap()
+            .unwrap()
+            .is_deleted
+    );
+    let repeated_redaction = ingestor
         .ingest(&source_id, "live", &[redaction])
         .await
         .unwrap();
+    assert_eq!(repeated_redaction.inserted_events, 0);
+    assert_eq!(repeated_redaction.projected_messages, 0);
     assert!(
         repository
             .get_message(&event_id(&source_id, "reply"))
@@ -870,6 +953,405 @@ async fn ingest_scenarios(pool: &DbPool) {
             .await
             .unwrap()
             .is_some()
+    );
+
+    // Audit 04: pre-created chats/participants with the other unique key
+    // (ULID PK + external_id, or sender PK + NULL external_id) are reused by
+    // the ingest resolver instead of conflicting on PK/UNIQUE/FK.
+    let created = "2026-12-16T00:00:00Z";
+
+    let pre_ulid_source = format!("source-{}", new_ulid());
+    repository
+        .upsert_source(&source(&pre_ulid_source))
+        .await
+        .unwrap();
+    let pre_ulid_room = format!("!pre-ulid-{}:example.org", new_ulid().to_lowercase());
+    let pre_ulid_chat_pk = new_ulid();
+    repository
+        .upsert_chat(&Chat {
+            chat_id: pre_ulid_chat_pk.clone(),
+            source_id: pre_ulid_source.clone(),
+            external_id: Some(pre_ulid_room.clone()),
+            chat_type: "room".into(),
+            title: Some("precreated".into()),
+            topic: None,
+            avatar_sha256: None,
+            is_archived: false,
+            last_activity_ts: None,
+            backfill_cursor: None,
+            metadata: None,
+            created_at: created.into(),
+            updated_at: created.into(),
+        })
+        .await
+        .unwrap();
+    let pre_ulid_chat_message = event(
+        &pre_ulid_source,
+        "live",
+        "$pre-ulid-chat-msg",
+        &pre_ulid_room,
+        "@alice:example.org",
+        "m.room.message",
+        1_765_843_250_000,
+        json!({"msgtype":"m.text", "body":"chat with ULID PK"}),
+    );
+    let pre_ulid_chat_report = ingestor
+        .ingest(
+            &pre_ulid_source,
+            "live",
+            std::slice::from_ref(&pre_ulid_chat_message),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pre_ulid_chat_report.inserted_events, 1);
+    assert_eq!(pre_ulid_chat_report.projected_messages, 1);
+    assert_eq!(count_for_chat(pool, "events", &pre_ulid_chat_pk).await, 1);
+    assert_eq!(count_for_chat(pool, "messages", &pre_ulid_chat_pk).await, 1);
+    let pre_ulid_chat_message_id = event_id(&pre_ulid_source, "pre-ulid-chat-msg");
+    let pre_ulid_chat_projection = repository
+        .get_message(&pre_ulid_chat_message_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pre_ulid_chat_projection.chat_id, pre_ulid_chat_pk);
+    assert_eq!(
+        event_sender_id(pool, &pre_ulid_chat_message_id)
+            .await
+            .as_deref(),
+        Some("@alice:example.org")
+    );
+    assert_eq!(
+        count_chat_participant(pool, &pre_ulid_chat_pk, "@alice:example.org").await,
+        1
+    );
+    let pre_ulid_chat = repository
+        .get_chat(&pre_ulid_chat_pk)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        pre_ulid_chat.external_id.as_deref(),
+        Some(pre_ulid_room.as_str())
+    );
+    assert_eq!(pre_ulid_chat.title.as_deref(), Some("precreated"));
+    assert!(repository.get_chat(&pre_ulid_room).await.unwrap().is_none());
+
+    let null_ext_source = format!("source-{}", new_ulid());
+    repository
+        .upsert_source(&source(&null_ext_source))
+        .await
+        .unwrap();
+    let null_ext_room = format!("!null-ext-{}:example.org", new_ulid().to_lowercase());
+    repository
+        .upsert_chat(&Chat {
+            chat_id: null_ext_room.clone(),
+            source_id: null_ext_source.clone(),
+            external_id: None,
+            chat_type: "room".into(),
+            title: Some("precreated-null-external".into()),
+            topic: None,
+            avatar_sha256: None,
+            is_archived: false,
+            last_activity_ts: None,
+            backfill_cursor: None,
+            metadata: None,
+            created_at: created.into(),
+            updated_at: created.into(),
+        })
+        .await
+        .unwrap();
+    let null_ext_message = event(
+        &null_ext_source,
+        "live",
+        "$pre-null-chat-msg",
+        &null_ext_room,
+        "@bob:example.org",
+        "m.room.message",
+        1_765_843_251_000,
+        json!({"msgtype":"m.text", "body":"chat with NULL external_id"}),
+    );
+    let null_ext_report = ingestor
+        .ingest(
+            &null_ext_source,
+            "live",
+            std::slice::from_ref(&null_ext_message),
+        )
+        .await
+        .unwrap();
+    assert_eq!(null_ext_report.inserted_events, 1);
+    assert_eq!(null_ext_report.projected_messages, 1);
+    assert_eq!(count_for_chat(pool, "events", &null_ext_room).await, 1);
+    assert_eq!(count_for_chat(pool, "messages", &null_ext_room).await, 1);
+    let null_ext_projection = repository
+        .get_message(&event_id(&null_ext_source, "pre-null-chat-msg"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(null_ext_projection.chat_id, null_ext_room);
+    assert_eq!(
+        null_ext_projection.sender_id.as_deref(),
+        Some("@bob:example.org")
+    );
+    let null_ext_chat = repository.get_chat(&null_ext_room).await.unwrap().unwrap();
+    assert_eq!(null_ext_chat.external_id, None);
+
+    let participant_source = format!("source-{}", new_ulid());
+    repository
+        .upsert_source(&source(&participant_source))
+        .await
+        .unwrap();
+    let participant_room = format!("!pre-part-{}:example.org", new_ulid().to_lowercase());
+    let ulid_participant_pk = new_ulid();
+    let ulid_sender = format!("@ulid-{}:example.org", new_ulid().to_lowercase());
+    repository
+        .upsert_participant(&Participant {
+            participant_id: ulid_participant_pk.clone(),
+            source_id: participant_source.clone(),
+            external_id: Some(ulid_sender.clone()),
+            display_name: Some("Precreated".into()),
+            username: None,
+            avatar_sha256: None,
+            is_bot: false,
+            metadata: None,
+            created_at: created.into(),
+            updated_at: created.into(),
+        })
+        .await
+        .unwrap();
+    let ulid_participant_message = event(
+        &participant_source,
+        "live",
+        "$pre-ulid-participant",
+        &participant_room,
+        &ulid_sender,
+        "m.room.message",
+        1_765_843_252_000,
+        json!({"msgtype":"m.text", "body":"participant with ULID PK"}),
+    );
+    let ulid_participant_report = ingestor
+        .ingest(
+            &participant_source,
+            "live",
+            std::slice::from_ref(&ulid_participant_message),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ulid_participant_report.inserted_events, 1);
+    assert_eq!(ulid_participant_report.projected_messages, 1);
+    let ulid_participant_message_id = event_id(&participant_source, "pre-ulid-participant");
+    assert_eq!(
+        event_sender_id(pool, &ulid_participant_message_id)
+            .await
+            .as_deref(),
+        Some(ulid_participant_pk.as_str())
+    );
+    let ulid_participant_projection = repository
+        .get_message(&ulid_participant_message_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ulid_participant_projection.sender_id.as_deref(),
+        Some(ulid_participant_pk.as_str())
+    );
+    assert_eq!(
+        count_chat_participant(pool, &participant_room, &ulid_participant_pk).await,
+        1
+    );
+    assert_eq!(
+        count_chat_participant(pool, &participant_room, &ulid_sender).await,
+        0
+    );
+
+    let null_ext_sender = format!("@null-{}:example.org", new_ulid().to_lowercase());
+    repository
+        .upsert_participant(&Participant {
+            participant_id: null_ext_sender.clone(),
+            source_id: participant_source.clone(),
+            external_id: None,
+            display_name: Some("Precreated null external".into()),
+            username: None,
+            avatar_sha256: None,
+            is_bot: false,
+            metadata: None,
+            created_at: created.into(),
+            updated_at: created.into(),
+        })
+        .await
+        .unwrap();
+    let null_ext_participant_message = event(
+        &participant_source,
+        "live",
+        "$pre-null-participant",
+        &participant_room,
+        &null_ext_sender,
+        "m.room.message",
+        1_765_843_253_000,
+        json!({"msgtype":"m.text", "body":"participant with NULL external_id"}),
+    );
+    let null_ext_participant_report = ingestor
+        .ingest(
+            &participant_source,
+            "live",
+            std::slice::from_ref(&null_ext_participant_message),
+        )
+        .await
+        .unwrap();
+    assert_eq!(null_ext_participant_report.inserted_events, 1);
+    assert_eq!(null_ext_participant_report.projected_messages, 1);
+    let null_ext_participant_message_id = event_id(&participant_source, "pre-null-participant");
+    assert_eq!(
+        event_sender_id(pool, &null_ext_participant_message_id)
+            .await
+            .as_deref(),
+        Some(null_ext_sender.as_str())
+    );
+    let null_ext_participant_projection = repository
+        .get_message(&null_ext_participant_message_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        null_ext_participant_projection.sender_id.as_deref(),
+        Some(null_ext_sender.as_str())
+    );
+    assert_eq!(
+        count_chat_participant(pool, &participant_room, &null_ext_sender).await,
+        1
+    );
+
+    // Audit 04: replaying an older edit in a new batch does not roll back the
+    // newer state; the old edit event itself is still a no-op duplicate.
+    let stale_source = format!("source-{}", new_ulid());
+    repository
+        .upsert_source(&source(&stale_source))
+        .await
+        .unwrap();
+    let stale_room = format!("!stale-edit-{}:example.org", new_ulid().to_lowercase());
+    let stale_original = event(
+        &stale_source,
+        "live",
+        "$stale-original",
+        &stale_room,
+        "@alice:example.org",
+        "m.room.message",
+        1_765_843_260_000,
+        json!({"msgtype":"m.text", "body":"A"}),
+    );
+    let stale_edit_1 = event(
+        &stale_source,
+        "live",
+        "$stale-edit-1",
+        &stale_room,
+        "@alice:example.org",
+        "m.room.message",
+        1_765_843_261_000,
+        json!({
+            "msgtype":"m.text",
+            "body":"* B",
+            "m.new_content":{"msgtype":"m.text", "body":"B"},
+            "m.relates_to":{"rel_type":"m.replace", "event_id":"$stale-original"}
+        }),
+    );
+    let stale_edit_2 = event(
+        &stale_source,
+        "live",
+        "$stale-edit-2",
+        &stale_room,
+        "@alice:example.org",
+        "m.room.message",
+        1_765_843_262_000,
+        json!({
+            "msgtype":"m.text",
+            "body":"* C",
+            "m.new_content":{"msgtype":"m.text", "body":"C"},
+            "m.relates_to":{"rel_type":"m.replace", "event_id":"$stale-original"}
+        }),
+    );
+    ingestor
+        .ingest(&stale_source, "live", &[stale_original])
+        .await
+        .unwrap();
+    ingestor
+        .ingest(&stale_source, "live", std::slice::from_ref(&stale_edit_1))
+        .await
+        .unwrap();
+    ingestor
+        .ingest(&stale_source, "live", &[stale_edit_2])
+        .await
+        .unwrap();
+    let stale_original_id = event_id(&stale_source, "stale-original");
+    let stale_after_edits = repository
+        .get_message(&stale_original_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stale_after_edits.text_body.as_deref(), Some("C"));
+    assert_eq!(stale_after_edits.edit_ts, Some(1_765_843_262_000));
+    let stale_replay = ingestor
+        .ingest(&stale_source, "live", &[stale_edit_1])
+        .await
+        .unwrap();
+    assert_eq!(stale_replay.inserted_events, 0);
+    assert_eq!(stale_replay.projected_messages, 0);
+    let stale_after_replay = repository
+        .get_message(&stale_original_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stale_after_replay.text_body.as_deref(), Some("C"));
+    assert_eq!(stale_after_replay.edit_ts, Some(1_765_843_262_000));
+    assert!(stale_after_replay.is_edited);
+
+    // Audit 04: encrypted and unknown event types are stored raw in events
+    // without creating a messages projection.
+    let opaque_source = format!("source-{}", new_ulid());
+    repository
+        .upsert_source(&source(&opaque_source))
+        .await
+        .unwrap();
+    let opaque_room = format!("!opaque-{}:example.org", new_ulid().to_lowercase());
+    let encrypted = event(
+        &opaque_source,
+        "live",
+        "$encrypted",
+        &opaque_room,
+        "@alice:example.org",
+        "m.room.encrypted",
+        1_765_843_263_000,
+        json!({"algorithm":"m.megolm.v1.aes-sha2", "ciphertext":"opaque"}),
+    );
+    let unknown = event(
+        &opaque_source,
+        "live",
+        "$unknown",
+        &opaque_room,
+        "@alice:example.org",
+        "com.example.unknown",
+        1_765_843_263_100,
+        json!({"custom":"payload"}),
+    );
+    let opaque_report = ingestor
+        .ingest(&opaque_source, "live", &[encrypted, unknown])
+        .await
+        .unwrap();
+    assert_eq!(opaque_report.inserted_events, 2);
+    assert_eq!(opaque_report.projected_messages, 0);
+    assert_eq!(count_for_chat(pool, "events", &opaque_room).await, 2);
+    assert_eq!(count_for_chat(pool, "messages", &opaque_room).await, 0);
+    assert!(
+        repository
+            .get_message(&event_id(&opaque_source, "encrypted"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        repository
+            .get_message(&event_id(&opaque_source, "unknown"))
+            .await
+            .unwrap()
+            .is_none()
     );
 }
 

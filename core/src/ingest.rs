@@ -4,7 +4,7 @@
 //! ingestion only needs a small stable subset of the Matrix event envelope,
 //! while preserving the original JSON is important for forward compatibility.
 
-use crate::db::{DbPool, Dialect};
+use crate::db::{DbPool, Dialect, is_mysql_duplicate};
 use crate::repo::{RepoError, SendTxn};
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -691,55 +691,186 @@ fn event_subject(event: &NormalizedEvent) -> Option<&str> {
     event.state_key.as_deref().or(event.sender.as_deref())
 }
 
-macro_rules! write_batch {
-    ($tx:expr, $dialect:expr, $source_id:expr, $provenance:expr, $events:expr) => {{
-        let mut report = IngestReport::default();
-        let dialect = $dialect;
-        for event in $events {
+/// Generate backend-specific chat/participant resolvers over a concrete open
+/// transaction connection. Lookup covers both unique constraints (the
+/// source-local natural key and the primary key), so rows pre-created by
+/// `Repository` with a ULID PK or a NULL `external_id` are reused instead of
+/// causing PK/FK/UNIQUE conflicts.
+macro_rules! define_ingest_resolvers {
+    ($chat_fn:ident, $participant_fn:ident, $connection:ty) => {
+        async fn $chat_fn(
+            tx: &mut $connection,
+            dialect: Dialect,
+            source_id: &str,
+            external_id: &str,
+        ) -> Result<String, sqlx::Error> {
+            let by_external_sql = format!(
+                "SELECT chat_id FROM chats WHERE source_id = {} AND external_id = {}",
+                dialect.placeholder(1),
+                dialect.placeholder(2)
+            );
+            if let Some(chat_id) = sqlx::query_scalar::<_, String>(&by_external_sql)
+                .bind(source_id)
+                .bind(external_id)
+                .fetch_optional(&mut *tx)
+                .await?
+            {
+                return Ok(chat_id);
+            }
+            let by_pk_sql = format!(
+                "SELECT chat_id FROM chats WHERE chat_id = {}",
+                dialect.placeholder(1)
+            );
+            if let Some(chat_id) = sqlx::query_scalar::<_, String>(&by_pk_sql)
+                .bind(external_id)
+                .fetch_optional(&mut *tx)
+                .await?
+            {
+                return Ok(chat_id);
+            }
             let created_at = now();
-            let chat_insert = format!(
-                "INSERT INTO chats (chat_id, source_id, external_id, chat_type, is_archived, created_at, updated_at) VALUES ({}, {}, {}, 'room', FALSE, {}, {}) {}",
+            let insert_sql = format!(
+                "INSERT INTO chats (chat_id, source_id, external_id, chat_type, is_archived, created_at, updated_at) VALUES ({}, {}, {}, 'room', FALSE, {}, {})",
                 dialect.placeholder(1),
                 dialect.placeholder(2),
                 dialect.placeholder(3),
                 dialect.placeholder(4),
-                dialect.placeholder(5),
-                conflict_nothing(dialect, "source_id, external_id")
+                dialect.placeholder(5)
             );
-            sqlx::query(&chat_insert)
-                .bind(&event.chat)
-                .bind($source_id)
-                .bind(&event.chat)
+            sqlx::query(&insert_sql)
+                .bind(external_id)
+                .bind(source_id)
+                .bind(external_id)
                 .bind(&created_at)
                 .bind(&created_at)
-                .execute(&mut **$tx)
+                .execute(&mut *tx)
                 .await?;
+            Ok(external_id.to_owned())
+        }
+
+        async fn $participant_fn(
+            tx: &mut $connection,
+            dialect: Dialect,
+            source_id: &str,
+            external_id: &str,
+        ) -> Result<String, sqlx::Error> {
+            let by_external_sql = format!(
+                "SELECT participant_id FROM participants WHERE source_id = {} AND external_id = {}",
+                dialect.placeholder(1),
+                dialect.placeholder(2)
+            );
+            if let Some(participant_id) = sqlx::query_scalar::<_, String>(&by_external_sql)
+                .bind(source_id)
+                .bind(external_id)
+                .fetch_optional(&mut *tx)
+                .await?
+            {
+                return Ok(participant_id);
+            }
+            let by_pk_sql = format!(
+                "SELECT participant_id FROM participants WHERE participant_id = {}",
+                dialect.placeholder(1)
+            );
+            if let Some(participant_id) = sqlx::query_scalar::<_, String>(&by_pk_sql)
+                .bind(external_id)
+                .fetch_optional(&mut *tx)
+                .await?
+            {
+                return Ok(participant_id);
+            }
+            let created_at = now();
+            let insert_sql = format!(
+                "INSERT INTO participants (participant_id, source_id, external_id, is_bot, created_at, updated_at) VALUES ({}, {}, {}, FALSE, {}, {})",
+                dialect.placeholder(1),
+                dialect.placeholder(2),
+                dialect.placeholder(3),
+                dialect.placeholder(4),
+                dialect.placeholder(5)
+            );
+            sqlx::query(&insert_sql)
+                .bind(external_id)
+                .bind(source_id)
+                .bind(external_id)
+                .bind(&created_at)
+                .bind(&created_at)
+                .execute(&mut *tx)
+                .await?;
+            Ok(external_id.to_owned())
+        }
+    };
+}
+
+define_ingest_resolvers!(
+    resolve_chat_sqlite,
+    resolve_participant_sqlite,
+    sqlx::SqliteConnection
+);
+define_ingest_resolvers!(
+    resolve_chat_postgres,
+    resolve_participant_postgres,
+    sqlx::PgConnection
+);
+define_ingest_resolvers!(
+    resolve_chat_mysql,
+    resolve_participant_mysql,
+    sqlx::MySqlConnection
+);
+
+macro_rules! write_batch {
+    ($tx:expr, $dialect:expr, $source_id:expr, $provenance:expr, $events:expr, $resolve_chat:path, $resolve_participant:path) => {{
+        let mut report = IngestReport::default();
+        let dialect = $dialect;
+        let mut chat_cache: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let mut participant_cache: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for event in $events {
+            let chat_id = if let Some(chat_id) = chat_cache.get(&event.chat) {
+                chat_id.clone()
+            } else {
+                let chat_id = $resolve_chat(&mut **$tx, dialect, $source_id, &event.chat).await?;
+                chat_cache.insert(event.chat.clone(), chat_id.clone());
+                chat_id
+            };
+
+            let sender_id = if let Some(sender) = event.sender.as_deref() {
+                let participant_id = if let Some(participant_id) = participant_cache.get(sender) {
+                    participant_id.clone()
+                } else {
+                    let participant_id =
+                        $resolve_participant(&mut **$tx, dialect, $source_id, sender).await?;
+                    participant_cache.insert(sender.to_owned(), participant_id.clone());
+                    participant_id
+                };
+                Some(participant_id)
+            } else {
+                None
+            };
 
             let subject = if event_kind(event) == EventKind::Member {
                 event_subject(event)
             } else {
                 None
             };
-            for participant_id in [event.sender.as_deref(), subject].into_iter().flatten() {
-                let created_at = now();
-                let participant_insert = format!(
-                    "INSERT INTO participants (participant_id, source_id, external_id, is_bot, created_at, updated_at) VALUES ({}, {}, {}, FALSE, {}, {}) {}",
-                    dialect.placeholder(1),
-                    dialect.placeholder(2),
-                    dialect.placeholder(3),
-                    dialect.placeholder(4),
-                    dialect.placeholder(5),
-                    conflict_nothing(dialect, "source_id, external_id")
-                );
-                sqlx::query(&participant_insert)
-                    .bind(participant_id)
-                    .bind($source_id)
-                    .bind(participant_id)
-                    .bind(&created_at)
-                    .bind(&created_at)
-                    .execute(&mut **$tx)
-                    .await?;
+            let subject_id = if let Some(subject) = subject {
+                Some(
+                    if let Some(participant_id) = participant_cache.get(subject) {
+                        participant_id.clone()
+                    } else {
+                        let participant_id =
+                            $resolve_participant(&mut **$tx, dialect, $source_id, subject).await?;
+                        participant_cache.insert(subject.to_owned(), participant_id.clone());
+                        participant_id
+                    },
+                )
+            } else {
+                None
+            };
 
+            for participant_id in [sender_id.as_deref(), subject_id.as_deref()]
+                .into_iter()
+                .flatten()
+            {
                 let association_insert = format!(
                     "INSERT INTO chat_participants (chat_id, participant_id) VALUES ({}, {}) {}",
                     dialect.placeholder(1),
@@ -747,7 +878,7 @@ macro_rules! write_batch {
                     conflict_nothing(dialect, "chat_id, participant_id")
                 );
                 sqlx::query(&association_insert)
-                    .bind(&event.chat)
+                    .bind(&chat_id)
                     .bind(participant_id)
                     .execute(&mut **$tx)
                     .await?;
@@ -773,18 +904,22 @@ macro_rules! write_batch {
                         "INSERT INTO events (event_id, chat_id, sender_id, event_type, origin_server_ts, received_at, provenance, json) VALUES ({})",
                         placeholders(dialect, 8)
                     );
-                    sqlx::query(&event_insert)
+                    match sqlx::query(&event_insert)
                         .bind(&event.event_id)
-                        .bind(&event.chat)
-                        .bind(event.sender.as_deref())
+                        .bind(&chat_id)
+                        .bind(sender_id.as_deref())
                         .bind(&event.event_type)
                         .bind(event.ts)
                         .bind(now())
                         .bind($provenance)
                         .bind(raw_json)
                         .execute(&mut **$tx)
-                        .await?;
-                    true
+                        .await
+                    {
+                        Ok(_) => true,
+                        Err(error) if is_mysql_duplicate(&error) => false,
+                        Err(error) => return Err(error.into()),
+                    }
                 }
             } else {
                 let event_insert = format!(
@@ -794,8 +929,8 @@ macro_rules! write_batch {
                 );
                 let stored: Option<String> = sqlx::query_scalar(&event_insert)
                     .bind(&event.event_id)
-                    .bind(&event.chat)
-                    .bind(event.sender.as_deref())
+                    .bind(&chat_id)
+                    .bind(sender_id.as_deref())
                     .bind(&event.event_type)
                     .bind(event.ts)
                     .bind(now())
@@ -821,13 +956,13 @@ macro_rules! write_batch {
                 .bind(event.ts)
                 .bind(event.ts)
                 .bind(now())
-                .bind(&event.chat)
+                .bind(&chat_id)
                 .execute(&mut **$tx)
                 .await?;
 
             match event_kind(event) {
                 EventKind::Member => {
-                    if let Some(participant_id) = event_subject(event) {
+                    if let Some(participant_id) = subject_id.as_deref() {
                         if event
                             .content
                             .as_object()
@@ -869,7 +1004,7 @@ macro_rules! write_batch {
                             .bind(membership)
                             .bind(left_at)
                             .bind(membership)
-                            .bind(&event.chat)
+                            .bind(&chat_id)
                             .bind(participant_id)
                             .execute(&mut **$tx)
                             .await?;
@@ -890,7 +1025,7 @@ macro_rules! write_batch {
                     sqlx::query(&update_room)
                         .bind(event.content.get(field).and_then(Value::as_str))
                         .bind(now())
-                        .bind(&event.chat)
+                        .bind(&chat_id)
                         .execute(&mut **$tx)
                         .await?;
                 }
@@ -902,7 +1037,7 @@ macro_rules! write_batch {
                         dialect.placeholder(1)
                     );
                     let project_ids: Vec<String> = sqlx::query_scalar(&project_sql)
-                        .bind(&event.chat)
+                        .bind(&chat_id)
                         .fetch_all(&mut **$tx)
                         .await?;
                     let project_id = (project_ids.len() == 1).then(|| project_ids[0].clone());
@@ -923,10 +1058,10 @@ macro_rules! write_batch {
                                 placeholders(dialect, 8),
                                 placeholders_from(dialect, 9, 3)
                             );
-                            sqlx::query(&message_insert)
+                            match sqlx::query(&message_insert)
                                 .bind(&event.event_id)
-                                .bind(&event.chat)
-                                .bind(event.sender.as_deref())
+                                .bind(&chat_id)
+                                .bind(sender_id.as_deref())
                                 .bind(event.ts)
                                 .bind(&msg_type)
                                 .bind(body.as_deref())
@@ -936,8 +1071,12 @@ macro_rules! write_batch {
                                 .bind(project_id.as_deref())
                                 .bind(&metadata)
                                 .execute(&mut **$tx)
-                                .await?;
-                            true
+                                .await
+                            {
+                                Ok(_) => true,
+                                Err(error) if is_mysql_duplicate(&error) => false,
+                                Err(error) => return Err(error.into()),
+                            }
                         }
                     } else {
                         let message_insert = format!(
@@ -948,8 +1087,8 @@ macro_rules! write_batch {
                         );
                         let stored: Option<String> = sqlx::query_scalar(&message_insert)
                             .bind(&event.event_id)
-                            .bind(&event.chat)
-                            .bind(event.sender.as_deref())
+                            .bind(&chat_id)
+                            .bind(sender_id.as_deref())
                             .bind(event.ts)
                             .bind(&msg_type)
                             .bind(body.as_deref())
@@ -1017,7 +1156,7 @@ macro_rules! write_batch {
                             .bind(body.as_deref())
                             .bind(event.ts)
                             .bind(target)
-                            .bind(&event.chat)
+                            .bind(&chat_id)
                             .execute(&mut **$tx)
                             .await?;
                     }
@@ -1031,14 +1170,14 @@ macro_rules! write_batch {
                         );
                         sqlx::query(&update)
                             .bind(target)
-                            .bind(&event.chat)
+                            .bind(&chat_id)
                             .execute(&mut **$tx)
                             .await?;
                     }
                 }
                 EventKind::Reaction => {
                     if let (Some(sender), Some(target), Some(emoji)) = (
-                        event.sender.as_deref(),
+                        sender_id.as_deref(),
                         event
                             .content
                             .get("m.relates_to")
@@ -1078,7 +1217,15 @@ async fn write_batch_sqlite(
     provenance: &str,
     events: &[NormalizedEvent],
 ) -> Result<IngestReport, IngestError> {
-    Ok(write_batch!(tx, dialect, source_id, provenance, events))
+    Ok(write_batch!(
+        tx,
+        dialect,
+        source_id,
+        provenance,
+        events,
+        resolve_chat_sqlite,
+        resolve_participant_sqlite
+    ))
 }
 
 async fn write_batch_postgres(
@@ -1088,7 +1235,15 @@ async fn write_batch_postgres(
     provenance: &str,
     events: &[NormalizedEvent],
 ) -> Result<IngestReport, IngestError> {
-    Ok(write_batch!(tx, dialect, source_id, provenance, events))
+    Ok(write_batch!(
+        tx,
+        dialect,
+        source_id,
+        provenance,
+        events,
+        resolve_chat_postgres,
+        resolve_participant_postgres
+    ))
 }
 
 async fn write_batch_mysql(
@@ -1098,7 +1253,15 @@ async fn write_batch_mysql(
     provenance: &str,
     events: &[NormalizedEvent],
 ) -> Result<IngestReport, IngestError> {
-    Ok(write_batch!(tx, dialect, source_id, provenance, events))
+    Ok(write_batch!(
+        tx,
+        dialect,
+        source_id,
+        provenance,
+        events,
+        resolve_chat_mysql,
+        resolve_participant_mysql
+    ))
 }
 
 #[cfg(test)]

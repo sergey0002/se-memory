@@ -4,7 +4,7 @@
 //! query with no results fall back to `LIKE`, which is portable but slower on
 //! large message tables. Snippets are always cut from `text_body` in Rust.
 
-use crate::db::{DbError, DbPool, Dialect};
+use crate::db::{DbError, DbPool, Dialect, is_mysql_duplicate};
 
 macro_rules! execute_bound {
     ($pool:expr, $sql:expr, [$($value:expr),* $(,)?]) => {{
@@ -161,10 +161,11 @@ macro_rules! insert_event_tx {
 }
 
 /// Robust "insert if absent" for a table with a single text primary key.
-/// SQLite/PostgreSQL use RETURNING; MySQL with FOUND_ROWS cannot use
-/// rows_affected, so it checks existence inside the same call.
+/// SQLite/PostgreSQL use RETURNING + ON CONFLICT DO NOTHING; MySQL runs a
+/// plain INSERT (no ON DUPLICATE KEY/INSERT IGNORE) and maps only
+/// `ER_DUP_ENTRY` (1062) to `false`, so FK and other errors still surface.
 macro_rules! insert_new_bool {
-    ($pool:expr, $dialect:expr, $table:literal, $cols:literal, $ph_count:expr, $pk:literal, $returning:literal, $exists_value:expr, [$($val:expr),* $(,)?]) => {{
+    ($pool:expr, $dialect:expr, $table:literal, $cols:literal, $ph_count:expr, $pk:literal, $returning:literal, [$($val:expr),* $(,)?]) => {{
         let dialect = $dialect;
         let base = format!(
             "INSERT INTO {} ({}) VALUES ({})",
@@ -192,23 +193,11 @@ macro_rules! insert_new_bool {
                 q.fetch_optional(pool).await?.is_some()
             }
             DbPool::MySql(pool) => {
-                let exists_sql = format!(
-                    "SELECT {} FROM {} WHERE {} = {}",
-                    $returning,
-                    $table,
-                    $pk,
-                    dialect.placeholder(1)
-                );
-                let existing: Option<String> = sqlx::query_scalar(&exists_sql)
-                    .bind($exists_value)
-                    .fetch_optional(pool)
-                    .await?;
-                if existing.is_some() {
-                    false
-                } else {
-                    let q = sqlx::query(&base)$(.bind($val))*;
-                    q.execute(pool).await?;
-                    true
+                let q = sqlx::query(&base)$(.bind($val))*;
+                match q.execute(pool).await {
+                    Ok(_) => true,
+                    Err(error) if is_mysql_duplicate(&error) => false,
+                    Err(error) => return Err(error.into()),
                 }
             }
         }
@@ -689,7 +678,6 @@ impl<'a> Repository<'a> {
             9,
             "sha256",
             "sha256",
-            &file.sha256,
             [
                 &file.sha256,
                 &file.disk_path,
@@ -748,7 +736,6 @@ impl<'a> Repository<'a> {
             5,
             "attachment_id",
             "attachment_id",
-            &attachment.attachment_id,
             [
                 &attachment.attachment_id,
                 &attachment.event_id,
@@ -955,32 +942,23 @@ impl<'a> Repository<'a> {
                 Ok(stored.is_some())
             }
             DbPool::MySql(pool) => {
-                let exists_sql = "SELECT txn_id FROM core_send_txns WHERE token_hash = ? AND user_id = ? AND room_id = ? AND event_type = ? AND txn_id = ? FOR UPDATE";
-                let existing: Option<String> = sqlx::query_scalar(exists_sql)
+                let sql = format!(
+                    "INSERT INTO core_send_txns (token_hash, user_id, room_id, event_type, txn_id, event_id) VALUES ({})",
+                    placeholders(dialect, 6)
+                );
+                match sqlx::query(&sql)
                     .bind(&send.token_hash)
                     .bind(&send.user_id)
                     .bind(&send.room_id)
                     .bind(&send.event_type)
                     .bind(&send.txn_id)
-                    .fetch_optional(pool)
-                    .await?;
-                if existing.is_some() {
-                    Ok(false)
-                } else {
-                    let sql = format!(
-                        "INSERT INTO core_send_txns (token_hash, user_id, room_id, event_type, txn_id, event_id) VALUES ({})",
-                        placeholders(dialect, 6)
-                    );
-                    sqlx::query(&sql)
-                        .bind(&send.token_hash)
-                        .bind(&send.user_id)
-                        .bind(&send.room_id)
-                        .bind(&send.event_type)
-                        .bind(&send.txn_id)
-                        .bind(send.event_id.as_deref())
-                        .execute(pool)
-                        .await?;
-                    Ok(true)
+                    .bind(send.event_id.as_deref())
+                    .execute(pool)
+                    .await
+                {
+                    Ok(_) => Ok(true),
+                    Err(error) if is_mysql_duplicate(&error) => Ok(false),
+                    Err(error) => Err(error.into()),
                 }
             }
         }
