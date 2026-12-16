@@ -27,9 +27,10 @@
 | `core/src/cli.rs` | Clap-каркас: `serve` (работает) + три заглушки; коды выхода. |
 | `core/src/bootstrap.rs` | Bootstrap-шов (аудит B8): валидация конфига → `BootstrapInfo`. |
 | `core/src/db.rs` | SQL-слой задачи 02: `DbPool` (SQLite/PostgreSQL/MySQL), `Dialect`, пулы и `after_connect`, раннер миграций; см. [storage.md](storage.md). |
+| `core/src/repo.rs` | Репозитории схемы и `SearchProvider` задачи 03; см. [schema.md](schema.md). |
 | `tests/cli.rs` | Интеграционные тесты реального бинаря. |
 | `config.yaml` | Конфиг по §17, без секретов (только имена env-переменных). |
-| `core/migrations/{common,sqlite,postgres,mysql}/` | Каталоги созданы и хранятся в git через `.gitkeep`; раннер миграций реализован в задаче 02, реальные миграции схемы — задача 03. |
+| `core/migrations/{common,sqlite,postgres,mysql}/` | Common core schema и per-backend FTS migrations из задачи 03; раннер миграций реализован в задаче 02. |
 | `data/`, `logs/`, `plugins/`, `matrix_connectors/` | Runtime-каталоги; в git хранятся только `.gitkeep` (`.gitignore` с negations), остальное содержимое не коммитится. Каталоги при необходимости создаёт код (лог — `create_dir_all` родителя). |
 
 Builtin-плагины по аудиту A1 будут жить модулями внутри `core`, а не
@@ -190,12 +191,12 @@ api_port=8085 mcp_port=8090`), SIGINT → строка shutdown, код 0.
 
 ## Тесты
 
-Всего **102** при дефолтных фичах (`ai`+`mcp`) на момент задачи 01: 91 unit в `core` + 11
-интеграционных (10 против реального бинаря + 1 cross-process тест
-`core/tests/logging_init.rs` против библиотеки); doc-тестов нет. По
-`cargo test --no-default-features` — 101 (90 unit + 11), по
-`--all-features` — 102 (91 unit + 11); cfg-тесты `compiled_modules`
-проверяют как включённые, так и выключенные `ai`/`mcp`/`kv`.
+Всего **144** при дефолтных фичах (`ai`+`mcp`) после задачи 03: 128 unit в
+`core` + 16 интеграционных (10 против бинаря, 2 env-gated DB smoke,
+1 cross-process `core/tests/logging_init.rs`, 3 `core/tests/schema.rs`).
+Doc-тестов нет. `cargo test --no-default-features` — **143** (127 unit + 16).
+`--all-features` проверяется CI; cfg-тесты `compiled_modules` проверяют
+включённые и выключенные `ai`/`mcp`/`kv`.
 
 По модулям (дефолтные фичи): config 37 (дефолты/полный/частичный YAML,
 частичные секции `db.mysql`/`db.postgres` с раздельными дефолтами
@@ -248,18 +249,18 @@ LLVM_PROFILE_FILE="$PWD/target/cov/prof/prof-%p-%m.profraw" \
   --include-filename-regex='^/home/newuser/projects/se-memory/(core/src/|src/)'
 ```
 
-Фактический результат по чистой логике (`core/src/*` + `src/main.rs`,
-тестовые файлы `core/tests/` и `tests/` исключены фильтром): **99.52%
-строк (1676/1684), 99.41% регионов (2204/2217), 100% функций (174/174)**.
-LLVM `Branches` = 0/n/a: стабильный rustc не эмитит LLVM branch coverage
-(ветвление измеряется регионами; недостижимые ветки — регионы с count 0).
-По файлам до исключений: bootstrap 100/100, config 100/100, lib 100/100,
-main 100/100, cli 95.73% строк / 95.63% регионов, logging 99.83% строк /
-99.67% регионов.
+Фактический результат после задачи 03 по чистому коду (`core/src/*` +
+`src/main.rs`, тестовые файлы исключены фильтром): **91.95% строк (3049/3316),
+93.16% регионов (3757/4033), 94.65% функций (336/355)**. LLVM `Branches` =
+0/n/a: стабильный rustc не эмитит LLVM branch coverage (ветвление видно в
+регионах). Непокрытая доля в основном связана с env-gated PostgreSQL/MySQL
+реализациями и OS/glue-ошибками; локально `SEMEMORY_TEST_PG_URL` и
+`SEMEMORY_TEST_MYSQL_URL` не были заданы. SQLite-пути репозиториев и
+FTS/fallback покрыты `core/tests/schema.rs`.
 
-Осознанно исключены только OS/glue-ошибки, недостижимые в тестах без
-моков ОС (после их исключения — **100.00% строк 1676/1676 и 100.00%
-регионов 2204/2204, функции 174/174**):
+Известные ограничения покрытия:
+- env-gated PostgreSQL/MySQL ветки `db.rs` и `repo.rs` требуют живых тестовых
+  баз; CI job `test-db` запускает их на сервисах.
 - `core/src/cli.rs:129-130` — отказ `tokio::runtime::Builder::build()`
   (нехватка ОС-ресурсов);
 - `core/src/cli.rs:138-139,146` — ошибка регистрации/ожидания Ctrl-C
@@ -282,8 +283,8 @@ Ctrl-C/shutdown) покрыты интеграционным smoke с реаль
 
 ## Что НЕ реализовано (не выдавать за сделанное)
 
-- **Схема БД и репозитории** (таблицы, `core/migrations/*`) — задача 03; SQL-слой
-  (подключение, пулы, раннер миграций) реализован в задаче 02 — см. [storage.md](storage.md).
+- **Схема, FTS и базовые репозитории** реализованы в задаче 03 — см.
+  [schema.md](schema.md); Matrix-нормализация и ingest остаются задачей 04.
 - **HTTP**: axum, три роутера (sink/API/MCP), эндпоинты — задачи 05+/06/15;
   порты в конфиге и `BootstrapInfo` — только шов.
 - **Плагины/коннекторы**: загрузчик, жизненный цикл, хуки, `requires_modules` —

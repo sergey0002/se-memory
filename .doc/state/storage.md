@@ -1,7 +1,8 @@
 # Хранилище и SQL-слой (задача 02, M1)
 
-**Обновлено:** 2026-12-16, задача 02, ветка `feat/02-sqlx-drivers`.
-Фактическое состояние кода; план — `.doc/plan/se-memory/tasks/02-sqlx-drivers-migrations.md`.
+**Обновлено:** 2026-12-16, задачи 02–03, ветка `feat/03-core-schema`.
+Фактическое состояние кода; план SQL-слоя — `.doc/plan/se-memory/tasks/02-sqlx-drivers-migrations.md`,
+схемы и репозиториев — `.doc/plan/se-memory/tasks/03-core-schema-repositories.md`.
 
 ## Что реализовано
 
@@ -46,8 +47,9 @@ libsqlite3 в бинарь, доп. зависимость `libsqlite3-sys/bundl
 
 ### Миграции
 
-- Каталоги `core/migrations/{common,sqlite,postgres,mysql}` (в git пока только
-  `.gitkeep`; реальные миграции схемы — задача 03). `DEFAULT_MIGRATIONS_DIR =
+- Каталоги `core/migrations/{common,sqlite,postgres,mysql}` содержат core schema
+  и per-backend FTS миграции задачи 03; детали — [schema.md](schema.md).
+  `DEFAULT_MIGRATIONS_DIR =
   "core/migrations"`.
 - Именование: `NNNN_common_<name>.sql` (фаза common) и
   `NNNNNNNN_<backend>_<name>.sql` (фаза backend, `backend` = `sqlite`/
@@ -72,7 +74,7 @@ libsqlite3 в бинарь, доп. зависимость `libsqlite3-sys/bundl
   (транзакция не защищает DDL-часть — ограничение задокументировано, запись в
   учётную таблицу делается только после успешного выполнения SQL). Повторный
   запуск — no-op (пустой список).
-  Ручных миграций пока нет — таблицы схемы появятся в задаче 03.
+  Core schema и FTS созданы задачей 03.
 - `connect(config)`/`init(config, migrations_dir)` — через реальное окружение;
   `connect_with_env(config, lookup)` — подключение с внедряемым `lookup` для
   тестов без мутации env; `init_with_env(config, migrations_dir, lookup)` — то же
@@ -100,10 +102,12 @@ warnings`, тесты workspace на SQLite; job `test-db` — матрица
 
 ## Тесты
 
-`cargo test` (дефолтные фичи): **139** тестов — 126 unit в `core`
-(из них 34 в `core/src/db.rs`, остальные — config/logging/cli/bootstrap/lib),
-10 интеграционных CLI (`tests/cli.rs`), 2 env-gated интеграционных БД
-(`core/tests/db_integration.rs`), 1 cross-process `core/tests/logging_init.rs`.
+`cargo test` (дефолтные фичи): **144** теста — 128 unit в `core`
+(из них 34 в `core/src/db.rs`, 2 helper/unit в `core/src/repo.rs`, остальные —
+config/logging/cli/bootstrap/lib), 10 интеграционных CLI (`tests/cli.rs`),
+2 env-gated DB migration smoke (`core/tests/db_integration.rs`), 1
+cross-process `core/tests/logging_init.rs`, 3 schema/repository tests
+(`core/tests/schema.rs`). `cargo test --no-default-features`: 143.
 
 - `db.rs` unit: диалекты (placeholder/upsert/FTS/skip-locked), кламп пула,
   валидатор имён миграций (валидные/невалидные оба формата), sha256-чексумма,
@@ -120,21 +124,22 @@ warnings`, тесты workspace на SQLite; job `test-db` — матрица
   best-effort cleanup (уникальная таблица и строка `_sememory_migrations`).
   Локально PG/MySQL-тесты не запускались (переменные не заданы, окно skip
   покрыто); CI запускает их в job `test-db`.
-### Покрытие (замер задачи 02)
+- `core/tests/schema.rs`: SQLite fresh migration + schema/repository/FTS/fallback
+  проверки всегда; PostgreSQL/MySQL schema/repository/FTS checks используют
+  `SEMEMORY_TEST_PG_URL`/`SEMEMORY_TEST_MYSQL_URL`, без URL пропускаются.
+### Покрытие (замер задачи 03)
 
 Инструмент: `llvm-tools-preview` + `llvm-cov`/`llvm-profdata`,
 `RUSTFLAGS="-C instrument-coverage"`, `cargo test --workspace --all-targets`
 (команды — в `.doc/state/foundation.md`). Сырой результат по `core/src/*` +
-`src/main.rs`: **94.68% строк (2563/2707), 94.75% регионов (3286/3468), 94.37%
-функций (285/302)**; по файлам: bootstrap/config/lib/main — 100%, logging —
-99.83% строк, cli — 88.40%, db — 87.73% строк.
+`src/main.rs`: **91.95% строк (3049/3316), 93.16% регионов (3757/4033),
+94.65% функций (336/355)**.
 
-Чистая логика покрыта на 100%; непокрытые строки — только:
-- **env-gated PostgreSQL/MySQL пути** `core/src/db.rs`: ветки `DbPool::Postgres/
-  MySql` (connect/migrate/`close`/`execute`/`fetch`), `migrate_postgres`,
-  `migrate_mysql`, `after_connect`-замыкания PG/MySQL — требуют живую БД,
-  покрываются CI-job `test-db` с `SEMEMORY_TEST_PG_URL`/`SEMEMORY_TEST_MYSQL_URL`
-  (локально стенды не заданы, тесты skip);
+Непокрытые строки в основном:
+- **env-gated PostgreSQL/MySQL пути** `core/src/db.rs` и `core/src/repo.rs`
+  (диспетчеризация, биндинг и FTS-запросы) — требуют живых тестовых БД; CI job
+  `test-db` запускает новые schema-тесты с `SEMEMORY_TEST_PG_URL` и
+  `SEMEMORY_TEST_MYSQL_URL` (локально переменные не заданы);
 - **OS/glue-ошибки**: отказ `tokio::runtime::Builder::build`, ошибка
   `tokio::signal::ctrl_c`, ошибка подключения БД в `serve` (ветка `Err` в
   `cli::serve`), `ReadDir`/`ReadFile` ошибки обхода каталога (гонка удаления
@@ -150,10 +155,8 @@ env-gated smoke добавлена проверка обеих фаз мигра
 
 ## Что НЕ реализовано (не выдавать за сделанное)
 
-- Доменные таблицы и репозитории (`projects`, `sources`, `chats`, `events`,
-  `messages`, `core_*`) — задача 03; каталоги миграций пусты.
-- FTS-миграции и `SearchProvider` — задача 03/15 (в `Dialect` только
-  перечисление `FtsKind`).
+- Полная нормализация Matrix-событий и ingest pipeline — задача 04.
+- MCP API/tools поверх read/search primitives — задача 15.
 - Backfill API, плагины, HTTP-роутеры, MCP — задачи 05+, 08+, 15+.
 - `sqlite-vec` per-connection регистрация — место в `after_connect` готово
   (шов), сама регистрация — задача 23.

@@ -14,11 +14,13 @@ pub mod cli;
 pub mod config;
 pub mod db;
 pub mod logging;
+pub mod repo;
 
 pub use bootstrap::{BootstrapInfo, bootstrap};
 pub use cli::run_cli;
 pub use config::{AppConfig, DbDriver};
 pub use db::{DbPool, Dialect};
+pub use repo::{Hit, MessageFilters, Repository, SearchProvider};
 
 /// Thin process entry point used by the root binary's `main`: collect
 /// process arguments (minus argv[0]) and delegate to [`run_cli`].
