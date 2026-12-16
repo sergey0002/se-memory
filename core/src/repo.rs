@@ -313,18 +313,61 @@ impl<'a> Repository<'a> {
         Self { pool }
     }
 
+    /// Check whether a row with the given primary key already exists.
+    /// Table/column names are internal literals, never user input.
+    async fn exists_by_pk(&self, table: &str, pk_col: &str, pk: &str) -> Result<bool, RepoError> {
+        let sql = format!(
+            "SELECT {pk_col} FROM {table} WHERE {pk_col} = {}",
+            self.pool.dialect().placeholder(1)
+        );
+        let row: Option<String> = match self.pool {
+            DbPool::Sqlite(pool) => {
+                sqlx::query_scalar(&sql)
+                    .bind(pk)
+                    .fetch_optional(pool)
+                    .await?
+            }
+            DbPool::Postgres(pool) => {
+                sqlx::query_scalar(&sql)
+                    .bind(pk)
+                    .fetch_optional(pool)
+                    .await?
+            }
+            DbPool::MySql(pool) => {
+                sqlx::query_scalar(&sql)
+                    .bind(pk)
+                    .fetch_optional(pool)
+                    .await?
+            }
+        };
+        Ok(row.is_some())
+    }
+
     pub async fn upsert_source(&self, source: &Source) -> Result<(), RepoError> {
         let dialect = self.pool.dialect();
-        // NULL external_id does not collide in UNIQUE indexes on any backend;
-        // fall back to the primary key as the conflict target in that case.
-        let conflict_cols: &[&str] = if source.external_id.is_some() {
+        // If the PK row already exists (possibly with NULL or a different
+        // external_id), conflict on the PK so the update can set
+        // external_id. Otherwise an incoming external_id targets the unique
+        // natural key; NULL does not collide in UNIQUE indexes, so use the PK.
+        let existing = self
+            .exists_by_pk("sources", "source_id", &source.source_id)
+            .await?;
+        let conflict_cols: &[&str] = if existing {
+            &["source_id"]
+        } else if source.external_id.is_some() {
             &["source_type", "external_id"]
         } else {
             &["source_id"]
         };
         let (_, conflict) = dialect.upsert_clause(
             conflict_cols,
-            &["display_name", "avatar_sha256", "config", "updated_at"],
+            &[
+                "external_id",
+                "display_name",
+                "avatar_sha256",
+                "config",
+                "updated_at",
+            ],
             false,
         )?;
         let sql = format!(
@@ -350,7 +393,10 @@ impl<'a> Repository<'a> {
 
     pub async fn upsert_chat(&self, chat: &Chat) -> Result<(), RepoError> {
         let dialect = self.pool.dialect();
-        let conflict_cols: &[&str] = if chat.external_id.is_some() {
+        let existing = self.exists_by_pk("chats", "chat_id", &chat.chat_id).await?;
+        let conflict_cols: &[&str] = if existing {
+            &["chat_id"]
+        } else if chat.external_id.is_some() {
             &["source_id", "external_id"]
         } else {
             &["chat_id"]
@@ -358,6 +404,7 @@ impl<'a> Repository<'a> {
         let (_, conflict) = dialect.upsert_clause(
             conflict_cols,
             &[
+                "external_id",
                 "chat_type",
                 "title",
                 "topic",
@@ -398,7 +445,12 @@ impl<'a> Repository<'a> {
 
     pub async fn upsert_participant(&self, p: &Participant) -> Result<(), RepoError> {
         let dialect = self.pool.dialect();
-        let conflict_cols: &[&str] = if p.external_id.is_some() {
+        let existing = self
+            .exists_by_pk("participants", "participant_id", &p.participant_id)
+            .await?;
+        let conflict_cols: &[&str] = if existing {
+            &["participant_id"]
+        } else if p.external_id.is_some() {
             &["source_id", "external_id"]
         } else {
             &["participant_id"]
@@ -406,6 +458,7 @@ impl<'a> Repository<'a> {
         let (_, conflict) = dialect.upsert_clause(
             conflict_cols,
             &[
+                "external_id",
                 "display_name",
                 "username",
                 "avatar_sha256",
@@ -1074,6 +1127,7 @@ impl SearchProvider for DbPool {
         }
         let repo = Repository::new(self);
         match repo.search_fts(query, filters).await {
+            Ok(hits) if hits.is_empty() => repo.search_like(query, filters).await,
             Ok(hits) => Ok(hits),
             Err(_) => repo.search_like(query, filters).await,
         }
@@ -1223,9 +1277,9 @@ fn snippet(text: &str, query: &str) -> String {
         })
         .collect();
     let tokens = query_tokens(query);
-    // Find the earliest occurrence of any query token; pick the longest token
-    // found earliest for the window length. This works for quoted queries,
-    // punctuation and natural-language multi-word queries.
+    // Find the earliest occurrence of any query token and use that token's
+    // length for the window. This works for quoted queries, punctuation and
+    // natural-language multi-word queries.
     let mut best: Option<(usize, usize)> = None; // (folded position, token char len)
     for token in &tokens {
         let folded_query: Vec<char> = token.chars().flat_map(|ch| ch.to_lowercase()).collect();

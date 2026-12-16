@@ -13,12 +13,17 @@
 - `enum DbPool { Sqlite(SqlitePool), Postgres(PgPool), MySql(MySqlPool) }` —
   единый диспетчер (аудит A2); методы `driver()`, `dialect()`, `close()`,
   `execute_raw(sql)`; трейт `SqlDriver` (`dialect`, `migrate`) для слоёв выше.
+  Метод-шов `begin_tx` сознательно не вводится: у sqlx разные типы
+  `Transaction<'_, Sqlite/Pg/MySql>`, поэтому слои выше матчат `DbPool`
+  напрямую (и начинают транзакцию на конкретном пуле).
 - Все три бэкенда sqlx (`sqlite`, `postgres`, `mysql`) скомпилированы в бинарь
   **всегда** (аудит B3); `db.driver` в `config.yaml` выбирает рантайм.
   Runtime API sqlx (`query`/`query_as`/`raw_sql`), без compile-time `query!`.
 - `Dialect` (`Sqlite`/`Postgres`/`MySql`): `placeholder(index)` (`?` vs `$N`),
   `upsert_clause(conflict_cols, update_cols, do_nothing)` с `UpsertStyle`
-  (`OnConflictDoNothing`/`OnConflictDoUpdate`/`OnDuplicateKeyUpdate`/`InsertIgnore`),
+  (`OnConflictDoNothing`/`OnConflictDoUpdate`/`OnDuplicateKeyUpdate`/`InsertIgnore`;
+  MySQL-ветка использует row alias ``AS new ON DUPLICATE KEY UPDATE `c` = `new`.`c` ``
+  вместо устаревшего ``VALUES(`c`)``),
   `fts_kind()` (`SqliteFts5`/`PostgresTsvector`/`MySqlFulltext`),
   `supports_skip_locked()` (SQLite = false, см. claim в задаче 13).
 - Размер пула: `effective_pool_size(requested)` клампится в `[2, 5]` (NFR-1).
@@ -41,9 +46,10 @@
 ### Решение по SQLite (аудит C3)
 
 В системе есть только `libsqlite3.so.0` без dev-симлинка/заголовков, поэтому
-выбран **bundled SQLite** (sqlx feature `sqlite`, статическая сборка
-libsqlite3 в бинарь, доп. зависимость `libsqlite3-sys/bundled`). Записано
-2026-12-16 при первой сборке задачи 02.
+выбран **bundled SQLite** (статическая сборка libsqlite3 в бинарь). Bundled
+включается транзитивно через sqlx feature `sqlite` → `sqlx-sqlite/bundled` →
+`libsqlite3-sys/bundled`; прямой зависимости `libsqlite3-sys` в `Cargo.toml`
+нет. Записано 2026-12-16 при первой сборке задачи 02.
 
 ### Миграции
 
@@ -72,8 +78,12 @@ libsqlite3 в бинарь, доп. зависимость `libsqlite3-sys/bundl
   выполняется в своей транзакции вместе с записью в таблицу учёта. В SQLite/PG
   ошибка откатывает и DDL, и запись; в MySQL DDL вызывает implicit commit
   (транзакция не защищает DDL-часть — ограничение задокументировано, запись в
-  учётную таблицу делается только после успешного выполнения SQL). Повторный
-  запуск — no-op (пустой список).
+  учётную таблицу делается только после успешного выполнения SQL). Поэтому
+  DDL-миграции для MySQL должны быть идемпотентными (`CREATE TABLE IF NOT
+  EXISTS`, `CREATE INDEX IF NOT EXISTS` и т.п.): implicit commit не откатывает
+  уже выполненный DDL при ошибке следующей части миграции, и повторный запуск
+  после частичного применения должен быть безопасным. Повторный запуск — no-op
+  (пустой список).
   Core schema и FTS созданы задачей 03.
 - `connect(config)`/`init(config, migrations_dir)` — через реальное окружение;
   `connect_with_env(config, lookup)` — подключение с внедряемым `lookup` для
@@ -112,7 +122,8 @@ warnings`, тесты workspace на SQLite; job `test-db` — матрица
 - `db.rs` unit: диалекты (placeholder/upsert/FTS/skip-locked), кламп пула,
   валидатор имён миграций (валидные/невалидные оба формата), sha256-чексумма,
   загрузка файлов (сортировка, `.gitkeep`/не-.sql игнор, отсутствующий
-  каталог, битое имя, не-UTF-8), `compute_pending` (новые/пропуск/checksum
+  каталог, битое имя, не-UTF-8 имя `.sql` → `InvalidMigrationName`),
+  `compute_pending` (новые/пропуск/checksum
   mismatch), Display ошибок, SQLite connect (WAL, `foreign_keys=ON`,
   `busy_timeout`, отсутствие WAL → DELETE, кламп пула), ошибки конфига и
   `MissingEnv` (`PG_URL`/`MY_URL`/кастомные env-имена), `migrate` common→backend

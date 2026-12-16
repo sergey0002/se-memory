@@ -13,7 +13,7 @@
 
 ## Работы
 
-- [x] Диспетчер драйверов (аудит A2): пулы sqlx разных типов единым трейтом не выражаются, поэтому `enum DbPool { Sqlite(SqlitePool), Postgres(PgPool), MySql(MySqlPool) }` с методами-«швами» (`execute`, `fetch`, `begin_tx`) и match по варианту; трейт `SqlDriver` — только операции драйвера (`migrate`, `dialect`), не тип пула. `Dialect`: плейсхолдеры (`?` vs `$1`), upsert-синтаксис, FTS-набор — per-backend
+- [x] Диспетчер драйверов (аудит A2): пулы sqlx разных типов единым трейтом не выражаются, поэтому `enum DbPool { Sqlite(SqlitePool), Postgres(PgPool), MySql(MySqlPool) }` с методами-«швами» (`execute`, `fetch`, `begin_tx` (не вводится, см. storage.md)) и match по варианту; трейт `SqlDriver` — только операции драйвера (`migrate`, `dialect`), не тип пула. `Dialect`: плейсхолдеры (`?` vs `$1`), upsert-синтаксис, FTS-набор — per-backend
 - [x] Per-connection init-хук драйвера (`after_connect`, аудит A7): место, куда позже встанет регистрация sqlite-vec и `PRAGMA foreign_keys=ON` для SQLite; хук пула, не разовая настройка одного соединения
 - [x] Пулы: SQLite WAL + `busy_timeout`, pool size из конфига (default 3, диапазон 2–5 по NFR-1); PG/MySQL — по `url_env`
 - [x] Все три SQL-бэкенда sqlx в сборке всегда (аудит B3): фичи `sqlite+postgres+mysql` у sqlx включены в default/release любого бинаря, `db.driver` в конфиге выбирает рантайм; сборка только с одним драйвером не является релизным артефактом. Не-SQL модули — единственные настоящие feature flags (задача 01)

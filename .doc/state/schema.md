@@ -57,9 +57,16 @@ FK объявлены табличными `FOREIGN KEY (...)` (26 ограни�
 - Единый пакетный Matrix ingest и его event→message projection реализованы в
   [`ingest.md`](ingest.md); schema/repository остаются базовым SQL/read-side
   слоем.
+- Upsert source/chat/participant сначала проверяет существование строки по PK:
+  для существующей PK-строки конфликт идёт по PK и в обновляемые колонки входит
+  `external_id`, поэтому переход NULL→Some и смена `external_id` работают на
+  всех трёх диалектах; для новой строки с `external_id` — конфликт по
+  естественному UNIQUE-ключу, без `external_id` — по PK (NULL в UNIQUE не
+  конфликтует).
 - `SearchProvider` реализован для `DbPool`: SQLite FTS5/BM25, PostgreSQL
   `plainto_tsquery`/`ts_rank`, MySQL FULLTEXT. При ошибке FTS или пустом
-  результате используется медленный параметризованный LIKE fallback.
+  результате FTS-запроса используется медленный параметризованный LIKE
+  fallback.
 - `Hit` включает `event_id`, `score` и `snippet`. Сниппет строится в приложении из
   `text_body`, с контекстом до 120 символов вокруг первого найденного токена запроса
   (токены очищаются от кавычек/FTS-пунктуации; FTS5-запрос оборачивает каждый токен
@@ -70,9 +77,11 @@ FK объявлены табличными `FOREIGN KEY (...)` (26 ограни�
 ## Тесты и границы
 
 `core/tests/schema.rs` проверяет миграцию с нуля, наличие таблиц и FK,
-rowid-схему, upsert/read/list (вкл. NULL external_id), event+projection и повтор
-event_id, отклонение FK-нарушения, CAS file/attachment, appservice/send-txn,
-русский FTS с ненулевым score, LIKE fallback и snippet. PG/MySQL smoke
+rowid-схему, upsert/read/list (вкл. NULL external_id и NULL→Some для
+source/chat/participant), event+projection и повтор event_id, отклонение
+FK-нарушения, CAS file/attachment, appservice/send-txn, русский FTS с
+ненулевым score, LIKE fallback (ошибка и пустой результат FTS) и snippet.
+PG/MySQL smoke
 запускается только при наличии соответствующего env URL и идемпотентен на
 постоянной БД (уникальные идентификаторы/checksum в cleanup).
 

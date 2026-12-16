@@ -156,10 +156,10 @@ fn serve_writes_startup_line_to_log_and_waits() {
     let dir = test_dir("serve");
     let log = dir.join("logs/app.log");
     let cfg = dir.join("config.yaml");
-    let db_path = dir.join("chatsink.db");
+    let db_path = dir.join("db.sqlite");
     let ports = free_ports(3);
     let yaml = format!(
-        "server:\n  appservice_port: {}\n  api_port: {}\n  mcp_port: {}\nlogging:\n  file: {}\n  level: info\n  rotate_mb: 50\n  keep_files: 7\ndb:\n  driver: sqlite\n  sqlite:\n    path: {}\n",
+        "server:\n  appservice_port: {}\n  api_port: {}\n  mcp_port: {}\nlogging:\n  file: {}\n  level: info\n  rotate_mb: 50\n  keep_files: 7\ndb:\n  driver: sqlite\n  sqlite:\n    path: {}\n    wal: true\n    pool: 2\n",
         ports[0],
         ports[1],
         ports[2],
@@ -196,6 +196,10 @@ fn serve_writes_startup_line_to_log_and_waits() {
     assert!(
         contents.contains("plugin=core"),
         "log must carry plugin=core field:\n{contents}"
+    );
+    assert!(
+        contents.contains("database ready"),
+        "log must contain database ready line:\n{contents}"
     );
     assert!(
         contents.contains("starting"),
