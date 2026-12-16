@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use se_memory_core::config::{AppConfig, DbUrlConfig};
 use se_memory_core::db::{self, DbPool};
 use se_memory_core::ingest::{
-    HookDispatcher, HookError, HookOutcome, IngestError, Ingestor, NormalizedEvent,
+    HookDispatcher, HookError, HookOutcome, HookTx, IngestError, Ingestor, NormalizedEvent,
     deterministic_import_event_id,
 };
 use se_memory_core::repo::{FileRecord, Repository, Source};
@@ -210,7 +210,11 @@ impl TestHooks {
 }
 
 impl HookDispatcher for TestHooks {
-    async fn pre_commit(&self, _events: &[NormalizedEvent]) -> Result<HookOutcome, HookError> {
+    async fn pre_commit(
+        &self,
+        _tx: &mut HookTx<'_>,
+        _events: &[NormalizedEvent],
+    ) -> Result<HookOutcome, HookError> {
         self.pre_count.fetch_add(1, Ordering::SeqCst);
         match self.mode {
             HookMode::Continue => Ok(HookOutcome::Continue),
@@ -826,6 +830,98 @@ async fn ingest_scenarios(pool: &DbPool) {
             .unwrap()
             .is_some()
     );
+}
+
+struct TxWritingHooks {
+    fail: bool,
+}
+
+impl HookDispatcher for TxWritingHooks {
+    async fn pre_commit(
+        &self,
+        tx: &mut HookTx<'_>,
+        _events: &[NormalizedEvent],
+    ) -> Result<HookOutcome, HookError> {
+        tx.execute("UPDATE chats SET title = 'from-hook-tx'")
+            .await
+            .map_err(|e| HookError::new(e.to_string()))?;
+        if self.fail {
+            Err(HookError::new("tx hook failed after write"))
+        } else {
+            Ok(HookOutcome::Continue)
+        }
+    }
+
+    async fn post_commit(&self, _events: &[NormalizedEvent]) {}
+}
+
+#[tokio::test]
+async fn hook_tx_writes_inside_transaction_and_rolls_back_with_it() {
+    let dir = temp_dir("hook-tx");
+    let config = sqlite_config(&dir.join("hooktx.sqlite"));
+    let pool = db::connect_with_env(&config, &|_| None).await.unwrap();
+    db::migrate(&pool, &migrations_dir()).await.unwrap();
+    let source_id = format!("source-{}", new_ulid());
+    let room_id = format!("!hooktx-{}:example.org", new_ulid().to_lowercase());
+    Repository::new(&pool)
+        .upsert_source(&source(&source_id))
+        .await
+        .unwrap();
+
+    // Successful hook write commits atomically with the ingested event.
+    let ok_event = event(
+        &source_id,
+        "live",
+        "$hooktx-ok",
+        &room_id,
+        "@alice:example.org",
+        "m.room.message",
+        1_765_843_220_000,
+        json!({"msgtype":"m.text", "body":"hook tx ok"}),
+    );
+    Ingestor::with_hooks(&pool, TxWritingHooks { fail: false })
+        .ingest(&source_id, "live", std::slice::from_ref(&ok_event))
+        .await
+        .unwrap();
+    let chat = Repository::new(&pool)
+        .get_chat(&room_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(chat.title.as_deref(), Some("from-hook-tx"));
+
+    // Hook write + ingested event roll back together on hook failure.
+    let fail_room = format!("!hooktx-{}:example.org", new_ulid().to_lowercase());
+    let fail_event = event(
+        &source_id,
+        "live",
+        "$hooktx-fail",
+        &fail_room,
+        "@alice:example.org",
+        "m.room.message",
+        1_765_843_230_000,
+        json!({"msgtype":"m.text", "body":"hook tx fail"}),
+    );
+    let result = Ingestor::with_hooks(&pool, TxWritingHooks { fail: true })
+        .ingest(&source_id, "live", std::slice::from_ref(&fail_event))
+        .await;
+    assert!(matches!(result, Err(IngestError::Hook(_))));
+    assert!(
+        Repository::new(&pool)
+            .get_chat(&fail_room)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        Repository::new(&pool)
+            .get_message(&event_id(&source_id, "$hooktx-fail"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    pool.close().await;
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]

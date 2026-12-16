@@ -102,13 +102,13 @@ warnings`, тесты workspace на SQLite; job `test-db` — матрица
 
 ## Тесты
 
-`cargo test` (дефолтные фичи): **150** тестов — 131 unit в `core`
+`cargo test` (дефолтные фичи): **151** тестов — 131 unit в `core`
 (из них 34 в `core/src/db.rs`, 2 helper/unit в `core/src/repo.rs`, остальные —
 config/logging/cli/bootstrap/lib), 10 интеграционных CLI (`tests/cli.rs`),
 2 env-gated DB migration smoke (`core/tests/db_integration.rs`), 1
 cross-process `core/tests/logging_init.rs`, 3 schema/repository tests
 (`core/tests/schema.rs`), 3 ingest tests (`core/tests/ingest.rs`).
-`cargo test --no-default-features`: 149.
+`cargo test --no-default-features`: 150.
 
 - `db.rs` unit: диалекты (placeholder/upsert/FTS/skip-locked), кламп пула,
   валидатор имён миграций (валидные/невалидные оба формата), sha256-чексумма,

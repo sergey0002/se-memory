@@ -27,8 +27,14 @@
 - Один `ingest` = одна транзакция для всего батча. Диспетчеризация выполняется
   через `DbPool::{Sqlite,Postgres,MySql}`. SQL параметризован и использует
   dialect placeholders; PostgreSQL/SQLite применяют `ON CONFLICT DO NOTHING`,
-  MySQL — `ON DUPLICATE KEY UPDATE pk = pk` (не `INSERT IGNORE`), чтобы не
-  проглатывать FK и другие ошибки.
+  MySQL — проверка существования `SELECT ... FOR UPDATE` + обычный INSERT для
+  events/messages (не `INSERT IGNORE` и не `rows_affected()`, т.к. sqlx-mysql
+  включает FOUND_ROWS и ON DUPLICATE KEY возвращает 1 даже для дубля);
+  прочие INSERT используют `ON DUPLICATE KEY UPDATE pk = pk` без `INSERT IGNORE`,
+  чтобы не проглатывать FK и другие ошибки. Аналогично исправлены вставки в
+  `core/src/repo.rs` (`insert_event_and_message`, `insert_file`,
+  `insert_attachment`, `insert_send_txn`): SQLite/PG `RETURNING`, MySQL —
+  явная проверка существования.
 - До записи события создаются placeholder chat/participant/chat-participant
   записи; поэтому первые сообщения допускают участников-призраков. Member
   state обновляет display name, membership, join/leave timestamps; name/topic
@@ -49,23 +55,25 @@
 
 ## Hooks
 
-- `HookDispatcher::{pre_commit,post_commit}` — публичный async trait без
-  SQLx-типов, чтобы не связывать задачу 05 с реализацией драйвера. `pre_commit`
-  получает нормализованный батч внутри открытой транзакции; `Err` или
-  `HookOutcome::Rollback` откатывают её. `post_commit` вызывается только после
-  успешного commit, его результат не возвращается. `NoopHookDispatcher` —
-  реализация по умолчанию.
-- Отличие от буквальной сигнатуры в задаче: вместо `&mut Tx` используется
-  разрешённый аудитом B1 чисто-доменный API; подключение Hook Engine остаётся
-  задачей 08 и не меняет интерфейс.
+- `HookDispatcher::{pre_commit(tx: &mut HookTx<'_>, events), post_commit(events)}` —
+  публичный async trait. `HookTx` — enum над активным соединением транзакции
+  (`Sqlite(&mut SqliteConnection)`, `Postgres(&mut PgConnection)`,
+  `MySql(&mut MySqlConnection)`) с методами `dialect()` и `execute(sql)`;
+  типизированные запросы возможны через match по вариантам. `pre_commit`
+  выполняется внутри открытой транзакции батча, поэтому хук пишет в БД
+  атомарно с ingest; `Err`/`HookOutcome::Rollback` откатывают и события, и
+  запись хука (проверено тестом `hook_tx_writes_inside_transaction_and_rolls_back_with_it`).
+  `post_commit` вызывается только после успешного commit. `NoopHookDispatcher` —
+  реализация по умолчанию. Задача 08 реализует диспетчер поверх этого трейта.
 
 ## Тесты и ограничения
 
 - `core/tests/ingest.rs`: SQLite интеграционный тест; env-gated PostgreSQL и
   MySQL smoke через `SEMEMORY_TEST_PG_URL` / `SEMEMORY_TEST_MYSQL_URL`.
   Проверяются batch member/message/reply, повторы, edit/redaction, missing
-  original, FK rollback, hook rollback/commit, mxc→CAS attachment, metadata-only,
-  импортные ID, реакции, thread и multi-project fast-path.
+  original, FK rollback, hook rollback/commit и запись хука в TX, mxc→CAS
+  attachment, metadata-only, импортные ID, реакции, thread и multi-project
+  fast-path.
 - HTTP sink — задача 05; hook engine — задача 08; media upload — задача 06.
   Шифрованные `m.room.encrypted` и неизвестные Matrix event types сохраняются
   как raw events без проекции. Source registration не является частью ingest.

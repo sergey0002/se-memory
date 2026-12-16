@@ -133,11 +133,52 @@ impl HookError {
     }
 }
 
-/// Stable hook seam for task 08. `pre_commit` runs while the batch transaction
-/// is open; `post_commit` runs only after a successful commit.
+/// Transaction handle passed to `pre_commit` hooks: the hook runs inside the
+/// batch SQL transaction and can perform fast DB writes atomically with the
+/// ingested events (task 08). Higher layers match on the active backend.
+pub enum HookTx<'a> {
+    Sqlite(&'a mut sqlx::SqliteConnection),
+    Postgres(&'a mut sqlx::PgConnection),
+    MySql(&'a mut sqlx::MySqlConnection),
+}
+
+impl HookTx<'_> {
+    pub fn dialect(&self) -> Dialect {
+        match self {
+            HookTx::Sqlite(_) => Dialect::Sqlite,
+            HookTx::Postgres(_) => Dialect::Postgres,
+            HookTx::MySql(_) => Dialect::MySql,
+        }
+    }
+
+    /// Execute parameterless SQL inside the open batch transaction. Hooks
+    /// with typed queries can match on the public enum variants instead.
+    pub async fn execute(&mut self, sql: &str) -> Result<(), sqlx::Error> {
+        match self {
+            HookTx::Sqlite(conn) => {
+                sqlx::query(sql).execute(&mut **conn).await?;
+            }
+            HookTx::Postgres(conn) => {
+                sqlx::query(sql).execute(&mut **conn).await?;
+            }
+            HookTx::MySql(conn) => {
+                sqlx::query(sql).execute(&mut **conn).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Stable hook seam for task 08. `pre_commit` runs inside the batch
+/// transaction (receives [`HookTx`]); `post_commit` runs only after a
+/// successful commit and must not fail the ingest.
 #[allow(async_fn_in_trait)]
 pub trait HookDispatcher: Send + Sync {
-    async fn pre_commit(&self, events: &[NormalizedEvent]) -> Result<HookOutcome, HookError>;
+    async fn pre_commit(
+        &self,
+        tx: &mut HookTx<'_>,
+        events: &[NormalizedEvent],
+    ) -> Result<HookOutcome, HookError>;
 
     async fn post_commit(&self, events: &[NormalizedEvent]);
 }
@@ -146,7 +187,11 @@ pub trait HookDispatcher: Send + Sync {
 pub struct NoopHookDispatcher;
 
 impl HookDispatcher for NoopHookDispatcher {
-    async fn pre_commit(&self, _events: &[NormalizedEvent]) -> Result<HookOutcome, HookError> {
+    async fn pre_commit(
+        &self,
+        _tx: &mut HookTx<'_>,
+        _events: &[NormalizedEvent],
+    ) -> Result<HookOutcome, HookError> {
         Ok(HookOutcome::Continue)
     }
 
@@ -194,7 +239,10 @@ impl<'a, H: HookDispatcher> Ingestor<'a, H> {
                 let report =
                     write_batch_sqlite(&mut tx, self.pool.dialect(), source_id, provenance, events)
                         .await?;
-                run_pre_commit(&self.hooks, events).await?;
+                {
+                    let mut hook_tx = HookTx::Sqlite(&mut tx);
+                    run_pre_commit(&self.hooks, &mut hook_tx, events).await?;
+                }
                 tx.commit().await?;
                 report
             }
@@ -208,7 +256,10 @@ impl<'a, H: HookDispatcher> Ingestor<'a, H> {
                     events,
                 )
                 .await?;
-                run_pre_commit(&self.hooks, events).await?;
+                {
+                    let mut hook_tx = HookTx::Postgres(&mut tx);
+                    run_pre_commit(&self.hooks, &mut hook_tx, events).await?;
+                }
                 tx.commit().await?;
                 report
             }
@@ -217,7 +268,10 @@ impl<'a, H: HookDispatcher> Ingestor<'a, H> {
                 let report =
                     write_batch_mysql(&mut tx, self.pool.dialect(), source_id, provenance, events)
                         .await?;
-                run_pre_commit(&self.hooks, events).await?;
+                {
+                    let mut hook_tx = HookTx::MySql(&mut tx);
+                    run_pre_commit(&self.hooks, &mut hook_tx, events).await?;
+                }
                 tx.commit().await?;
                 report
             }
@@ -229,9 +283,10 @@ impl<'a, H: HookDispatcher> Ingestor<'a, H> {
 
 async fn run_pre_commit<H: HookDispatcher>(
     hooks: &H,
+    tx: &mut HookTx<'_>,
     events: &[NormalizedEvent],
 ) -> Result<(), IngestError> {
-    match hooks.pre_commit(events).await? {
+    match hooks.pre_commit(tx, events).await? {
         HookOutcome::Continue => Ok(()),
         HookOutcome::Rollback => Err(HookError::new("hook requested rollback").into()),
     }
@@ -393,7 +448,7 @@ macro_rules! write_batch {
                 dialect.placeholder(3),
                 dialect.placeholder(4),
                 dialect.placeholder(5),
-                conflict_nothing(dialect, "chat_id")
+                conflict_nothing(dialect, "source_id, external_id")
             );
             sqlx::query(&chat_insert)
                 .bind(&event.chat)
@@ -418,7 +473,7 @@ macro_rules! write_batch {
                     dialect.placeholder(3),
                     dialect.placeholder(4),
                     dialect.placeholder(5),
-                    conflict_nothing(dialect, "participant_id")
+                    conflict_nothing(dialect, "source_id, external_id")
                 );
                 sqlx::query(&participant_insert)
                     .bind(participant_id)
@@ -444,24 +499,56 @@ macro_rules! write_batch {
 
             let raw_json = serde_json::to_string(&event.json)
                 .expect("serde_json::Value serialization is infallible");
-            let event_insert = format!(
-                "INSERT INTO events (event_id, chat_id, sender_id, event_type, origin_server_ts, received_at, provenance, json) VALUES ({}) {}",
-                placeholders(dialect, 8),
-                conflict_nothing(dialect, "event_id")
-            );
-            let inserted = sqlx::query(&event_insert)
+            let inserted = if dialect == Dialect::MySql {
+                // MySQL with FIND_ROWS reports 1 for both inserted and
+                // duplicate no-op ON DUPLICATE KEY rows. Detect duplicates
+                // explicitly inside the same transaction instead.
+                let existing: Option<String> = sqlx::query_scalar(&format!(
+                    "SELECT event_id FROM events WHERE event_id = {} FOR UPDATE",
+                    dialect.placeholder(1)
+                ))
                 .bind(&event.event_id)
-                .bind(&event.chat)
-                .bind(event.sender.as_deref())
-                .bind(&event.event_type)
-                .bind(event.ts)
-                .bind(now())
-                .bind($provenance)
-                .bind(raw_json)
-                .execute(&mut **$tx)
-                .await?
-                .rows_affected()
-                > 0;
+                .fetch_optional(&mut **$tx)
+                .await?;
+                if existing.is_some() {
+                    false
+                } else {
+                    let event_insert = format!(
+                        "INSERT INTO events (event_id, chat_id, sender_id, event_type, origin_server_ts, received_at, provenance, json) VALUES ({})",
+                        placeholders(dialect, 8)
+                    );
+                    sqlx::query(&event_insert)
+                        .bind(&event.event_id)
+                        .bind(&event.chat)
+                        .bind(event.sender.as_deref())
+                        .bind(&event.event_type)
+                        .bind(event.ts)
+                        .bind(now())
+                        .bind($provenance)
+                        .bind(raw_json)
+                        .execute(&mut **$tx)
+                        .await?;
+                    true
+                }
+            } else {
+                let event_insert = format!(
+                    "INSERT INTO events (event_id, chat_id, sender_id, event_type, origin_server_ts, received_at, provenance, json) VALUES ({}) {} RETURNING event_id",
+                    placeholders(dialect, 8),
+                    conflict_nothing(dialect, "event_id")
+                );
+                let stored: Option<String> = sqlx::query_scalar(&event_insert)
+                    .bind(&event.event_id)
+                    .bind(&event.chat)
+                    .bind(event.sender.as_deref())
+                    .bind(&event.event_type)
+                    .bind(event.ts)
+                    .bind(now())
+                    .bind($provenance)
+                    .bind(raw_json)
+                    .fetch_optional(&mut **$tx)
+                    .await?;
+                stored.is_some()
+            };
             if !inserted {
                 continue;
             }
@@ -564,28 +651,61 @@ macro_rules! write_batch {
                         .await?;
                     let project_id = (project_ids.len() == 1).then(|| project_ids[0].clone());
                     let metadata = metadata(event, mxc.as_deref());
-                    let message_insert = format!(
-                        "INSERT INTO messages (event_id, chat_id, sender_id, origin_server_ts, msg_type, text_body, reply_to_event_id, thread_root_id, is_edited, is_deleted, edit_ts, provenance, project_id, metadata) VALUES ({}, FALSE, FALSE, NULL, {}) {}",
-                        placeholders(dialect, 8),
-                        placeholders_from(dialect, 9, 3),
-                        conflict_nothing(dialect, "event_id")
-                    );
-                    let message_inserted = sqlx::query(&message_insert)
+                    let message_inserted = if dialect == Dialect::MySql {
+                        let existing: Option<String> = sqlx::query_scalar(&format!(
+                            "SELECT event_id FROM messages WHERE event_id = {} FOR UPDATE",
+                            dialect.placeholder(1)
+                        ))
                         .bind(&event.event_id)
-                        .bind(&event.chat)
-                        .bind(event.sender.as_deref())
-                        .bind(event.ts)
-                        .bind(&msg_type)
-                        .bind(body.as_deref())
-                        .bind(reply.as_deref())
-                        .bind(thread_root.as_deref())
-                        .bind($provenance)
-                        .bind(project_id.as_deref())
-                        .bind(&metadata)
-                        .execute(&mut **$tx)
-                        .await?
-                        .rows_affected()
-                        > 0;
+                        .fetch_optional(&mut **$tx)
+                        .await?;
+                        if existing.is_some() {
+                            false
+                        } else {
+                            let message_insert = format!(
+                                "INSERT INTO messages (event_id, chat_id, sender_id, origin_server_ts, msg_type, text_body, reply_to_event_id, thread_root_id, is_edited, is_deleted, edit_ts, provenance, project_id, metadata) VALUES ({}, FALSE, FALSE, NULL, {})",
+                                placeholders(dialect, 8),
+                                placeholders_from(dialect, 9, 3)
+                            );
+                            sqlx::query(&message_insert)
+                                .bind(&event.event_id)
+                                .bind(&event.chat)
+                                .bind(event.sender.as_deref())
+                                .bind(event.ts)
+                                .bind(&msg_type)
+                                .bind(body.as_deref())
+                                .bind(reply.as_deref())
+                                .bind(thread_root.as_deref())
+                                .bind($provenance)
+                                .bind(project_id.as_deref())
+                                .bind(&metadata)
+                                .execute(&mut **$tx)
+                                .await?;
+                            true
+                        }
+                    } else {
+                        let message_insert = format!(
+                            "INSERT INTO messages (event_id, chat_id, sender_id, origin_server_ts, msg_type, text_body, reply_to_event_id, thread_root_id, is_edited, is_deleted, edit_ts, provenance, project_id, metadata) VALUES ({}, FALSE, FALSE, NULL, {}) {} RETURNING event_id",
+                            placeholders(dialect, 8),
+                            placeholders_from(dialect, 9, 3),
+                            conflict_nothing(dialect, "event_id")
+                        );
+                        let stored: Option<String> = sqlx::query_scalar(&message_insert)
+                            .bind(&event.event_id)
+                            .bind(&event.chat)
+                            .bind(event.sender.as_deref())
+                            .bind(event.ts)
+                            .bind(&msg_type)
+                            .bind(body.as_deref())
+                            .bind(reply.as_deref())
+                            .bind(thread_root.as_deref())
+                            .bind($provenance)
+                            .bind(project_id.as_deref())
+                            .bind(&metadata)
+                            .fetch_optional(&mut **$tx)
+                            .await?;
+                        stored.is_some()
+                    };
                     if message_inserted {
                         report.projected_messages += 1;
                     }
