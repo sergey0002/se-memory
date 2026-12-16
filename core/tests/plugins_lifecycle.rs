@@ -110,6 +110,11 @@ fn prefix_guard_parses_ast_and_checks_create_drop_alter_and_whitelist() {
         .is_ok()
     );
     for sql in [
+        "CREATE TABLE demo_x AS SELECT * FROM core_plugins",
+        "CREATE TABLE demo_y LIKE messages",
+        "CREATE TABLE demo_z CLONE core_plugins",
+        "ALTER TABLE demo_items RENAME TO foreign_table",
+        "ALTER TABLE demo_items SWAP WITH foreign_table",
         "CREATE TABLE other_items(id TEXT)",
         "CREATE TABLE demo_unknown(id TEXT)",
         "CREATE TABLE main.demo_items(id TEXT)",
@@ -128,6 +133,59 @@ fn prefix_guard_parses_ast_and_checks_create_drop_alter_and_whitelist() {
             "expected AST guard to reject {sql}"
         );
     }
+}
+
+#[test]
+fn declarative_internal_and_missing_hook_or_mcp_handlers_are_rejected() {
+    let root = temp_dir("missing-handlers");
+    let internal = create_plugin(&root, "internal_hook", "", "");
+    let manifest = std::fs::read_to_string(internal.join("manifest.yaml")).unwrap();
+    std::fs::write(
+        internal.join("manifest.yaml"),
+        manifest.replace(
+            "handler: preprocessors/hook/message.yaml",
+            "handler: internal",
+        ),
+    )
+    .unwrap();
+    let descriptor = load_manifest(&internal).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let pool = database(&root).await;
+        let loader = PluginLoader::new(pool.clone(), None);
+        assert!(matches!(
+            loader.install(&descriptor, &AppConfig::default()).await,
+            Err(PluginError::Manifest { .. })
+        ));
+        pool.close().await;
+    });
+
+    let missing_hook = create_plugin(&root, "missing_hook", "", "");
+    std::fs::remove_file(missing_hook.join("preprocessors/hook/message.yaml")).unwrap();
+    assert!(matches!(
+        load_manifest(&missing_hook),
+        Err(PluginError::Manifest { .. })
+    ));
+
+    let missing_mcp = create_plugin(&root, "missing_mcp", "", "");
+    let manifest = std::fs::read_to_string(missing_mcp.join("manifest.yaml")).unwrap();
+    std::fs::write(
+        missing_mcp.join("manifest.yaml"),
+        manifest.replace(
+            "config_schema: config.schema.json",
+            "mcp_tools:\n  - name: list_items\n    handler: mcp/list.yaml\nconfig_schema: config.schema.json",
+        ),
+    )
+    .unwrap();
+    std::fs::create_dir_all(missing_mcp.join("mcp")).unwrap();
+    assert!(matches!(
+        load_manifest(&missing_mcp),
+        Err(PluginError::Manifest { .. })
+    ));
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -193,6 +251,7 @@ fn malformed_manifest_fields_and_external_connector_kind_are_rejected() {
             "handler: preprocessors/hook/message.yaml",
             "handler: ../../escape",
         ),
+        ("requires_modules: []", "requires_modules: [ai, ai]"),
         (
             "config_schema: config.schema.json",
             "config_schema: ../../escape.json",
@@ -201,6 +260,9 @@ fn malformed_manifest_fields_and_external_connector_kind_are_rejected() {
             "hooks:\n  - event: message.created",
             "hooks:\n  - event: message.created; DROP TABLE core_plugins",
         ),
+        ("depends_on: []", "depend_on: []"),
+        ("depends_on: []", "depends_on: [other, other]"),
+        ("requires_modules: []", "requires_module: []"),
     ] {
         std::fs::write(&manifest_path, valid.replace(before, after)).unwrap();
         assert!(
@@ -463,7 +525,7 @@ fn declarative_plugins_reject_code_and_builtins_require_code_and_config_opt_in()
     ));
 
     let builtin = root.join("builtin_echo");
-    std::fs::create_dir_all(builtin.join("migrations")).unwrap();
+    std::fs::create_dir_all(builtin.join("migrations/upgrades")).unwrap();
     std::fs::write(
         builtin.join("manifest.yaml"),
         "name: builtin_echo\nversion: 1.0.0\nkind: builtin\ncore_version: '>=0.1.0, <2.0.0'\ntables: [builtin_echo_items]\nhooks:\n  - event: message.created\n    phase: pre_commit\n    handler: internal\n",
@@ -472,6 +534,11 @@ fn declarative_plugins_reject_code_and_builtins_require_code_and_config_opt_in()
     std::fs::write(
         builtin.join("migrations/install.sql"),
         "CREATE TABLE builtin_echo_items(id TEXT);",
+    )
+    .unwrap();
+    std::fs::write(
+        builtin.join("migrations/upgrades/002.sql"),
+        "ALTER TABLE builtin_echo_items ADD COLUMN extra TEXT;",
     )
     .unwrap();
     let descriptor = load_manifest(&builtin).unwrap();
@@ -508,6 +575,23 @@ fn declarative_plugins_reject_code_and_builtins_require_code_and_config_opt_in()
         let mut config = AppConfig::default();
         config.builtin_plugins.push("builtin_echo".into());
         loader.install(&descriptor, &config).await.unwrap();
+        assert_eq!(hooks.subscribed_events(), ["message.created"]);
+        loader.disable("builtin_echo").await.unwrap();
+        assert!(hooks.subscribed_events().is_empty());
+        assert!(matches!(
+            loader.enable(&descriptor, &AppConfig::default()).await,
+            Err(PluginError::BuiltinNotEnabled(_))
+        ));
+        assert!(matches!(
+            loader.upgrade(&descriptor, &AppConfig::default()).await,
+            Err(PluginError::BuiltinNotEnabled(_))
+        ));
+        assert!(hooks.subscribed_events().is_empty());
+        let upgraded = loader.upgrade(&descriptor, &config).await.unwrap();
+        assert_eq!(upgraded.schema_version, 2);
+        assert!(!upgraded.enabled);
+        assert!(hooks.subscribed_events().is_empty());
+        loader.enable(&descriptor, &config).await.unwrap();
         assert_eq!(hooks.subscribed_events(), ["message.created"]);
         pool.close().await;
     });
@@ -576,6 +660,97 @@ async fn install_disable_uninstall_are_transactional_and_keep_foreign_tables() {
         .await,
         1
     );
+    pool.close().await;
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn dependencies_must_be_enabled_and_protect_enabled_dependents() {
+    let root = temp_dir("dependency-lifecycle");
+    let provider_dir = create_plugin(
+        &root,
+        "provider",
+        "CREATE TABLE provider_items(id TEXT);",
+        "",
+    );
+    let consumer_dir = create_plugin(
+        &root,
+        "consumer",
+        "CREATE TABLE consumer_items(id TEXT);",
+        "",
+    );
+    let manifest = std::fs::read_to_string(consumer_dir.join("manifest.yaml")).unwrap();
+    std::fs::write(
+        consumer_dir.join("manifest.yaml"),
+        manifest.replace("depends_on: []", "depends_on: [provider]"),
+    )
+    .unwrap();
+    let provider = load_manifest(&provider_dir).unwrap();
+    let consumer = load_manifest(&consumer_dir).unwrap();
+    let pool = database(&root).await;
+    let loader = PluginLoader::new(pool.clone(), None);
+    loader
+        .install(&provider, &AppConfig::default())
+        .await
+        .unwrap();
+    loader
+        .install(&consumer, &AppConfig::default())
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        loader.disable("provider").await,
+        Err(PluginError::RequiredByEnabled { .. })
+    ));
+    assert!(matches!(
+        loader.uninstall(&provider, false).await,
+        Err(PluginError::RequiredByEnabled { .. })
+    ));
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT enabled FROM core_plugins WHERE name = 'provider'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT COUNT(*) FROM core_plugins WHERE name = 'provider'"
+        )
+        .await,
+        1
+    );
+
+    loader.disable("consumer").await.unwrap();
+    loader.disable("provider").await.unwrap();
+    assert!(matches!(
+        loader.enable(&consumer, &AppConfig::default()).await,
+        Err(PluginError::DependencyDisabled { .. })
+    ));
+    assert!(
+        !loader
+            .list()
+            .await
+            .unwrap()
+            .iter()
+            .find(|plugin| plugin.name == "consumer")
+            .unwrap()
+            .enabled
+    );
+
+    loader
+        .enable(&provider, &AppConfig::default())
+        .await
+        .unwrap();
+    loader
+        .enable(&consumer, &AppConfig::default())
+        .await
+        .unwrap();
+    loader.disable("consumer").await.unwrap();
+    loader.disable("provider").await.unwrap();
+    loader.uninstall(&provider, false).await.unwrap();
     pool.close().await;
     std::fs::remove_dir_all(root).ok();
 }
@@ -685,6 +860,14 @@ async fn upgrade_tracks_schema_version_and_detects_modified_applied_checksum() {
     let loader = PluginLoader::new(pool.clone(), None);
     let config = AppConfig::default();
     loader.install(&descriptor, &config).await.unwrap();
+    let install_file = plugin_dir.join("migrations/install.sql");
+    let install_sql = std::fs::read_to_string(&install_file).unwrap();
+    std::fs::write(&install_file, format!("{install_sql}\n-- changed")).unwrap();
+    assert!(matches!(
+        loader.upgrade(&descriptor, &config).await,
+        Err(PluginError::ChecksumMismatch { version: 1, .. })
+    ));
+    std::fs::write(&install_file, install_sql).unwrap();
     let info = loader.upgrade(&descriptor, &config).await.unwrap();
     assert_eq!(info.schema_version, 2);
     std::fs::write(
@@ -696,6 +879,125 @@ async fn upgrade_tracks_schema_version_and_detects_modified_applied_checksum() {
         loader.upgrade(&descriptor, &config).await,
         Err(PluginError::ChecksumMismatch { version: 2, .. })
     ));
+    pool.close().await;
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn upgrade_missing_dependency_preserves_schema_and_migration_records() {
+    let root = temp_dir("upgrade-dependency");
+    let plugin_dir = create_plugin(
+        &root,
+        "upgrade_dep",
+        "CREATE TABLE upgrade_dep_items(id TEXT);",
+        "",
+    );
+    let descriptor = load_manifest(&plugin_dir).unwrap();
+    let pool = database(&root).await;
+    let loader = PluginLoader::new(pool.clone(), None);
+    loader
+        .install(&descriptor, &AppConfig::default())
+        .await
+        .unwrap();
+
+    let manifest = std::fs::read_to_string(plugin_dir.join("manifest.yaml")).unwrap();
+    std::fs::write(
+        plugin_dir.join("manifest.yaml"),
+        manifest.replace("depends_on: []", "depends_on: [absent]"),
+    )
+    .unwrap();
+    std::fs::write(
+        plugin_dir.join("migrations/upgrades/002.sql"),
+        "ALTER TABLE upgrade_dep_items ADD COLUMN extra TEXT;",
+    )
+    .unwrap();
+    let descriptor = load_manifest(&plugin_dir).unwrap();
+    assert!(matches!(
+        loader.upgrade(&descriptor, &AppConfig::default()).await,
+        Err(PluginError::MissingDependency { .. })
+    ));
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT schema_version FROM core_plugins WHERE name = 'upgrade_dep'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT COUNT(*) FROM core_plugin_migrations WHERE plugin = 'upgrade_dep'"
+        )
+        .await,
+        1
+    );
+    pool.close().await;
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn upgrade_disabled_plugin_keeps_it_disabled_and_does_not_restore_hooks() {
+    let root = temp_dir("upgrade-disabled");
+    let plugin_dir = create_plugin(
+        &root,
+        "disabled_upgrade",
+        "CREATE TABLE disabled_upgrade_items(id TEXT);",
+        "",
+    );
+    std::fs::write(
+        plugin_dir.join("migrations/upgrades/002.sql"),
+        "ALTER TABLE disabled_upgrade_items ADD COLUMN extra TEXT;",
+    )
+    .unwrap();
+    let descriptor = load_manifest(&plugin_dir).unwrap();
+    let pool = database(&root).await;
+    let hooks = HookEngine::new(pool.clone(), HooksConfig::default());
+    let loader = PluginLoader::new(pool.clone(), Some(hooks.clone()));
+    loader
+        .install(&descriptor, &AppConfig::default())
+        .await
+        .unwrap();
+    loader.disable("disabled_upgrade").await.unwrap();
+    assert!(hooks.preprocessor_bindings().is_empty());
+
+    let info = loader
+        .upgrade(&descriptor, &AppConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(info.schema_version, 2);
+    assert!(!info.enabled);
+    assert!(hooks.preprocessor_bindings().is_empty());
+    pool.close().await;
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn uninstall_without_script_preserves_tables_when_purge_is_false() {
+    let root = temp_dir("uninstall-preserve");
+    let plugin_dir = create_plugin(
+        &root,
+        "preserved",
+        "CREATE TABLE preserved_items(id TEXT);",
+        "",
+    );
+    std::fs::remove_file(plugin_dir.join("migrations/uninstall.sql")).unwrap();
+    let descriptor = load_manifest(&plugin_dir).unwrap();
+    let pool = database(&root).await;
+    let loader = PluginLoader::new(pool.clone(), None);
+    loader
+        .install(&descriptor, &AppConfig::default())
+        .await
+        .unwrap();
+    loader.uninstall(&descriptor, false).await.unwrap();
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='preserved_items'"
+        )
+        .await,
+        1
+    );
     pool.close().await;
     std::fs::remove_dir_all(root).ok();
 }
@@ -793,5 +1095,95 @@ fn malformed_upgrade_filenames_are_rejected() {
         load_manifest(&plugin),
         Err(PluginError::InvalidUpgradeName { .. })
     ));
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[test]
+fn diamond_dependency_order_contains_each_plugin_once() {
+    let root = temp_dir("diamond-dependency");
+    let a = create_plugin(&root, "diamond_a", "", "");
+    let b = create_plugin(&root, "diamond_b", "", "");
+    let c = create_plugin(&root, "diamond_c", "", "");
+    let d = create_plugin(&root, "diamond_d", "", "");
+    for (directory, dependencies) in [
+        (&b, "depends_on: [diamond_a]"),
+        (&c, "depends_on: [diamond_a]"),
+        (&d, "depends_on: [diamond_b, diamond_c]"),
+    ] {
+        let manifest = std::fs::read_to_string(directory.join("manifest.yaml")).unwrap();
+        std::fs::write(
+            directory.join("manifest.yaml"),
+            manifest.replace("depends_on: []", dependencies),
+        )
+        .unwrap();
+    }
+
+    let ordered = discover_plugins(&root, &AppConfig::default()).unwrap();
+    let names = ordered
+        .iter()
+        .map(|plugin| plugin.manifest.name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(names.len(), 4);
+    assert_eq!(names.iter().filter(|name| **name == "diamond_a").count(), 1);
+    assert_eq!(names.iter().filter(|name| **name == "diamond_b").count(), 1);
+    assert_eq!(names.iter().filter(|name| **name == "diamond_c").count(), 1);
+    assert_eq!(names.iter().filter(|name| **name == "diamond_d").count(), 1);
+    assert!(
+        names.iter().position(|name| *name == "diamond_a").unwrap()
+            < names.iter().position(|name| *name == "diamond_b").unwrap()
+    );
+    assert!(
+        names.iter().position(|name| *name == "diamond_a").unwrap()
+            < names.iter().position(|name| *name == "diamond_c").unwrap()
+    );
+    assert!(
+        names.iter().position(|name| *name == "diamond_b").unwrap()
+            < names.iter().position(|name| *name == "diamond_d").unwrap()
+    );
+    assert!(
+        names.iter().position(|name| *name == "diamond_c").unwrap()
+            < names.iter().position(|name| *name == "diamond_d").unwrap()
+    );
+    let _ = a;
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn absent_upgrade_directory_is_allowed_and_non_sql_files_are_rejected() {
+    let root = temp_dir("no-upgrades");
+    let plugin_dir = create_plugin(
+        &root,
+        "no_upgrades",
+        "CREATE TABLE no_upgrades_items(id TEXT);",
+        "",
+    );
+    let descriptor = load_manifest(&plugin_dir).unwrap();
+    let pool = database(&root).await;
+    let loader = PluginLoader::new(pool.clone(), None);
+    loader
+        .install(&descriptor, &AppConfig::default())
+        .await
+        .unwrap();
+
+    std::fs::remove_dir_all(plugin_dir.join("migrations/upgrades")).unwrap();
+    assert_eq!(
+        loader
+            .upgrade(&descriptor, &AppConfig::default())
+            .await
+            .unwrap()
+            .schema_version,
+        1
+    );
+    std::fs::create_dir_all(plugin_dir.join("migrations/upgrades")).unwrap();
+    std::fs::write(
+        plugin_dir.join("migrations/upgrades/notes.txt"),
+        "not a migration",
+    )
+    .unwrap();
+    assert!(matches!(
+        load_manifest(&plugin_dir),
+        Err(PluginError::UnsafeFile { .. })
+    ));
+    pool.close().await;
     std::fs::remove_dir_all(root).ok();
 }

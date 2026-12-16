@@ -13,7 +13,7 @@ use semver::{Version, VersionReq};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sqlparser::ast::{ObjectType, Statement};
+use sqlparser::ast::{AlterTableOperation, ObjectType, Statement};
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
 
@@ -69,6 +69,13 @@ pub enum PluginError {
     },
     #[error("plugin '{plugin}' requires missing dependency '{dependency}'")]
     MissingDependency { plugin: String, dependency: String },
+    #[error("plugin '{plugin}' requires dependency '{dependency}' to be enabled")]
+    DependencyDisabled { plugin: String, dependency: String },
+    #[error("plugin '{plugin}' is required by installed enabled plugin(s): {dependents:?}")]
+    RequiredByEnabled {
+        plugin: String,
+        dependents: Vec<String>,
+    },
     #[error("plugin dependency cycle includes '{0}'")]
     DependencyCycle(String),
     #[error("plugin '{0}' is already installed")]
@@ -134,6 +141,7 @@ pub enum PluginKind {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PluginManifest {
     pub name: String,
     pub version: String,
@@ -157,6 +165,7 @@ pub struct PluginManifest {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ManifestHook {
     pub event: String,
     pub phase: HookPhaseName,
@@ -180,6 +189,7 @@ pub enum OnErrorName {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ManifestMcpTool {
     pub name: String,
     pub handler: String,
@@ -293,8 +303,15 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), PluginError> {
             });
         }
     }
+    let mut dependencies = HashSet::new();
     for dependency in &manifest.depends_on {
         validate_name(dependency)?;
+        if !dependencies.insert(dependency) {
+            return Err(PluginError::Manifest {
+                path: PathBuf::from("manifest.yaml"),
+                message: format!("duplicate dependency '{dependency}'"),
+            });
+        }
         if dependency == &manifest.name {
             return Err(PluginError::DependencyCycle(manifest.name.clone()));
         }
@@ -630,6 +647,14 @@ pub fn validate_migration_sql(
     for statement in statements {
         match statement {
             Statement::CreateTable(create) => {
+                if create.query.is_some() || create.like.is_some() || create.clone.is_some() {
+                    return Err(unsafe_migration(
+                        plugin,
+                        migration,
+                        "CREATE TABLE AS/LIKE/CLONE is not allowed; plugin tables must be declared with columns"
+                            .into(),
+                    ));
+                }
                 require_owned_table(plugin, migration, tables, &prefix, &create.name)?;
             }
             Statement::Drop {
@@ -646,8 +671,23 @@ pub fn validate_migration_sql(
                     require_owned_table(plugin, migration, tables, &prefix, &name)?;
                 }
             }
-            Statement::AlterTable { name, .. } => {
+            Statement::AlterTable {
+                name, operations, ..
+            } => {
                 require_owned_table(plugin, migration, tables, &prefix, &name)?;
+                if operations.iter().any(|operation| {
+                    matches!(
+                        operation,
+                        AlterTableOperation::RenameTable { .. }
+                            | AlterTableOperation::SwapWith { .. }
+                    )
+                }) {
+                    return Err(unsafe_migration(
+                        plugin,
+                        migration,
+                        "ALTER TABLE rename/swap operations are not allowed".into(),
+                    ));
+                }
             }
             Statement::CreateIndex(index) => {
                 require_owned_table(plugin, migration, tables, &prefix, &index.table_name)?;
@@ -819,12 +859,11 @@ fn validate_config_schema(
         })
 }
 
-/// Validate defaults and every declared source/chat/project overlay, plus
-/// their combined effective values. This prevents a broken override from
-/// remaining latent until a message arrives.
+/// Validate the original config.yaml document against config.schema.json.
+/// Effective merged source/chat/project contexts are produced by config_get(),
+/// but are not independently validated against the schema.
 pub fn validate_plugin_config(descriptor: &PluginDescriptor) -> Result<(), PluginError> {
-    let raw = read_optional(&descriptor.root.join("config.yaml"))?;
-    let raw = match raw {
+    let raw = match read_optional(&descriptor.root.join("config.yaml"))? {
         Some(text) => {
             let yaml: serde_yaml::Value =
                 serde_yaml::from_str(&text).map_err(|error| PluginError::InvalidConfig {
@@ -838,45 +877,7 @@ pub fn validate_plugin_config(descriptor: &PluginDescriptor) -> Result<(), Plugi
         }
         None => serde_json::json!({}),
     };
-    config_get(descriptor, None, None, None)?;
-
-    let sources = raw
-        .get("sources")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let projects = raw
-        .get("projects")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let project_names = projects.keys().map(String::as_str).collect::<Vec<_>>();
-    for (source, source_config) in &sources {
-        config_get(descriptor, Some(source), None, None)?;
-        let chats = source_config
-            .get("chats")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let chat_names = chats
-            .keys()
-            .filter(|name| name.as_str() != "*")
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        for chat in &chat_names {
-            config_get(descriptor, Some(source), Some(chat), None)?;
-            for project in &project_names {
-                config_get(descriptor, Some(source), Some(chat), Some(project))?;
-            }
-        }
-        for project in &project_names {
-            config_get(descriptor, Some(source), None, Some(project))?;
-        }
-    }
-    for project in &project_names {
-        config_get(descriptor, None, None, Some(project))?;
-    }
-    Ok(())
+    validate_config_schema(descriptor, &raw)
 }
 
 fn deep_merge(target: &mut Value, overlay: &Value) {
@@ -985,6 +986,15 @@ impl PluginLoader {
                     sqlx::query("INSERT INTO core_plugin_migrations(plugin, version, checksum, applied_at) VALUES (?, 1, ?, ?)")
                         .bind(&manifest.name).bind(checksum).bind(&now).execute(&mut *tx).await?;
                 }
+                for dependency in &manifest.depends_on {
+                    sqlx::query(
+                        "INSERT INTO core_plugin_dependencies(plugin, dependency) VALUES (?, ?)",
+                    )
+                    .bind(&manifest.name)
+                    .bind(dependency)
+                    .execute(&mut *tx)
+                    .await?;
+                }
                 sqlx::query("INSERT INTO core_plugins(name, version, schema_version, enabled, config_hash, installed_at, updated_at) VALUES (?, ?, ?, TRUE, ?, ?, ?)")
                     .bind(&manifest.name).bind(manifest.version.to_string()).bind(schema_version)
                     .bind(config_hash.as_deref()).bind(&now).bind(&now).execute(&mut *tx).await?;
@@ -996,6 +1006,15 @@ impl PluginLoader {
                     sqlx::raw_sql(sql).execute(&mut *tx).await?;
                     sqlx::query("INSERT INTO core_plugin_migrations(plugin, version, checksum, applied_at) VALUES ($1, 1, $2, $3)")
                         .bind(&manifest.name).bind(checksum).bind(&now).execute(&mut *tx).await?;
+                }
+                for dependency in &manifest.depends_on {
+                    sqlx::query(
+                        "INSERT INTO core_plugin_dependencies(plugin, dependency) VALUES ($1, $2)",
+                    )
+                    .bind(&manifest.name)
+                    .bind(dependency)
+                    .execute(&mut *tx)
+                    .await?;
                 }
                 sqlx::query("INSERT INTO core_plugins(name, version, schema_version, enabled, config_hash, installed_at, updated_at) VALUES ($1, $2, $3, TRUE, $4, $5, $6)")
                     .bind(&manifest.name).bind(manifest.version.to_string()).bind(schema_version)
@@ -1010,6 +1029,15 @@ impl PluginLoader {
                     sqlx::raw_sql(sql).execute(&mut *tx).await?;
                     sqlx::query("INSERT INTO core_plugin_migrations(plugin, version, checksum, applied_at) VALUES (?, 1, ?, ?)")
                         .bind(&manifest.name).bind(checksum).bind(&now).execute(&mut *tx).await?;
+                }
+                for dependency in &manifest.depends_on {
+                    sqlx::query(
+                        "INSERT INTO core_plugin_dependencies(plugin, dependency) VALUES (?, ?)",
+                    )
+                    .bind(&manifest.name)
+                    .bind(dependency)
+                    .execute(&mut *tx)
+                    .await?;
                 }
                 sqlx::query("INSERT INTO core_plugins(name, version, schema_version, enabled, config_hash, installed_at, updated_at) VALUES (?, ?, ?, TRUE, ?, ?, ?)")
                     .bind(&manifest.name).bind(manifest.version.to_string()).bind(schema_version)
@@ -1037,6 +1065,11 @@ impl PluginLoader {
         let descriptor = &verified_descriptor;
         let manifest = &descriptor.manifest;
         validate_compatibility(manifest, config)?;
+        if manifest.kind == PluginKind::Builtin && !config.builtin_plugins.contains(&manifest.name)
+        {
+            return Err(PluginError::BuiltinNotEnabled(manifest.name.clone()));
+        }
+        self.ensure_dependencies_installed(manifest).await?;
         validate_plugin_files(descriptor)?;
         validate_plugin_config(descriptor)?;
         self.validate_hook_handlers(descriptor)?;
@@ -1092,12 +1125,18 @@ impl PluginLoader {
                 .await?;
             info.schema_version = version;
         }
+        let config_hash = read_optional(&descriptor.root.join("config.yaml"))?
+            .as_deref()
+            .map(checksum_hex);
         self.update_plugin_version(
             &manifest.name,
             &manifest.version.to_string(),
             info.schema_version,
+            config_hash.as_deref(),
         )
         .await?;
+        self.replace_plugin_dependencies(&manifest.name, &manifest.depends_on)
+            .await?;
         info.version = manifest.version.to_string();
         if info.enabled {
             self.register_descriptor(descriptor)?;
@@ -1108,6 +1147,10 @@ impl PluginLoader {
     }
 
     pub async fn disable(&self, name: &str) -> Result<(), PluginError> {
+        self.plugin_info(name)
+            .await?
+            .ok_or_else(|| PluginError::NotInstalled(name.to_string()))?;
+        self.ensure_no_enabled_dependents(name).await?;
         self.set_enabled(name, false).await?;
         if let Some(hooks) = &self.hooks {
             hooks.unregister_plugin(name);
@@ -1144,6 +1187,8 @@ impl PluginLoader {
         }
         self.ensure_dependencies_installed(&descriptor.manifest)
             .await?;
+        self.ensure_dependencies_enabled(&descriptor.manifest)
+            .await?;
         self.set_enabled(&descriptor.manifest.name, true).await?;
         self.register_descriptor(descriptor)
     }
@@ -1159,6 +1204,7 @@ impl PluginLoader {
         self.plugin_info(name)
             .await?
             .ok_or_else(|| PluginError::NotInstalled(name.to_string()))?;
+        self.ensure_no_enabled_dependents(name).await?;
         let teardown = read_optional(&descriptor.root.join("migrations/uninstall.sql"))?;
         if let Some(sql) = &teardown {
             validate_migration_sql(name, &descriptor.manifest.tables, "uninstall.sql", sql)?;
@@ -1209,6 +1255,10 @@ impl PluginLoader {
                     .bind(name)
                     .execute(&mut *tx)
                     .await?;
+                sqlx::query("DELETE FROM core_plugin_dependencies WHERE plugin = ?")
+                    .bind(name)
+                    .execute(&mut *tx)
+                    .await?;
                 sqlx::query("DELETE FROM core_plugins WHERE name = ?")
                     .bind(name)
                     .execute(&mut *tx)
@@ -1227,6 +1277,10 @@ impl PluginLoader {
                     }
                 }
                 sqlx::query("DELETE FROM core_plugin_migrations WHERE plugin = $1")
+                    .bind(name)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("DELETE FROM core_plugin_dependencies WHERE plugin = $1")
                     .bind(name)
                     .execute(&mut *tx)
                     .await?;
@@ -1250,6 +1304,10 @@ impl PluginLoader {
                     }
                 }
                 sqlx::query("DELETE FROM core_plugin_migrations WHERE plugin = ?")
+                    .bind(name)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("DELETE FROM core_plugin_dependencies WHERE plugin = ?")
                     .bind(name)
                     .execute(&mut *tx)
                     .await?;
@@ -1310,6 +1368,13 @@ impl PluginLoader {
             self.validate_hook_handlers(&descriptor)?;
             self.ensure_dependencies_installed(&descriptor.manifest)
                 .await?;
+            self.ensure_dependencies_enabled(&descriptor.manifest)
+                .await?;
+            self.replace_plugin_dependencies(
+                &descriptor.manifest.name,
+                &descriptor.manifest.depends_on,
+            )
+            .await?;
             self.register_descriptor(&descriptor)?;
         }
         Ok(())
@@ -1346,18 +1411,130 @@ impl PluginLoader {
         &self,
         manifest: &PluginManifest,
     ) -> Result<(), PluginError> {
-        let installed = self
-            .list()
-            .await?
-            .into_iter()
-            .map(|entry| entry.name)
-            .collect::<HashSet<_>>();
+        let installed = self.list().await?;
         for dependency in &manifest.depends_on {
-            if !installed.contains(dependency) {
+            if !installed.iter().any(|entry| entry.name == *dependency) {
                 return Err(PluginError::MissingDependency {
                     plugin: manifest.name.clone(),
                     dependency: dependency.clone(),
                 });
+            }
+        }
+        Ok(())
+    }
+
+    async fn ensure_dependencies_enabled(
+        &self,
+        manifest: &PluginManifest,
+    ) -> Result<(), PluginError> {
+        let installed = self.list().await?;
+        for dependency in &manifest.depends_on {
+            if !installed
+                .iter()
+                .any(|entry| entry.name == *dependency && entry.enabled)
+            {
+                return Err(PluginError::DependencyDisabled {
+                    plugin: manifest.name.clone(),
+                    dependency: dependency.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    async fn ensure_no_enabled_dependents(&self, name: &str) -> Result<(), PluginError> {
+        let sql = "SELECT p.name FROM core_plugin_dependencies d \
+                   JOIN core_plugins p ON p.name = d.plugin \
+                   WHERE d.dependency = ? AND p.enabled = TRUE ORDER BY p.name";
+        let dependents = match &self.pool {
+            DbPool::Sqlite(pool) => {
+                sqlx::query_scalar::<_, String>(sql)
+                    .bind(name)
+                    .fetch_all(pool)
+                    .await?
+            }
+            DbPool::Postgres(pool) => {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT p.name FROM core_plugin_dependencies d \
+                     JOIN core_plugins p ON p.name = d.plugin \
+                     WHERE d.dependency = $1 AND p.enabled = TRUE ORDER BY p.name",
+                )
+                .bind(name)
+                .fetch_all(pool)
+                .await?
+            }
+            DbPool::MySql(pool) => {
+                sqlx::query_scalar::<_, String>(sql)
+                    .bind(name)
+                    .fetch_all(pool)
+                    .await?
+            }
+        };
+        if !dependents.is_empty() {
+            return Err(PluginError::RequiredByEnabled {
+                plugin: name.to_string(),
+                dependents,
+            });
+        }
+        Ok(())
+    }
+
+    async fn replace_plugin_dependencies(
+        &self,
+        name: &str,
+        dependencies: &[String],
+    ) -> Result<(), PluginError> {
+        match &self.pool {
+            DbPool::Sqlite(pool) => {
+                let mut tx = pool.begin().await?;
+                sqlx::query("DELETE FROM core_plugin_dependencies WHERE plugin = ?")
+                    .bind(name)
+                    .execute(&mut *tx)
+                    .await?;
+                for dependency in dependencies {
+                    sqlx::query(
+                        "INSERT INTO core_plugin_dependencies(plugin, dependency) VALUES (?, ?)",
+                    )
+                    .bind(name)
+                    .bind(dependency)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                tx.commit().await?;
+            }
+            DbPool::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                sqlx::query("DELETE FROM core_plugin_dependencies WHERE plugin = $1")
+                    .bind(name)
+                    .execute(&mut *tx)
+                    .await?;
+                for dependency in dependencies {
+                    sqlx::query(
+                        "INSERT INTO core_plugin_dependencies(plugin, dependency) VALUES ($1, $2)",
+                    )
+                    .bind(name)
+                    .bind(dependency)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                tx.commit().await?;
+            }
+            DbPool::MySql(pool) => {
+                let mut tx = pool.begin().await?;
+                sqlx::query("DELETE FROM core_plugin_dependencies WHERE plugin = ?")
+                    .bind(name)
+                    .execute(&mut *tx)
+                    .await?;
+                for dependency in dependencies {
+                    sqlx::query(
+                        "INSERT INTO core_plugin_dependencies(plugin, dependency) VALUES (?, ?)",
+                    )
+                    .bind(name)
+                    .bind(dependency)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                tx.commit().await?;
             }
         }
         Ok(())
@@ -1497,17 +1674,18 @@ impl PluginLoader {
         name: &str,
         version: &str,
         schema_version: i64,
+        config_hash: Option<&str>,
     ) -> Result<(), PluginError> {
         let now = chrono::Utc::now().to_rfc3339();
         match &self.pool {
             DbPool::Sqlite(pool) => {
-                sqlx::query("UPDATE core_plugins SET version = ?, schema_version = ?, updated_at = ? WHERE name = ?").bind(version).bind(schema_version).bind(now).bind(name).execute(pool).await?;
+                sqlx::query("UPDATE core_plugins SET version = ?, schema_version = ?, config_hash = ?, updated_at = ? WHERE name = ?").bind(version).bind(schema_version).bind(config_hash).bind(now).bind(name).execute(pool).await?;
             }
             DbPool::Postgres(pool) => {
-                sqlx::query("UPDATE core_plugins SET version = $1, schema_version = $2, updated_at = $3 WHERE name = $4").bind(version).bind(schema_version).bind(now).bind(name).execute(pool).await?;
+                sqlx::query("UPDATE core_plugins SET version = $1, schema_version = $2, config_hash = $3, updated_at = $4 WHERE name = $5").bind(version).bind(schema_version).bind(config_hash).bind(now).bind(name).execute(pool).await?;
             }
             DbPool::MySql(pool) => {
-                sqlx::query("UPDATE core_plugins SET version = ?, schema_version = ?, updated_at = ? WHERE name = ?").bind(version).bind(schema_version).bind(now).bind(name).execute(pool).await?;
+                sqlx::query("UPDATE core_plugins SET version = ?, schema_version = ?, config_hash = ?, updated_at = ? WHERE name = ?").bind(version).bind(schema_version).bind(config_hash).bind(now).bind(name).execute(pool).await?;
             }
         }
         Ok(())

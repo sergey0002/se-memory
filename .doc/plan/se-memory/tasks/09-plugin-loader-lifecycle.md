@@ -35,5 +35,4 @@ Plugin API и mapper (10), сами плагины (11, 14, 26, 27).
 
 ```bash
 cargo test --quiet --test plugins_lifecycle
-cargo run --quiet -- install-plugin plugins/example_bad_prefix  # должен отказать
 ```
