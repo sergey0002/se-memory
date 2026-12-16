@@ -134,6 +134,12 @@ fn serve(config_path: &std::path::Path) -> i32 {
         }
     };
 
+    tracing::info!(
+        plugin = %"core",
+        driver = %pool.driver().as_str(),
+        "database ready"
+    );
+
     // Register the Ctrl-C handler before logging the startup line: tests
     // (and scripts) wait for that line and may deliver SIGINT immediately.
     let shutdown = runtime.block_on(async {

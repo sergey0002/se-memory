@@ -65,6 +65,8 @@ pub enum DbError {
         recorded: String,
         actual: String,
     },
+    #[error("invalid upsert clause: {0}")]
+    InvalidUpsert(String),
 }
 
 /// Portable syntax rules derived from the active backend.
@@ -138,9 +140,14 @@ impl Dialect {
         match self {
             Dialect::Postgres | Dialect::Sqlite => {
                 if conflict_cols.is_empty() {
-                    return Err(DbError::Config(ConfigError::InvalidDriver(
-                        "upsert conflict columns must not be empty".to_string(),
-                    )));
+                    return Err(DbError::InvalidUpsert(
+                        "conflict columns must not be empty".to_string(),
+                    ));
+                }
+                if !do_nothing && update_cols.is_empty() {
+                    return Err(DbError::InvalidUpsert(
+                        "update columns must not be empty for DO UPDATE".to_string(),
+                    ));
                 }
                 let cols = conflict_cols
                     .iter()
@@ -168,6 +175,12 @@ impl Dialect {
                 if do_nothing {
                     Ok((UpsertStyle::InsertIgnore, String::new()))
                 } else {
+                    if update_cols.is_empty() {
+                        return Err(DbError::InvalidUpsert(
+                            "update columns must not be empty for ON DUPLICATE KEY UPDATE"
+                                .to_string(),
+                        ));
+                    }
                     let sets = update_cols
                         .iter()
                         .map(|c| format!("`{c}` = VALUES(`{c}`)"))
@@ -231,6 +244,11 @@ impl DbPool {
     /// dispatcher. Used by maintenance/bootstrap code; domain queries go
     /// through typed `sqlx::query` in their owning tasks.
     pub async fn execute_raw(&self, sql: &str) -> Result<(), DbError> {
+        self.execute(sql).await
+    }
+
+    /// Thin enum-dispatch seam for parameterless statements.
+    pub async fn execute(&self, sql: &str) -> Result<(), DbError> {
         match self {
             DbPool::Sqlite(pool) => {
                 sqlx::raw_sql(sql).execute(pool).await?;
@@ -243,6 +261,16 @@ impl DbPool {
             }
         }
         Ok(())
+    }
+
+    /// Thin enum-dispatch seam for a single integer scalar (health checks,
+    /// counts). Typed domain queries live in their owning tasks.
+    pub async fn fetch(&self, sql: &str) -> Result<i64, DbError> {
+        match self {
+            DbPool::Sqlite(pool) => Ok(sqlx::query_scalar::<_, i64>(sql).fetch_one(pool).await?),
+            DbPool::Postgres(pool) => Ok(sqlx::query_scalar::<_, i64>(sql).fetch_one(pool).await?),
+            DbPool::MySql(pool) => Ok(sqlx::query_scalar::<_, i64>(sql).fetch_one(pool).await?),
+        }
     }
 }
 
@@ -396,7 +424,8 @@ pub fn validate_migration_filename(filename: &str, expected_tag: &str) -> Result
     let (Some(digits), Some(tag), Some(rest)) = (parts.next(), parts.next(), parts.next()) else {
         return Err(DbError::InvalidMigrationName(filename.to_string()));
     };
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    let expected_width = if expected_tag == "common" { 4 } else { 8 };
+    if digits.len() != expected_width || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return Err(DbError::InvalidMigrationName(filename.to_string()));
     }
     if tag != expected_tag || rest.is_empty() {
@@ -478,10 +507,10 @@ pub fn compute_pending(
 }
 
 const CREATE_MIGRATIONS_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS _sememory_migrations (\
-    name TEXT PRIMARY KEY, \
-    backend TEXT NOT NULL, \
-    checksum TEXT NOT NULL, \
-    applied_at TEXT NOT NULL\
+    name VARCHAR(255) PRIMARY KEY, \
+    backend VARCHAR(64) NOT NULL, \
+    checksum VARCHAR(64) NOT NULL, \
+    applied_at VARCHAR(64) NOT NULL\
 )";
 
 /// Apply all pending migrations of both phases (common, then backend) to
@@ -725,13 +754,16 @@ mod tests {
     fn upsert_requires_conflict_columns_for_on_conflict_dialects() {
         for dialect in [Dialect::Sqlite, Dialect::Postgres] {
             let err = dialect.upsert_clause(&[], &["x"], false).unwrap_err();
-            assert!(matches!(
-                err,
-                DbError::Config(ConfigError::InvalidDriver(_))
-            ));
+            assert!(matches!(err, DbError::InvalidUpsert(_)));
+            let err = dialect.upsert_clause(&["id"], &[], false).unwrap_err();
+            assert!(matches!(err, DbError::InvalidUpsert(_)));
         }
         // MySQL ignores conflict columns entirely.
         assert!(Dialect::MySql.upsert_clause(&[], &["x"], false).is_ok());
+        assert!(matches!(
+            Dialect::MySql.upsert_clause(&["id"], &[], false),
+            Err(DbError::InvalidUpsert(_))
+        ));
     }
 
     #[test]
@@ -759,7 +791,9 @@ mod tests {
     fn migration_filename_validation_accepts_both_shapes() {
         assert!(validate_migration_filename("0001_common_init.sql", "common").is_ok());
         assert!(validate_migration_filename("00000001_sqlite_fts.sql", "sqlite").is_ok());
-        assert!(validate_migration_filename("12_postgres_extra_layer.sql", "postgres").is_ok());
+        assert!(
+            validate_migration_filename("00000001_postgres_extra_layer.sql", "postgres").is_ok()
+        );
     }
 
     #[test]
@@ -772,6 +806,10 @@ mod tests {
             "0001_sqlite_init.sql",
             "0001_common_.sql",
             "0001__init.sql",
+            "00001_common_short_width.sql",
+            "001_common_short_width.sql",
+            "0000001_postgres_short_width.sql",
+            "0001_postgres_short_width_for_backend.sql",
         ] {
             assert!(
                 matches!(
@@ -905,6 +943,22 @@ mod tests {
         let DbPool::Sqlite(sqlite) = &pool else {
             panic!("expected sqlite pool");
         };
+        // Hold two connections simultaneously to prove the per-connection
+        // after_connect hook runs for every pooled connection (audit A7).
+        let mut c1 = sqlite.acquire().await.unwrap();
+        let mut c2 = sqlite.acquire().await.unwrap();
+        let fk1: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(&mut *c1)
+            .await
+            .unwrap();
+        let fk2: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(&mut *c2)
+            .await
+            .unwrap();
+        assert_eq!(fk1, 1);
+        assert_eq!(fk2, 1);
+        drop(c1);
+        drop(c2);
         let fk: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
             .fetch_one(sqlite)
             .await
@@ -1225,7 +1279,67 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(v, 7);
+        let count = pool.fetch("SELECT COUNT(*) FROM raw_t").await.unwrap();
+        assert_eq!(count, 1);
         pool.close().await;
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn connect_reports_create_dir_error_when_parent_is_a_file() {
+        let dir = test_dir("create-dir-error");
+        let file = dir.join("not_a_dir");
+        std::fs::write(&file, b"x").unwrap();
+        let db_path = file.join("db.sqlite");
+        let cfg = sqlite_config(db_path.to_str().unwrap());
+        let err = connect_with_env(&cfg, &|_| None).await.unwrap_err();
+        assert!(matches!(err, DbError::CreateDir { .. }));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_migration_files_skips_non_utf8_filenames() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = test_dir("nonutf8-name");
+        let common = dir.join("common");
+        std::fs::create_dir_all(&common).unwrap();
+        let bad = std::ffi::OsString::from_vec(vec![0xff, b'.', b's', b'q', b'l']);
+        std::fs::write(common.join(bad), "SELECT 1;").unwrap();
+        std::fs::write(common.join("0001_common_ok.sql"), "SELECT 1;").unwrap();
+        let files = load_migration_files(&common, "common").unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "0001_common_ok.sql");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn require_db_url_rejects_sqlite_none_branch() {
+        let cfg = AppConfig::default();
+        let err = require_db_url(&cfg, &|_| None).unwrap_err();
+        assert!(matches!(err, DbError::Config(ConfigError::MissingEnv(_))));
+    }
+
+    #[tokio::test]
+    async fn connect_postgres_with_invalid_url_reports_sqlx_error() {
+        let mut cfg = AppConfig::default();
+        cfg.db.driver = "postgres".to_string();
+        let err = connect_with_env(&cfg, &|_| Some("not-a-valid-url".to_string()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DbError::Sqlx(_)), "got {err:?}");
+        // URL value must never leak into the error message.
+        assert!(!err.to_string().contains("not-a-valid-url"));
+    }
+
+    #[tokio::test]
+    async fn connect_mysql_with_invalid_url_reports_sqlx_error() {
+        let mut cfg = AppConfig::default();
+        cfg.db.driver = "mysql".to_string();
+        let err = connect_with_env(&cfg, &|_| Some("not-a-valid-url".to_string()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DbError::Sqlx(_)), "got {err:?}");
+        assert!(!err.to_string().contains("not-a-valid-url"));
     }
 }

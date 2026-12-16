@@ -6,7 +6,7 @@
 //! The URLs must point at a database dedicated to tests: the smoke creates
 //! a uniquely named table, records its migration row, then drops both.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use se_memory_core::config::{AppConfig, DbUrlConfig};
 use se_memory_core::db::{self, SqlDriver};
@@ -24,6 +24,10 @@ async fn smoke(backend_tag: &str, driver: &str, env_var: &str) {
         eprintln!("skip {backend_tag} integration smoke: {env_var} is not set");
         return;
     };
+    if url.trim().is_empty() {
+        eprintln!("skip {backend_tag} integration smoke: {env_var} is empty");
+        return;
+    }
     let id = new_ulid().to_lowercase();
     let dir = test_dir(backend_tag);
     let migrations = dir.join("migrations");
@@ -32,7 +36,15 @@ async fn smoke(backend_tag: &str, driver: &str, env_var: &str) {
     let migration_name = format!("0001_common_{id}.sql");
     std::fs::write(
         migrations.join("common").join(&migration_name),
-        format!("CREATE TABLE t_{id} (id TEXT PRIMARY KEY);"),
+        format!("CREATE TABLE t_{id} (id VARCHAR(255) PRIMARY KEY);"),
+    )
+    .unwrap();
+    // Phase 2: per-backend migration must also apply from scratch.
+    let backend_migration = format!("00000001_{backend_tag}_{id}.sql");
+    let t2 = format!("t2_{id}");
+    std::fs::write(
+        migrations.join(backend_tag).join(&backend_migration),
+        format!("CREATE TABLE {t2} (id VARCHAR(255) PRIMARY KEY);"),
     )
     .unwrap();
 
@@ -73,23 +85,36 @@ async fn smoke(backend_tag: &str, driver: &str, env_var: &str) {
         "migration must be idempotent on {backend_tag}"
     );
 
-    pool.execute_raw(&format!(
-        "INSERT INTO t_{id} (id) VALUES ('ok'); UPDATE t_{id} SET id = 'ok2' WHERE id = 'ok';"
+    pool.execute(&format!(
+        "INSERT INTO t_{id} (id) VALUES ('ok'); UPDATE t_{id} SET id = 'ok2' WHERE id = 'ok'; INSERT INTO {t2} (id) VALUES ('x');"
     ))
     .await
     .unwrap_or_else(|e| panic!("{backend_tag} raw execute failed: {e}"));
+    let count = pool
+        .fetch(&format!("SELECT COUNT(*) FROM {t2}"))
+        .await
+        .unwrap();
+    assert_eq!(
+        count, 1,
+        "{backend_tag} per-backend table must receive rows"
+    );
 
-    cleanup(&pool, &migrations, &migration_name, &id).await;
+    cleanup(&pool, &migration_name, &backend_migration, &id, &t2).await;
     pool.close().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-async fn cleanup(pool: &db::DbPool, migrations: &Path, migration_name: &str, id: &str) {
-    let _ = migrations;
-    // Best-effort cleanup of the shared test database.
+async fn cleanup(
+    pool: &db::DbPool,
+    common_migration: &str,
+    backend_migration: &str,
+    id: &str,
+    t2: &str,
+) {
+    // Best-effort cleanup of the dedicated test database.
     let _ = pool
-        .execute_raw(&format!(
-            "DELETE FROM _sememory_migrations WHERE name = '{migration_name}'; DROP TABLE t_{id};"
+        .execute(&format!(
+            "DELETE FROM _sememory_migrations WHERE name IN ('{common_migration}', '{backend_migration}'); DROP TABLE t_{id}; DROP TABLE {t2};"
         ))
         .await;
 }
