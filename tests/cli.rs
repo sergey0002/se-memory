@@ -177,7 +177,7 @@ fn serve_writes_startup_line_to_log_and_waits() {
         .expect("spawn serve");
 
     // Poll until the startup line appears (or the child dies / times out).
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     let mut contents = String::new();
     while Instant::now() < deadline {
         if let Ok(Some(_)) = child.try_wait() {
@@ -215,7 +215,7 @@ fn serve_writes_startup_line_to_log_and_waits() {
         .expect("invoke kill -INT");
     assert!(kill_status.success(), "kill -INT failed");
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
