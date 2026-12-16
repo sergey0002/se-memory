@@ -90,5 +90,6 @@ PG/MySQL smoke
 постоянной БД (уникальные идентификаторы/checksum в cleanup).
 
 Не реализованы: MCP инструменты и read API поверх этих примитивов (задача 15),
-Plugin API/mapper и исполнение декларативных plugins (задачи 10+; lifecycle
+Plugin API/mapper реализован в задаче 10 ([plugin-api.md](plugin-api.md));
+исполнение декларативных plugins (задачи 13+; lifecycle
 loader реализован в задаче 09, см. [plugins.md](plugins.md)).

@@ -115,15 +115,15 @@ warnings`, тесты workspace на SQLite; job `test-db` — матрица
 
 ## Тесты
 
-`cargo test --workspace`: **207** тестов — 140 unit в `core` и 67
+`cargo test --workspace`: **236** тестов — 151 unit в `core` и 74
 интеграционных: 11 CLI (`tests/cli.rs`), 2 env-gated DB migration smoke
 (`core/tests/db_integration.rs`), 8 CS-ingest (`core/tests/cs_ingest.rs`),
 17 hooks (`core/tests/hooks.rs`), 4 HS-shim (`core/tests/hs_shim.rs`),
 4 ingest (`core/tests/ingest.rs`), 1 cross-process
-(`core/tests/logging_init.rs`), 17 plugin lifecycle
-(`core/tests/plugins_lifecycle.rs`), 3 schema/repository
+(`core/tests/logging_init.rs`), 11 plugin mapper (`core/tests/plugin_mapper.rs`),
+24 plugin lifecycle (`core/tests/plugins_lifecycle.rs`), 3 schema/repository
 (`core/tests/schema.rs`). Doc-тестов нет.
-`cargo test --workspace --no-default-features`: **206** (139 unit + 67; без `ai`/`mcp`
+`cargo test --workspace --no-default-features`: **235** (150 unit + 74; без `ai`/`mcp`
 на один cfg-тест меньше в `bootstrap::compiled_modules`).
 
 - `db.rs` unit: диалекты (placeholder/upsert/FTS/skip-locked), кламп пула,
@@ -187,7 +187,7 @@ FTS5/tsvector/FULLTEXT per backend, `Repository` и `SearchProvider` в
 - Полная нормализация Matrix через ruma — не выбрана; реализован subset на
   `serde_json`, детали и ограничения — [ingest.md](ingest.md).
 - MCP API/tools поверх read/search primitives — задача 15.
-- Backfill API — задача 21, Plugin API/mapper — задача 10, MCP API/tools —
+- Backfill API — задача 21, Plugin API/mapper — задача 10 ([plugin-api.md](plugin-api.md)), MCP API/tools —
   задачи 15–16; plugin lifecycle loader реализован в задаче 09.
 - `sqlite-vec` per-connection регистрация — место в `after_connect` готово
   (шов), сама регистрация — задача 23.

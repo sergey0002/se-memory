@@ -244,7 +244,9 @@ fn serve_writes_startup_line_to_log_and_waits() {
         }
         if let Ok(text) = std::fs::read_to_string(&log) {
             contents = text;
-            if contents.contains("starting") {
+            // Wait for the complete startup line (partial reads can observe
+            // the message before its trailing structured fields).
+            if contents.contains("starting") && contents.contains("plugin=core") {
                 break;
             }
         }
