@@ -70,7 +70,9 @@ Builtin-плагины по аудиту A1 будут жить модулями
 `ai` (enabled, base_url, `api_key_env`, model, queue, cache), `modules`
 (kv/vectorizer/semantic/graph/media/graph_backend), `hooks`
 (pre_commit_timeout_ms, default_on_error), `backfill` (cron, batch_pause_ms),
-`logging` (file, level, rotate_mb, keep_files), `plugins_dir`, `connectors_dir`.
+`logging` (file, level, rotate_mb, keep_files), `plugins_dir`, `connectors_dir`,
+`files_dir` (local media CAS root, default `data/files`; see
+[hs-shim.md](hs-shim.md)).
 
 - **Секреты в файле не живут**: поля `*_env` хранят только *имена* переменных
   окружения; значения резолвятся lookup-closure (`config::env_lookup` в проде,
@@ -149,7 +151,7 @@ Builtin-плагины по аудиту A1 будут жить модулями
 
 | Подкоманда | Поведение сейчас |
 |---|---|
-| `serve [--config <path>]` (дефолт `config.yaml`) | Читает YAML, bootstrap валидирует конфиг, ставит лог, подключает/мигрирует БД, сканирует `connectors_dir`, поднимает Matrix CS router на `bind:appservice_port`, обслуживает запросы до Ctrl-C и выполняет graceful shutdown. Startup-ошибки — stderr и код 1. |
+| `serve [--config <path>]` (дефолт `config.yaml`) | Читает YAML, bootstrap валидирует конфиг, ставит лог, подключает/мигрирует БД, сканирует `connectors_dir`, поднимает объединённый Matrix CS/HS-shim router на `bind:appservice_port`, CAS root берёт из `files_dir`; обслуживает запросы до Ctrl-C и выполняет graceful shutdown. Startup-ошибки — stderr и код 1. |
 | `install-plugin <path>` | Заглушка: `<path>: not implemented`, код 2 (реализация — задача 09). |
 | `backfill` | Заглушка: `not implemented`, код 2 (задача 21). |
 | `import` | Заглушка: `not implemented`, код 2 (задача 22). |

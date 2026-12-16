@@ -51,7 +51,9 @@ FK объявлены табличными `FOREIGN KEY (...)` (26 ограни�
 
 - `Repository`: upsert source/chat/participant/appservice; lookup appservice по
   hash as_token; атомарная вставка event + message projection; вставка
-  file/attachment и `core_send_txns`; `get_chat`, `get_message`, `list_messages`.
+  file/attachment и `core_send_txns`; `get_chat`, `get_message`, `list_messages`,
+  source-scoped `list_chats_by_source`, participant lookup и MXC→CAS mapping
+  (`upsert_media_map`, `get_media_file`, задача 06).
 - Единый пакетный Matrix ingest и его event→message projection реализованы в
   [`ingest.md`](ingest.md); schema/repository остаются базовым SQL/read-side
   слоем.

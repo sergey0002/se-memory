@@ -46,3 +46,4 @@ logging:
 
 plugins_dir: plugins
 connectors_dir: matrix_connectors
+files_dir: data/files
