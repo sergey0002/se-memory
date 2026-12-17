@@ -182,7 +182,9 @@ plugins_lifecycle --test demo_plugin --test mcp_plugin_tools --test mcp_projects
 
 ## Не реализовано в задаче 18
 
-Tailer/JSONL-ingest и протокол сжатия (19), session-tools/recall/notes/
-checkpoints/leases API и сборка `session_state.brief_md` (20), Matrix
+Tailer/JSONL-ingest и протокол сжатия (19) реализованы отдельно — см.
+[tailer.md](tailer.md) (включая `SessionRegistry::find_session_by_external_any`
+для резолва внешнего id в протоколе). Session-tools/recall/notes/checkpoints/
+leases API и полная сборка `session_state.brief_md` (20), Matrix
 thread-fallback при отсутствии точного thread-binding (резолв точный:
 `room_id` + `thread_root_event_id` или `IS NULL`).

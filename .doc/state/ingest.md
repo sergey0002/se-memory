@@ -18,6 +18,12 @@
   Matrix SDK и сохраняет неизвестные поля/типы без потерь. Обязательные поля
   валидируются; для import создаётся стабильный
   `import:{source_id}:{external_id}`.
+- Задача 19: `metadata()` дополнительно поднимает ключи `content.transcript`
+  (tailer-события `m.room.message` с `content.transcript`) на верхний уровень
+  `messages.metadata` — `role`/`kind`/`harness`/`files`/`session_id` и т.д.;
+  обычные Matrix-события без `transcript` сохраняют прежний вид
+  `{content,mxc}`. `normalized_body`/`token_count`/`salience` ingest-TX не
+  заполняет — это отдельный post-commit шаг tailer’а (см. [tailer.md](tailer.md)).
 - `sender` в Matrix envelope опционален (валидация обязательности не вводилась):
   при отсутствии `events.sender_id`/`messages.sender_id` получают `NULL`, реакции
   без `sender` не создаются; для `m.room.member` субъект по-прежнему берётся из

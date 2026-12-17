@@ -39,6 +39,8 @@ pub enum ConfigError {
     InvalidLogLevel(String),
     /// An `ai.*` field has an invalid value.
     InvalidAi(String),
+    /// A `tailer.*` field has an invalid value.
+    InvalidTailer(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -77,6 +79,9 @@ impl fmt::Display for ConfigError {
                 "invalid config: logging.level \"{level}\" is not a valid log level"
             ),
             ConfigError::InvalidAi(message) => {
+                write!(f, "invalid config: {message}")
+            }
+            ConfigError::InvalidTailer(message) => {
                 write!(f, "invalid config: {message}")
             }
         }
@@ -118,6 +123,7 @@ impl PartialEq for ConfigError {
             (ConfigError::MissingEnv(a), ConfigError::MissingEnv(b)) => a == b,
             (ConfigError::InvalidLogLevel(a), ConfigError::InvalidLogLevel(b)) => a == b,
             (ConfigError::InvalidAi(a), ConfigError::InvalidAi(b)) => a == b,
+            (ConfigError::InvalidTailer(a), ConfigError::InvalidTailer(b)) => a == b,
             _ => false,
         }
     }
@@ -160,6 +166,7 @@ pub struct AppConfig {
     pub modules: ModulesConfig,
     pub hooks: HooksConfig,
     pub backfill: BackfillConfig,
+    pub tailer: TailerConfig,
     pub logging: LoggingConfig,
     pub plugins_dir: String,
     /// Builtin plugins explicitly enabled by runtime configuration. A name
@@ -179,6 +186,7 @@ impl Default for AppConfig {
             modules: ModulesConfig::default(),
             hooks: HooksConfig::default(),
             backfill: BackfillConfig::default(),
+            tailer: TailerConfig::default(),
             logging: LoggingConfig::default(),
             plugins_dir: "plugins".to_string(),
             builtin_plugins: Vec::new(),
@@ -562,6 +570,64 @@ impl Default for BackfillConfig {
     }
 }
 
+/// JSONL transcript tailer settings (task 19). Paths support a leading `~/`
+/// expanded against `HOME` at runtime; missing directories are treated as
+/// empty and never fail startup.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct TailerConfig {
+    pub enabled: bool,
+    /// Polling interval (portable polling watcher; no `notify` dependency).
+    pub poll_interval_ms: u64,
+    /// Root of Claude Code project transcripts (`<root>/<project>/**/*.jsonl`).
+    pub claude_projects_dir: String,
+    /// Root of Codex rollout transcripts (`<root>/YYYY/MM/DD/rollout-*.jsonl`).
+    pub codex_sessions_dir: String,
+    /// Tool-noise normalization budgets (task 19 §5.6 policy).
+    pub normalization: NormalizationConfig,
+    /// Safety limit for a single JSONL line (larger lines are logged/skipped).
+    pub max_line_bytes: usize,
+}
+
+impl Default for TailerConfig {
+    fn default() -> Self {
+        TailerConfig {
+            // Disabled by default so minimal/test configs never scan the
+            // user's real transcript directories; root config.yaml enables it.
+            enabled: false,
+            poll_interval_ms: 1000,
+            claude_projects_dir: "~/.claude/projects".to_string(),
+            codex_sessions_dir: "~/.codex/sessions".to_string(),
+            normalization: NormalizationConfig::default(),
+            max_line_bytes: 16 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct NormalizationConfig {
+    /// Maximum characters kept for a generic file/tool dump in `normalized_body`.
+    pub dump_budget_chars: usize,
+    /// Maximum characters kept for a test log (errors + tail) in `normalized_body`.
+    pub test_log_budget_chars: usize,
+    /// Maximum characters kept for `tool_use` arguments summary.
+    pub tool_args_budget_chars: usize,
+    /// Minimum output length eligible for repeated-output dedup.
+    pub repeated_min_chars: usize,
+}
+
+impl Default for NormalizationConfig {
+    fn default() -> Self {
+        NormalizationConfig {
+            dump_budget_chars: 4096,
+            test_log_budget_chars: 3000,
+            tool_args_budget_chars: 500,
+            repeated_min_chars: 1024,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct LoggingConfig {
@@ -660,6 +726,7 @@ impl AppConfig {
             .parse::<IpAddr>()
             .map_err(|_| ConfigError::InvalidBind(self.server.bind.clone()))?;
         self.validate_ai()?;
+        self.validate_tailer()?;
         Ok((driver, bind))
     }
 
@@ -725,6 +792,42 @@ impl AppConfig {
         if self.ai.queue.batch.max_messages == 0 {
             return Err(ConfigError::InvalidAi(
                 "ai.queue.batch.max_messages must be greater than zero".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_tailer(&self) -> Result<(), ConfigError> {
+        let tailer = &self.tailer;
+        if tailer.poll_interval_ms == 0 {
+            return Err(ConfigError::InvalidTailer(
+                "tailer.poll_interval_ms must be greater than zero".to_string(),
+            ));
+        }
+        if tailer.max_line_bytes == 0 {
+            return Err(ConfigError::InvalidTailer(
+                "tailer.max_line_bytes must be greater than zero".to_string(),
+            ));
+        }
+        let norm = &tailer.normalization;
+        if norm.dump_budget_chars == 0 {
+            return Err(ConfigError::InvalidTailer(
+                "tailer.normalization.dump_budget_chars must be greater than zero".to_string(),
+            ));
+        }
+        if norm.test_log_budget_chars == 0 {
+            return Err(ConfigError::InvalidTailer(
+                "tailer.normalization.test_log_budget_chars must be greater than zero".to_string(),
+            ));
+        }
+        if norm.tool_args_budget_chars == 0 {
+            return Err(ConfigError::InvalidTailer(
+                "tailer.normalization.tool_args_budget_chars must be greater than zero".to_string(),
+            ));
+        }
+        if norm.repeated_min_chars == 0 {
+            return Err(ConfigError::InvalidTailer(
+                "tailer.normalization.repeated_min_chars must be greater than zero".to_string(),
             ));
         }
         Ok(())

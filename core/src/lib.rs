@@ -31,8 +31,13 @@ pub mod plugin_tools;
 pub mod plugins;
 pub mod projects;
 pub mod repo;
+pub mod session_protocol;
 pub mod sessions;
 pub mod sink;
+pub mod tailer;
+pub mod tokens;
+pub mod tool_noise;
+pub mod transcript;
 
 #[cfg(feature = "ai")]
 pub use ai::{
@@ -53,6 +58,18 @@ pub use hooks::{HookEngine, HookEvent, HookPhase, HookRegistration, InternalHand
 pub use ingest::{HookDispatcher, Ingestor, NoopHookDispatcher, NormalizedEvent};
 pub use repo::{
     Hit, MessageFilters, Repository, SearchFilters, SearchMatch, SearchOutcome, SearchProvider,
+};
+
+pub use session_protocol::{
+    CompactionInput, ProtocolError, create_pre_compact_checkpoint, list_compactions,
+    post_compact_context_json, rebuild_session_state, record_compaction,
+};
+pub use tailer::{FileCursor, ScanReport, Tailer, TailerError};
+pub use tokens::{HeuristicTokenEstimator, TokenEstimator, salience_for};
+pub use tool_noise::{NormalizedBody, normalize_message};
+pub use transcript::{
+    CompactionRecord, HARNESS_CLAUDE_CODE, HARNESS_CODEX, ParsedItem, TranscriptMessage,
+    TranscriptParseError, TranscriptParser, deterministic_event_id,
 };
 
 /// Thin process entry point used by the root binary's `main`: collect

@@ -420,6 +420,22 @@ pub async fn get_message(pool: &DbPool, event_id: &str) -> Result<Option<Message
     Ok(row.map(message_from_row))
 }
 
+/// Return the searchable projection body for an event: `normalized_body`
+/// when present, otherwise `text_body` (task 19 tool-noise policy).
+pub async fn get_message_search_body(
+    pool: &DbPool,
+    event_id: &str,
+) -> Result<Option<String>, RepoError> {
+    let d = pool.dialect();
+    let sql = format!(
+        "SELECT COALESCE(NULLIF(normalized_body, ''), text_body) FROM messages WHERE event_id = {}",
+        p(d, 1)
+    );
+    let row: Option<(Option<String>,)> =
+        fetch_optional_row!(pool, &sql, (Option<String>,), [event_id]);
+    Ok(row.and_then(|row| row.0))
+}
+
 pub async fn attachments_for_event(
     pool: &DbPool,
     event_id: &str,

@@ -23,6 +23,12 @@ backend-фазы, с checksum-контролем в `_sememory_migrations`:
 - `postgres/00000001_postgres_messages_fts.sql` — generated `tsvector`
   (`russian` + `english`) и GIN.
 - `mysql/00000001_mysql_messages_fts.sql` — FULLTEXT индекс по `text_body`.
+- `sqlite/postgres/mysql/00000002_*_messages_fts_normalized.sql` (задача 19) —
+  FTS/tsvector/FULLTEXT переведены на `COALESCE(NULLIF(normalized_body,''), text_body)`
+  (SQLite FTS5 пересоздан с колонкой `normalized_body` и триггерами; Postgres
+  generated `text_search` пересоздан; MySQL добавлен FULLTEXT по
+  `normalized_body`). Итого на чистой SQLite применяется 7 миграций (5 common +
+  2 sqlite); `core/tests/schema.rs` обновлён. Подробности — [tailer.md](tailer.md).
 - `common/0002_common_plugin_dependencies.sql` — зависимости плагинов (задача 09).
 - `common/0003_common_ai_queue_queue_fields.sql` (задача 13) — `ALTER TABLE
   core_ai_tasks ADD COLUMN` для `updated_at`, `claimed_at`, `claim_token`,
@@ -90,7 +96,9 @@ FK объявлены табличными `FOREIGN KEY (...)` (26 ограни�
 - `SearchProvider` реализован для `DbPool`: SQLite FTS5/BM25, PostgreSQL
   `plainto_tsquery`/`ts_rank`, MySQL FULLTEXT. При ошибке FTS или пустом
   результате FTS-запроса используется медленный параметризованный LIKE
-  fallback.
+  fallback. С задачи 19 и FTS, и LIKE-fallback ищут по
+  `COALESCE(NULLIF(normalized_body,''), text_body)` (нормализованная проекция
+  сессионных сообщений; `search_messages` строит сниппет по ней же).
 - `Hit` включает `event_id`, `score` и `snippet`. Сниппет строится в приложении из
   `text_body`, с контекстом до 120 символов вокруг первого найденного токена запроса
   (токены очищаются от кавычек/FTS-пунктуации; FTS5-запрос оборачивает каждый токен

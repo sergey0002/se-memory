@@ -698,11 +698,21 @@ fn reply_and_thread(event: &NormalizedEvent) -> (Option<String>, Option<String>)
 }
 
 fn metadata(event: &NormalizedEvent, mxc: Option<&str>) -> String {
-    serde_json::to_string(&json!({
+    let mut value = json!({
         "content": event.content,
         "mxc": mxc,
-    }))
-    .expect("serde_json::Value serialization is infallible")
+    });
+    // Transcript tailer events carry role/kind/session metadata under
+    // `content.transcript`; flatten those keys to top-level `messages.metadata`
+    // (`metadata.role = user|assistant|tool`, no separate role column).
+    if let Some(transcript) = event.content.get("transcript").and_then(Value::as_object)
+        && let Some(meta) = value.as_object_mut()
+    {
+        for (key, entry) in transcript {
+            meta.insert(key.clone(), entry.clone());
+        }
+    }
+    serde_json::to_string(&value).expect("serde_json::Value serialization is infallible")
 }
 
 fn redacts(event: &NormalizedEvent) -> Option<&str> {

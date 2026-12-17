@@ -514,7 +514,11 @@ pub async fn search_messages(
         if message.is_deleted {
             continue;
         }
-        let text = message.text_body.as_deref().unwrap_or("");
+        let search_body = store::get_message_search_body(pool, &message.event_id).await?;
+        let text = search_body
+            .as_deref()
+            .or(message.text_body.as_deref())
+            .unwrap_or("");
         hits.push(json!({
             "id": message.event_id,
             "chat": message.chat_id,
