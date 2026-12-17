@@ -31,8 +31,17 @@ mcp = ["dep:rmcp"]
 # provider) for HTTPS Jira Cloud/Server-DC endpoints. `--no-default-features`
 # pulls neither jira, reqwest nor rustls; AI-only builds keep plain HTTP.
 jira = ["dep:reqwest", "reqwest/rustls-no-provider", "dep:rustls"]
-kv = []
-vectorizer = []
+# Task 23: optional embedded KV (redb chosen after benchmark; see
+# .doc/plan/se-memory/tasks/23-kv-vectorizer-modules.md).
+kv = ["dep:redb"]
+# Task 23: vectorizer. `vectorizer` is the default SQLite+PostgreSQL build
+# (sqlite-vec + pgvector SQL only); Qdrant is a separate heavy sub-feature so
+# it is never pulled into the default/vectorizer compile graph.
+vectorizer = ["vectorizer-base", "vectorizer-sqlite", "vectorizer-pg"]
+vectorizer-base = ["dep:reqwest"]
+vectorizer-sqlite = ["vectorizer-base", "dep:sqlite-vec", "dep:libsqlite3-sys"]
+vectorizer-pg = ["vectorizer-base"]
+vectorizer-qdrant = ["vectorizer-base", "dep:qdrant-client"]
 semantic = ["vectorizer"]
 graph = []
 # Media module (task 25): thumbnails + content metadata. Optional dependencies
@@ -58,6 +67,16 @@ image = { version = "0.25.10", optional = true, default-features = false, featur
 ] }
 kamadak-exif = { version = "0.6.2", optional = true }
 jsonschema = { version = "0.29", default-features = false }
+# Task 23: optional embedded KV backend (chosen by benchmark, see state).
+redb = { version = "5.0.1", optional = true }
+# Task 23: optional SQLite vector index (sqlite-vec C extension) and the FFI
+# handle to the same bundled SQLite that sqlx-sqlite links (audit A7).
+sqlite-vec = { version = "0.1.9", optional = true }
+libsqlite3-sys = { version = "0.30.1", optional = true, default-features = false }
+# Task 23: optional external Qdrant backend, only under `vectorizer-qdrant`.
+qdrant-client = { version = "1.20.0", optional = true, default-features = false, features = [
+    "serde",
+] }
 regex = "1"
 # Task 12: OpenAI-compatible HTTP client, enabled only with the `ai` feature.
 # TLS is intentionally not pulled in; the endpoint is local (§11.1) and
@@ -97,4 +116,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "regist
 ulid = "3"
 
 [dev-dependencies]
+# Task 23: benchmark candidate `sled` is dev-only (never in runtime/default
+# builds); `redb` is the optional runtime `kv` dependency.
+sled = "0.34.7"
 tower = { version = "0.5", features = ["util"] }
+
+[[example]]
+name = "kv_bench"
+path = "examples/kv_bench.rs"
+required-features = ["kv"]

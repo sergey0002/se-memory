@@ -1,0 +1,10 @@
+# Task 23 KV benchmark raw output (stdout of examples/kv_bench.rs, --release)
+# command: cargo run --release --offline --locked -p se-memory-core --features kv --example kv_bench
+# scenario: AI cache/dedup, 3 runs, redb 5.0.1 vs sled 0.34.7, captured 2026-12-17 UTC
+date=2026-12-17 scenario=ai_cache_dedup N_puts=5000 N_reads=20000 value_bytes=256 durable_flush_per_put=true runs=3
+run=1 redb 5.0.1 write_ops_s=262.1 read_ops_s=685498.3 disk_bytes=3297280 persisted_after_reopen=true
+run=1 sled 0.34.7 write_ops_s=6547.7 read_ops_s=816079.6 disk_bytes=3613038 persisted_after_reopen=true
+run=2 redb 5.0.1 write_ops_s=268.0 read_ops_s=796743.3 disk_bytes=3297280 persisted_after_reopen=true
+run=2 sled 0.34.7 write_ops_s=6677.4 read_ops_s=928917.9 disk_bytes=3609245 persisted_after_reopen=true
+run=3 redb 5.0.1 write_ops_s=263.1 read_ops_s=628483.8 disk_bytes=3297280 persisted_after_reopen=true
+run=3 sled 0.34.7 write_ops_s=6883.5 read_ops_s=978431.0 disk_bytes=3620777 persisted_after_reopen=true

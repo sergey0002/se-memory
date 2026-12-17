@@ -32,6 +32,25 @@ ai:
     batch: {max_messages: 50, max_window_seconds: 30}
   cache: {enabled: true, ttl_days: 30}
 
+# Task 23: optional embedded KV (module enabled by modules.kv, compiled by --features kv).
+kv:
+  backend: redb                     # redb (selected by benchmark; see .doc/state/kv-vectorizer.md)
+  path: data/kv.redb
+
+# Task 23: optional vectorizer. Embeddings reuse ai.base_url + ai.api_key_env;
+# backend auto = sqlite-vec on SQLite, pgvector on PostgreSQL (qdrant requires
+# vectorizer.backend=qdrant + vectorizer-qdrant feature).
+vectorizer:
+  backend: auto                     # auto | sqlite-vec | pgvector | qdrant
+  embedding_model: text-embedding-3-small
+  request_timeout_s: 30
+  batch_size: 32
+  poll_interval_ms: 1000
+  max_text_chars: 8000              # longer texts truncated on char boundary
+  cache_ttl_days: 30                # embedding cache purge TTL (0 = disabled)
+  # qdrant_url: http://127.0.0.1:6334
+  qdrant_collection: se_memory_messages
+
 modules:
   mcp: true
   kv: false

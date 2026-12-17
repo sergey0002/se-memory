@@ -1,6 +1,6 @@
 # Foundation: workspace, конфиг, лог, CLI, bootstrap (задача 01, M0)
 
-**Обновлено:** задача 01 (M0, скелет репозитория); сведения о SQL-слое актуализированы после задачи 02, см. [storage.md](storage.md); задачи 09–11, 13–16 (плагины, AI-очередь/ai_summarizer, MCP core/plugin tools), 18 (сессионный слой/bindings), 19 (JSONL-tailer/протокол сжатия), 21 и 26 (Jira-плагин + polling driver) отражены ниже.
+**Обновлено:** задача 01 (M0, скелет репозитория); сведения о SQL-слое актуализированы после задачи 02, см. [storage.md](storage.md); задачи 09–11, 13–16 (плагины, AI-очередь/ai_summarizer, MCP core/plugin tools), 18 (сессионный слой/bindings), 19 (JSONL-tailer/протокол сжатия), 21, 23 (модули kv/vectorizer) и 26 (Jira-плагин + polling driver) отражены ниже.
 Фактическое состояние кода; планы — в `.doc/plan/`, здесь только реализованное
 и явно помеченное нереализованное.
 
@@ -83,13 +83,24 @@ Builtin-плагины по аудиту A1 будут жить модулями
   тесты `core/tests/ai_summarizer.rs` под `#![cfg(feature = "ai")]`); при
   выключенной фиче модули и зависимость не компилируются (см. [ai.md](ai.md)).
 - `mcp` гейтит `rmcp` и `core/src/mcp/` (задача 15): CLI `mcp`, HTTP MCP в
-  `serve`. Остальные бэкенд-крейты (redb и т.д.) подключают их владельцы-задачи (23 и др.).
+  `serve`.
+- `kv` (задача 23) включает `dep:redb` и `core/src/kv.rs`; `vectorizer`
+  включает `vectorizer-base` (`reqwest`) + `vectorizer-sqlite`
+  (`sqlite-vec` + `libsqlite3-sys`) + `vectorizer-pg` (SQL pgvector);
+  `vectorizer-qdrant` — отдельная sub-feature с `qdrant-client`. При
+  выключенных фичах `redb`/`sqlite-vec`/`qdrant-client` в `cargo tree` нет;
+  регистрация sqlite-vec в `db::connect_sqlite` и воркер/hook в `serve`
+  также под `cfg`. `sled` добавлен только как dev-dependency для
+  воспроизводимого `core/examples/kv_bench.rs` (`required-features=["kv"]`).
+  При включённом `jira` (`reqwest/rustls-no-provider`) ring-провайдер rustls
+  устанавливается перед созданием reqwest-клиента в ai, jira и vectorizer.
+  Подробности — [kv-vectorizer.md](kv-vectorizer.md).
 
 ## Конфиг (`config.yaml`, §17)
 
 Секции: `server` (bind, `server_name` — default `localhost`, три порта, `mcp_bearer_env`), `db` (`driver`,
 `sqlite{path,wal,pool}`, `postgres{url_env,pool}`, `mysql{url_env,pool}`),
-`ai` (enabled, base_url, `api_key_env`, model, `request_timeout_s`, `json_mode`, queue, cache; см. [ai.md](ai.md)), `modules`
+`ai` (enabled, base_url, `api_key_env`, model, `request_timeout_s`, `json_mode`, queue, cache; см. [ai.md](ai.md)), `kv` (`backend: redb`, `path: data/kv.redb`), `vectorizer` (`backend: auto|sqlite-vec|pgvector|qdrant`, `embedding_model`, `request_timeout_s`, `batch_size`, `poll_interval_ms`, `qdrant_url?`, `qdrant_collection`; см. [kv-vectorizer.md](kv-vectorizer.md)), `modules`
 (mcp/kv/vectorizer/semantic/graph/media/graph_backend), `builtin_plugins`
 (явный opt-in список compiled builtin plugins), `hooks`
 (pre_commit_timeout_ms, default_on_error), `backfill` (cron, batch_pause_ms),
