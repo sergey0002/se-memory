@@ -34,6 +34,7 @@
 | `core/src/plugin_tools.rs` | Declarative plugin MCP-tools (`mcp/*.yaml`, exact `LIMIT :limit`, обязательный bounded limit), preflight дублей/core-tool имён и общий `PluginToolRegistry` задачи 16; см. [mcp.md](mcp.md). |
 | `core/src/projects.rs` | Привязки проектов (`ProjectRepository`) и пересчёт `messages.project_id`/hook `project.assigned` задачи 16; см. [mcp.md](mcp.md). |
 | `core/src/mcp/` | rmcp-сервер (stdio + Streamable HTTP с bearer), read-only core tools v1 (11 шт.), `get_project_stats`, динамические plugin-tools, read-side SQL/SearchProvider-интеграция задач 15–16; см. [mcp.md](mcp.md). |
+| `core/src/backfill/` | Backfill API (`api_port`, bearer), `ConnectorDriver`/режимы `driver.yaml`, fixture и mautrix драйверы, персистентная очередь с `job_cursor`/`chats.backfill_cursor`, `batch_pause_ms`, cron gap-fill и `core/tests/backfill_jobs.rs` задачи 21; см. [backfill.md](backfill.md). |
 | `tests/cli.rs` | Интеграционные тесты реального бинаря. |
 | `config.yaml` | Конфиг по §17, без секретов (только имена env-переменных). |
 | `core/migrations/{common,sqlite,postgres,mysql}/` | Common core schema и per-backend FTS migrations из задачи 03; раннер миграций реализован в задаче 02. |
@@ -172,14 +173,14 @@ Builtin-плагины по аудиту A1 будут жить модулями
 
 | Подкоманда | Поведение сейчас |
 |---|---|
-| `serve [--config <path>]` (дефолт `config.yaml`) | Читает YAML, bootstrap валидирует конфиг, ставит лог, подключает/мигрирует БД, сканирует `connectors_dir`, загружает enabled-плагины (подписки хуков + declarative MCP-tools в общем registry), поднимает объединённый Matrix CS/HS-shim router на `bind:appservice_port` и (при `modules.mcp` + feature `mcp`) MCP HTTP router `router_with_registry` на `bind:mcp_port` с bearer из `server.mcp_bearer_env` (без env — ошибка старта, код 1) и plugin-tools из registry, CAS root берёт из `files_dir`; при сборке с `--features media` и `modules.media=true` регистрирует post-commit обработчик `attachment.stored`; обслуживает запросы до Ctrl-C и выполняет graceful shutdown. Startup-ошибки — stderr и код 1. |
+| `serve [--config <path>]` (дефолт `config.yaml`) | Читает YAML, bootstrap валидирует конфиг, ставит лог, подключает/мигрирует БД, сканирует `connectors_dir`, загружает enabled-плагины (подписки хуков + declarative MCP-tools в общем registry), поднимает объединённый Matrix CS/HS-shim router на `bind:appservice_port`, backfill API router на `bind:api_port` (задача 21, bearer обязателен всегда — даже при `modules.mcp=false`/без feature `mcp`; тот же `server.mcp_bearer_env`, без env — ошибка старта, код 1) и (при `modules.mcp` + feature `mcp`) MCP HTTP router `router_with_registry` на `bind:mcp_port` с тем же bearer и plugin-tools из registry; загружает `driver.yaml` коннекторов, восстанавливает прерванные backfill-джобы, запускает worker и cron-gap-fill (если `backfill.cron` задан/валиден, иначе ошибка старта), CAS root берёт из `files_dir`; при сборке с `--features media` и `modules.media=true` регистрирует post-commit обработчик `attachment.stored`; обслуживает запросы до Ctrl-C и выполняет graceful shutdown всех серверов/задач. Startup-ошибки — stderr и код 1. |
 | `mcp [--config <path>]` | Только при feature `mcp`: подключает/мигрирует БД, загружает enabled-плагины и их declarative MCP-tools, обслуживает read-only core tools + plugin-tools по stdio (rmcp); bearer не нужен, выход по EOF с кодом 0. |
 | `install-plugin <path> [--config <path>]` | Устанавливает каталог через SQL lifecycle loader задачи 09; ошибки операции — код 1. |
 | `list-plugins [--config <path>]` | Выводит установленные плагины, версии, schema_version и enabled. |
 | `enable-plugin <name> [--config <path>]` | Включает ранее установленный plugin и восстанавливает его subscriptions. |
 | `disable-plugin <name> [--config <path>]` | Снимает subscriptions; таблицы данных остаются. |
 | `uninstall-plugin <name> [--purge-data] [--config <path>]` | Проверяет uninstall.sql; без неё data сохраняются, если не передан purge flag. |
-| `backfill` | Заглушка: `not implemented`, код 2 (задача 21). |
+| `backfill` | Заглушка: `not implemented`, код 2; API/оркестратор задачи 21 доступны через `serve` на `api_port`, CLI-подкоманда не реализовывалась. |
 | `import` | Заглушка: `not implemented`, код 2 (задача 22). |
 
 `install-plugin <path> [--config <path>]` устанавливает каталог в выбранную БД;
@@ -305,7 +306,10 @@ Ctrl-C/shutdown) покрыты интеграционным smoke с реаль
   см. [schema.md](schema.md) и [ingest.md](ingest.md).
 - **HTTP**: Matrix CS sink и HS-shim реализованы в задачах 05–06; MCP HTTP/stdio
   core tools v1 (11, включая `get_project_stats`) и declarative plugin-tools —
-  задачи 15–16 ([mcp.md](mcp.md)); backfill API — задача 21.
+  задачи 15–16 ([mcp.md](mcp.md)); backfill API на `api_port` с bearer,
+  оркестратор/драйверы/cron gap-fill — задача 21 ([backfill.md](backfill.md)),
+  живой mautrix/Telegram стенд не проверялся (FR-2.5 ограничение в
+  `matrix_connectors/telegram/driver.yaml`/README).
 - **Плагины/коннекторы**: Hook Engine и plugin loader/lifecycle реализованы
   задачами 08–09 ([hooks.md](hooks.md), [plugins.md](plugins.md)); Plugin
   API/mapper — задача 10 ([plugin-api.md](plugin-api.md)); builtin-демо
@@ -321,9 +325,26 @@ Ctrl-C/shutdown) покрыты интеграционным smoke с реаль
   `--features media` и `modules.media=true` (см. [media.md](media.md));
   остальные (`kv`, `vectorizer`, `semantic`, `graph`) — пока feature-флаги
   и runtime-тогглы конфига (задачи 23/24…).
-- **Backfill/import orchestration** — задачи 21/22; ingest API готов, CLI всё
-  ещё заглушки до подключения этих задач.
+- **Backfill/import orchestration** — backfill API/оркестратор/драйверы/cron
+  реализованы задачей 21 ([backfill.md](backfill.md)); CLI `backfill`/`import`
+  остаются заглушками, импортёры и произвольный период по экспортам — задача 22.
 - **tracing-appender** — не подключён сознательно (см. «Единый лог»).
+
+## Задача 21: backfill и API
+
+Подробности — в [backfill.md](backfill.md). Кратко: `core/src/backfill/`
+(`api,store,driver,orchestrator,cron`) подключается в `serve` (API на
+`bind:api_port`, bearer из `mcp_bearer_env` обязателен всегда, worker + cron
+gap-fill, graceful shutdown); `matrix_connectors/telegram/` добавлен в git
+(negation в `.gitignore`) с placeholder-секретами и честным `mode: config_only`;
+новых миграций/зависимостей нет (колонки 03 уже содержали чекпоинты/stats,
+cron реализован минимальным парсером вместо отсутствующего в offline-кэше
+`tokio-cron-scheduler`). Проверено: `cargo test --offline --locked --test
+backfill_jobs` (9/9), `--test mcp_core --test mcp_projects --test cli`
+(7/6/12), `cargo fmt --all -- --check`, `cargo clippy --offline --locked
+--all-targets -- -D warnings`, `cargo check --offline --locked
+--no-default-features`. Полный workspace-прогон и живые PG/MySQL/mautrix
+стенды не запускались.
 
 ## Сборка Cargo и обслуживание диска
 

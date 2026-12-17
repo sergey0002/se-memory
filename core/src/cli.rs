@@ -287,31 +287,45 @@ fn serve(config_path: &std::path::Path) -> i32 {
         }
     };
 
-    // NFR-6: the HTTP MCP transport requires a bearer token. Fail closed at
-    // startup when the runtime module is enabled but the secret env var is
-    // missing/empty; `modules.mcp: false` disables mounting the HTTP MCP
-    // router deliberately (stdio still needs no token).
+    // NFR-6: HTTP transports require a bearer token. The backfill API is
+    // always mounted on api_port and uses the same bearer env as MCP, so the
+    // token is mandatory at startup even when `modules.mcp: false` or the
+    // build has no `mcp` feature. Fail closed on a missing/empty secret.
+    let bearer_token = match config
+        .mcp_bearer(&crate::config::env_lookup)
+        .filter(|token| !token.trim().is_empty())
+    {
+        Some(token) => token,
+        None => {
+            let message = match config.server.mcp_bearer_env.as_deref() {
+                Some(name) => format!(
+                    "required environment variable '{name}' is not set (HTTP API/MCP bearer)"
+                ),
+                None => "server.mcp_bearer_env is not configured (HTTP API/MCP bearer is required)"
+                    .to_string(),
+            };
+            eprintln!("error: {message}");
+            return 1;
+        }
+    };
     #[cfg(feature = "mcp")]
-    let mcp_bearer = if config.modules.mcp {
-        match config
-            .mcp_bearer(&crate::config::env_lookup)
-            .filter(|token| !token.trim().is_empty())
-        {
-            Some(token) => Some(token),
-            None => {
-                let message = match config.server.mcp_bearer_env.as_deref() {
-                    Some(name) => format!(
-                        "required environment variable '{name}' is not set (MCP HTTP bearer)"
-                    ),
-                    None => "server.mcp_bearer_env is not configured (MCP HTTP bearer is required)"
-                        .to_string(),
-                };
-                eprintln!("error: {message}");
+    let mcp_bearer = config.modules.mcp.then(|| bearer_token.clone());
+
+    let cron_schedule = match config
+        .backfill
+        .cron
+        .as_deref()
+        .map(str::trim)
+        .filter(|expr| !expr.is_empty())
+    {
+        Some(expression) => match crate::backfill::CronSchedule::parse(expression) {
+            Ok(schedule) => Some(schedule),
+            Err(error) => {
+                eprintln!("error: invalid backfill.cron: {error}");
                 return 1;
             }
-        }
-    } else {
-        None
+        },
+        None => None,
     };
 
     if let Err(err) = logging::init_logging(&config.logging) {
@@ -348,6 +362,7 @@ fn serve(config_path: &std::path::Path) -> i32 {
     let signal_failed = Arc::new(AtomicBool::new(false));
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let (signal_ready_tx, signal_ready_rx) = tokio::sync::oneshot::channel();
+    let signal_shutdown_tx = shutdown_tx.clone();
     let signal_task = runtime.spawn({
         let signal_failed = signal_failed.clone();
         async move {
@@ -356,7 +371,7 @@ fn serve(config_path: &std::path::Path) -> i32 {
                 eprintln!("error: failed to listen for Ctrl-C: {err}");
                 signal_failed.store(true, Ordering::SeqCst);
             }
-            let _ = shutdown_tx.send(true);
+            let _ = signal_shutdown_tx.send(true);
         }
     });
     let _ = runtime.block_on(signal_ready_rx);
@@ -428,6 +443,49 @@ fn serve(config_path: &std::path::Path) -> i32 {
         None => None,
     };
 
+    // Backfill API router on api_port (audit B8): same axum process, loopback
+    // bind by default, always protected by the shared HTTP bearer token.
+    let api_listener = match runtime.block_on(tokio::net::TcpListener::bind(SocketAddr::new(
+        info.bind,
+        info.api_port,
+    ))) {
+        Ok(listener) => listener,
+        Err(err) => {
+            eprintln!("error: failed to bind backfill API server: {err}");
+            return 1;
+        }
+    };
+    let backfill_drivers = match crate::backfill::load_configured_drivers(&info.connectors_dir) {
+        Ok(drivers) => drivers,
+        Err(err) => {
+            eprintln!("error: failed to load connector drivers: {err}");
+            return 1;
+        }
+    };
+    let orchestrator = Arc::new(crate::backfill::BackfillOrchestrator::new(
+        pool.clone(),
+        config.backfill.clone(),
+    ));
+    for driver in backfill_drivers {
+        orchestrator.register_driver(driver);
+    }
+    match runtime.block_on(orchestrator.recover_on_start()) {
+        Ok(count) if count > 0 => tracing::info!(
+            plugin = "backfill",
+            recovered = count,
+            "requeued interrupted backfill jobs"
+        ),
+        Ok(_) => {}
+        Err(err) => {
+            eprintln!("error: failed to recover backfill jobs: {err}");
+            return 1;
+        }
+    }
+    if let Err(err) = runtime.block_on(orchestrator.start_drivers()) {
+        eprintln!("error: failed to start connector drivers: {err}");
+        return 1;
+    }
+
     let shared_pool = Arc::new(pool);
     let app = crate::sink::matrix_cs::router_with_hooks_and_files_dir(
         shared_pool.clone(),
@@ -443,6 +501,7 @@ fn serve(config_path: &std::path::Path) -> i32 {
             plugin_tool_registry.clone(),
         )
     });
+    let api_app = crate::backfill::api::router(orchestrator.clone(), bearer_token);
 
     tracing::info!(
         plugin = %"core",
@@ -476,20 +535,51 @@ fn serve(config_path: &std::path::Path) -> i32 {
             }
             _ => None,
         };
+        let mut api_shutdown = shutdown_rx.clone();
+        let api_task = tokio::spawn(async move {
+            axum::serve(api_listener, api_app)
+                .with_graceful_shutdown(async move {
+                    let _ = api_shutdown.wait_for(|value| *value).await;
+                })
+                .await
+        });
+        let worker_orchestrator = orchestrator.clone();
+        let worker_shutdown = shutdown_rx.clone();
+        let worker_task = tokio::spawn(async move {
+            worker_orchestrator.run_worker(worker_shutdown).await;
+        });
+        let cron_task = cron_schedule.map(|schedule| {
+            let cron_orchestrator = orchestrator.clone();
+            let cron_shutdown = shutdown_rx.clone();
+            tokio::spawn(crate::backfill::run_cron_loop(
+                cron_orchestrator,
+                schedule,
+                cron_shutdown,
+            ))
+        });
         let mut main_shutdown = shutdown_rx.clone();
         let result = axum::serve(listener, app)
             .with_graceful_shutdown(async move {
                 let _ = main_shutdown.wait_for(|value| *value).await;
             })
             .await;
+        let _ = shutdown_tx.send(true);
         #[cfg(feature = "mcp")]
         if let Some(task) = mcp_task
             && let Ok(Err(err)) = task.await
         {
             eprintln!("error: MCP HTTP server failed: {err}");
         }
+        if let Ok(Err(err)) = api_task.await {
+            eprintln!("error: backfill API server failed: {err}");
+        }
+        let _ = worker_task.await;
+        if let Some(task) = cron_task {
+            let _ = task.await;
+        }
         result
     });
+    runtime.block_on(orchestrator.stop_drivers());
     signal_task.abort();
     shutdown_exit_code(result, signal_failed.load(Ordering::SeqCst))
 }
@@ -579,6 +669,24 @@ mod tests {
             path.display().to_string(),
         ]);
         assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn serve_without_token_refuses_even_with_mcp_module_disabled() {
+        let dir = test_dir("notokenmcpdisabled");
+        let path = dir.join("config.yaml");
+        std::fs::write(
+            &path,
+            "modules: {mcp: false}\nserver:\n  mcp_bearer_env: SE_MEMORY_TEST_DEFINITELY_UNSET_TOKEN_21Q\n",
+        )
+        .expect("write config");
+        let code = run_cli(vec![
+            "serve".to_string(),
+            "--config".to_string(),
+            path.display().to_string(),
+        ]);
+        assert_eq!(code, 1);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[cfg(feature = "mcp")]

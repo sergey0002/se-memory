@@ -58,7 +58,7 @@
 | `get_context` | `event_id`, `project_id?`, `before?` ≤ 50 (дефолт 10), `after?` ≤ 50 (дефолт 10) | `{messages:[...]}` — окно того же `chat_id` по `(origin_server_ts, event_id)` включая anchor, хронологически; удалённый/отсутствующий anchor или anchor не в проекте → tool error. |
 | `get_thread` | `event_id`, `project_id?`, `limit?` ≤ 100 (дефолт 100) | `{root, messages:[...]}`; цепочка `reply_to_event_id` до корня + сообщения `thread_root_id`/reply-потомки BFS, сортировка по `(ts,id)`, удалённые исключены, `limit` ограничивает выдачу; anchor не в проекте → tool error; при `project_id` сообщения-предки/корень из чата вне проекта отбрасываются (кросс-чатовые ссылки не протекают, root откатывается к вершине цепочки). |
 | `get_project_stats` | `project_id`, `from?`/`from_ts`, `to?`/`to_ts` | `{project_id, totals:{messages, chars, first_ts, last_ts}, participants:[{id, name, username, messages, chars, first_ts, last_ts}], top_chats:[{id, source, title, messages, chars, first_ts, last_ts}]}`; SQL §13.2, только не удалённые, даты включительно, `chars` в символах (`length(text)` SQLite/PG, `CHAR_LENGTH` MySQL), `participants` по `messages DESC, participant_id`, `top_chats` — топ-10 по `messages DESC, chat_id`; multi-project чат учитывается в каждом связанном проекте; пустой проект → нули/пустые массивы. |
-| `get_coverage` | `source_id?`, `chat_id?`, `project_id?` | `{status:{queued, running, done, failed, paused}, chats:[{id, source, cursor, last_ts}], jobs:[{id, source, chat, status, from_ts, to_ts, cursor, stats, created_at, updated_at}], gaps:[]}`; `status` — счётчики `core_backfill_jobs`; с `project_id` чаты фильтруются через `project_chats`, джобы — по чату проекта или source в `project_sources` (для job без chat); `gaps` пока `[]` (задача 21). |
+| `get_coverage` | `source_id?`, `chat_id?`, `project_id?` | `{status:{queued, running, done, failed, paused}, chats:[{id, source, cursor, last_ts}], jobs:[{id, source, chat, status, from_ts, to_ts, cursor, stats, created_at, updated_at}], gaps:[]}`; `status` — счётчики `core_backfill_jobs`; с `project_id` чаты фильтруются через `project_chats`, джобы — по чату проекта или source в `project_sources` (для job без chat); `gaps` остаётся `[]` (наполнение поля не входило в задачу 21, см. [backfill.md](backfill.md)). |
 | `list_participants` | `chat_id`, `project_id?`, `limit?` ≤ 100 (дефолт 100) | JSON-массив `{id, name, username, bot, role}` из `chat_participants JOIN participants`, порядок `participant_id`; при `project_id` чат должен быть в проекте (иначе `[]`). |
 | `get_chat_info` | `chat_id`, `project_id?` | `{id, source, title, type, topic, archived, last_ts, msg_count, participant_count, cursor, projects}`; `projects` — id из `project_chats`; неизвестный чат/не в проекте → tool error. |
 
@@ -232,7 +232,7 @@
 - `semantic_search`, graph tools — задача 24.
 - `normalized_body`-выборка для сниппетов сессионных сообщений — задача 19
   (до неё используется `text_body`).
-- Наполнение `gaps` в `get_coverage` — задача 21 (сейчас пустой массив).
+- Наполнение `gaps` в `get_coverage` остаётся `[]` (задача 21 реализовала jobs/курсоры и cron gap-fill, но поле ответа не расширяла; см. [backfill.md](backfill.md)).
 - Материализация `message_projects` и замер JOIN на 10M+ — сознательно
   отложены (решение §21.4; замер — задача 28).
 - Запись привязок к проектам через UI/CLI не входит в v1; доступны

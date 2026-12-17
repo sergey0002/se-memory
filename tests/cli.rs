@@ -272,6 +272,25 @@ fn serve_writes_startup_line_to_log_and_waits() {
     );
     assert!(still_running, "serve must keep running until Ctrl-C");
 
+    // Backfill API router is mounted on api_port in the same serve process
+    // and protected by the shared bearer token (audit B8).
+    let unauth = wait_http(
+        ports[1],
+        "GET /api/v1/backfill HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    );
+    assert!(
+        unauth.starts_with("HTTP/1.1 401"),
+        "api without bearer must be 401: {unauth}"
+    );
+    let auth = wait_http(
+        ports[1],
+        "GET /api/v1/backfill HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer serve-test-token\r\nConnection: close\r\n\r\n",
+    );
+    assert!(
+        auth.starts_with("HTTP/1.1 200"),
+        "api with bearer must be 200: {auth}"
+    );
+
     // Graceful SIGINT exercises the shutdown path and lets the process
     // exit 0 (also flushing coverage profiles in coverage runs).
     let kill_status = Command::new("kill")
@@ -441,6 +460,28 @@ fn stdio_mcp_command_answers_initialize_tools_list_and_call() {
     assert_eq!(status.code(), Some(0));
     let _ = reader.join();
     cleanup(&dir);
+}
+
+fn wait_http(port: u16, request: &str) -> String {
+    use std::io::{Read, Write};
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match std::net::TcpStream::connect(("127.0.0.1", port)) {
+            Ok(mut stream) => {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.write_all(request.as_bytes());
+                let mut response = String::new();
+                let _ = stream.read_to_string(&mut response);
+                if !response.is_empty() {
+                    return response;
+                }
+            }
+            Err(_) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => panic!("api port {port} not reachable: {error}"),
+        }
+    }
 }
 
 fn cleanup(dir: &Path) {

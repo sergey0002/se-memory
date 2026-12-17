@@ -1,0 +1,10 @@
+name: telegram
+id: telegram-as
+source_id: telegram_main
+version: 0.1.0
+bridge: mautrix-telegram
+capabilities: [live, backfill, media]
+description: >-
+  Telegram connector directory for the mautrix-telegram bridge (config stub).
+  Live bridge smoke with a real Telegram account has not been run in this
+  environment; see README.md and driver.yaml.

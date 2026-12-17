@@ -11,5 +11,7 @@
 !/plugins/demo_echo/**
 /matrix_connectors/*
 !/matrix_connectors/.gitkeep
+!/matrix_connectors/telegram/
+!/matrix_connectors/telegram/**
 .env
 *.log
