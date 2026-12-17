@@ -1,6 +1,6 @@
 # MCP-сервер, core tools, проекты, plugin-tools и session scope (задачи 15–16, 18, M4)
 
-**Обновлено:** 2026-12-17, задачи 15–16 + 18 (сессионные bindings/scope), ветка `feat/18-sessions`.
+**Обновлено:** 2026-12-18, задачи 15–16 + 18 (сессионные bindings/scope) + 20 (session/project MCP tools, 22 core tools), ветка `feat/20-session-mcp`.
 Фактическое состояние; контракты — `.doc/plan/se-memory/tasks/15-mcp-core-tools.md`
 и `16-projects-stats-plugin-tools.md`, ТЗ §13.2/§15.
 
@@ -66,7 +66,7 @@
   (`serde_json::to_string`), без `structuredContent`/обёрток; ошибки
   аргументов/БД/плагина возвращаются как MCP tool error (`isError`), не паника.
 
-## Core tools v1 (read-only, 12 шт., включая `session_whoami`)
+## Core tools (22 шт.: 20 read-only + 2 write session tools; см. также задачу 20)
 
 Лимиты всегда применяются и обрезаются (выше потолка — кламп; `< 1` → 1).
 Время — `origin_server_ts` в мс, фильтры дат включительные. Удалённые
@@ -252,8 +252,8 @@
   upgrade сохраняет старую версию/миграции/хуки/старый tool, успешный
   upgrade заменяет tool и применяет миграцию.
 - `tests/cli.rs` (12 тестов): реальный бинарь `se-memory mcp` по stdio
-  отвечает `initialize`/`tools/list` (12 core tools)/`tools/call`, выходит 0
-  по EOF; `serve` smoke с bearer.
+  отвечает `initialize`/`tools/list` (22 core tool после задачи 20)/`tools/call`,
+  выходит 0 по EOF; `serve` smoke с bearer.
 - `core/tests/plugins_lifecycle.rs` (24) и `core/tests/demo_plugin.rs` (6)
   проходят; fixture mcp-tool обновлён под обязательный YAML-формат.
 - Проверено после доработок ревью: `cargo test --offline --locked --test
@@ -267,9 +267,28 @@
   пересчёт, project-фильтры) автоматическими тестами не покрывались — только
   SQLite; полноценный workspace-прогон/coverage в рамках задачи не запускался.
 
+## Session MCP tools (задача 20)
+
+Полные session/project tools и движок — в `core/src/session_mcp.rs` и
+[session-mcp.md](session-mcp.md). `tools/list` = 22 core tool (12 из
+15/16/18 + 10 новых); `list_tools/call_tool/get_tool` обрабатывают новые
+tools поверх `resolve_scope` (bindings 18); write tools
+(`session_note`/`session_checkpoint`) имеют `readOnlyHint=false`, остальные
+read-only. `SessionToolsConfig` (`config.session_tools`, defaults/caps:
+recall 6000, cap 25000, brief max 2000, snippet 500/expand 1200, окно
+summary 40 и т.д.) пробрасывается в `ChatSinkMcp` через stdio/HTTP
+(`router_with_registry_and_session_tools`, `run_stdio_with_registry_stdio_and_config`).
+`plugin_tools::CORE_TOOL_NAMES` расширен всеми новыми именами. `session_*`
+без session scope возвращают MCP tool error; `project_*` доступны
+session-bound в пределах своего project и global bearer с явным
+`project_id`. Тесты `core/tests/session_mcp.rs` (13 + 2 ignored-бенча)
+покрывают изоляцию, бюджет, ranking/diversity, expand, summary_nodes,
+status/gaps, notes/checkpoints, AI-enqueue helper, latency/RAM; детали
+замеров — [session-mcp.md](session-mcp.md).
+
 ## Что НЕ реализовано
 
-- Session-tools (`session_brief`/`session_recall`/`session_expand`/notes/checkpoints/`project_brief` и т.д.) — задача 20; в задаче 18 есть только `session_whoami` и транспортный `SessionScope` ([sessions.md](sessions.md)).
+- Session-tools реализованы задачей 20 ([session-mcp.md](session-mcp.md)); leases P2 (`session_lease_*`) не реализованы, автоматическое сохранение AI-результата summary_nodes не подключено (детерминированный билдер всегда работает).
 - `semantic_search`, graph tools — задача 24.
 - `normalized_body`-выборка для сниппетов сессионных сообщений — задача 19
   (до неё используется `text_body`).
@@ -287,6 +306,6 @@
 сниппета: нормализованные tailer-сообщения индексируются по
 `messages.normalized_body` (FTS-миграции `00000002_*`), полный текст остаётся в
 `events.json`/`text_body`; выкинутый tool-noise не находится ни FTS, ни LIKE
-fallback. Сессионные MCP-tools (`session_brief`/`session_recall`/`session_status`)
-— задача 20; HTTP-протокол сжатия и hook-подсказка монтируются на `api_port` —
-см. [tailer.md](tailer.md).
+fallback. Сессионные MCP-tools (`session_brief`/`session_recall`/`session_status`) реализованы задачей 20 —
+см. [session-mcp.md](session-mcp.md); HTTP-протокол сжатия и hook-подсказка
+монтируются на `api_port` — см. [tailer.md](tailer.md).

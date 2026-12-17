@@ -340,8 +340,9 @@ Ctrl-C/shutdown) покрыты интеграционным smoke с реаль
   pipeline задачи 12 и персистентная очередь/воркеры задачи 13
   ([ai.md](ai.md));
   `mcp` реализован в задаче 15 (feature `mcp`, rmcp), core tools 11 +
-  declarative plugin-tools и проектные фильтры/статистика — в задаче 16
-  (session/semantic tools отложены); `media` реализован в задаче 25 при
+  declarative plugin-tools и проектные фильтры/статистика — в задаче 16,
+  session/project MCP-tools (brief/recall/status/notes/checkpoints/summary) —
+  задача 20 ([session-mcp.md](session-mcp.md)), semantic — задача 24; `media` реализован в задаче 25 при
   `--features media` и `modules.media=true` (см. [media.md](media.md));
   остальные (`kv`, `vectorizer`, `semantic`, `graph`) — пока feature-флаги
   и runtime-тогглы конфига (задачи 23/24…).
@@ -375,6 +376,27 @@ cron). Проверено: `cargo test --offline --locked --test backfill_jobs`
 ## Задача 26: Jira-коннектор
 
 Подробности — в [jira.md](jira.md). Кратко: `plugins/jira_connector/` — data-only declarative-плагин (`jira_connector_issues`/`jira_connector_comments`, mapper-схемы, tool `get_issue(issue_key, source_id?, limit?)`), `core/src/jira.rs` (feature `jira`, default) — builtin polling `ConnectorDriver`: Cloud v3 `/search/jql` (`nextPageToken`/`isLast`, fallback legacy `/search` на 404/410) Basic (`JIRA_EMAIL`+`JIRA_API_TOKEN`) / Server-DC v2 `/search` Bearer (`JIRA_PAT`), HTTPS через `reqwest/rustls-no-provider`+`rustls/ring`, env-креды не логируются, `sprint_field` custom field, JQL-пагинация, per-issue курсор `chats.backfill_cursor`, детерминированные `event_id` с hash для правок, `m.replace`/очистка описания, вложения issue в CAS (ошибка вложения не валит poll), auth только на точный origin/без редиректов/bounded stream, `project_bindings` через `project_chats` с перепривязкой, `get_messages(project_id)` смешивает TG+Jira, `run_polling`/`stop` согласованы. Проверено: `--test jira_connector` (15/15), `--lib jira::tests` (4/4), `--test mcp_projects --test mcp_plugin_tools --test backfill_jobs --test cli` (6/7/16/12), `--lib config::tests` (40/40), `--test plugins_lifecycle --test demo_plugin` (24/6), fmt/clippy/check `--no-default-features`/check `--features media`/check `--no-default-features --features jira`. Живой Jira/HTTPS-стенд не проверялся; webhook и вложения комментариев не входят; полный workspace/coverage не запускались.
+
+## Задача 20: session MCP tools и recall
+
+Подробности — в [session-mcp.md](session-mcp.md). Кратко:
+`core/src/session_mcp.rs` (детерминированный brief, notes, checkpoints,
+`session_status`/gaps, recall/ranking v1/RRF/diversity, budget packing,
+timeline/expand, project_recall/project_brief, deterministic `summary_nodes`,
+AI-enqueue helper `enqueue_ai_summary`), MCP-регистрация 10 новых tools в
+`mcp/server.rs` (итого 22 core tool, write tools с `readOnlyHint=false`),
+`AppConfig.session_tools` + валидация и корневой `config.yaml`;
+`session_protocol::{create_agent_checkpoint, rebuild_session_state}` и
+tailer fallback compaction пересобирают brief/summary_nodes; конфиг
+`session_tools` проброшен в stdio/HTTP. Проверено: `--test session_mcp`
+(13 passed + 2 ignored-бенча), ignored latency bench p95 ≈ 35.2 ms на 3000
+сообщениях (debug/SQLite, без vector rerank), 10k сообщений RSS delta ≈
+7.3 MB; `--test sessions_registry --test jsonl_tailer --test mcp_core --test
+mcp_projects --test mcp_plugin_tools --test ai_queue --test cli` и `--lib`
+(180) — зелёные; fmt/clippy/`--no-default-features`/`--features media`
+проверены. Живые PG/MySQL не запускались; leases P2 и автоматическое
+сохранение AI-результата summary_nodes не реализованы (честно в
+[session-mcp.md](session-mcp.md)).
 
 ## Сборка Cargo и обслуживание диска
 

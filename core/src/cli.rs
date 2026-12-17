@@ -275,10 +275,11 @@ fn mcp_stdio_with_session_env(
                 .map_err(|error| format!("invalid stdio session binding: {error}"))?;
             Some(stdio_session)
         };
-        crate::mcp::ChatSinkMcp::run_stdio_with_registry_and_stdio(
+        crate::mcp::ChatSinkMcp::run_stdio_with_registry_stdio_and_config(
             Arc::new(pool),
             registry,
             stdio_session,
+            config.session_tools.clone(),
         )
         .await
     });
@@ -663,10 +664,11 @@ fn serve(config_path: &std::path::Path) -> i32 {
     );
     #[cfg(feature = "mcp")]
     let mcp_app = mcp_bearer.map(|token| {
-        crate::mcp::http::router_with_registry(
+        crate::mcp::http::router_with_registry_and_session_tools(
             shared_pool.clone(),
             token,
             plugin_tool_registry.clone(),
+            config.session_tools.clone(),
         )
     });
     let tailer_config = config.tailer.clone();

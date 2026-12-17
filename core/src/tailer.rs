@@ -1023,6 +1023,12 @@ impl Tailer {
                 &now
             ]
         );
+        if affected > 0 {
+            crate::session_mcp::spawn_background_rebuild(
+                self.pool.clone(),
+                session.session_id.clone(),
+            );
+        }
         Ok(affected > 0)
     }
 

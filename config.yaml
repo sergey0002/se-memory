@@ -68,6 +68,24 @@ connectors:
     source_id: jira_main
     plugin: jira_connector
 
+# Session MCP tools budgets/caps (task 20). harness_mcp_output_cap is the
+# verified Claude Code MAX_MCP_OUTPUT_TOKENS default (25000, task 17).
+session_tools:
+  default_recall_budget_tokens: 6000
+  default_timeline_budget_tokens: 4000
+  default_expand_budget_tokens: 4000
+  default_brief_budget_tokens: 1500
+  default_project_brief_budget_tokens: 2000
+  harness_mcp_output_cap: 25000
+  max_brief_tokens: 2000
+  max_snippet_chars: 500
+  max_expand_snippet_chars: 1200
+  auto_project_fallback_min_hits: 3
+  summary_window_messages: 40
+  recall_candidate_limit: 200
+  timeline_max_items: 100
+  expand_max_before_after: 20
+
 # JSONL transcript tailer (task 19). Portable polling watcher; missing
 # directories are skipped safely. Normalization budgets apply to
 # messages.normalized_body / FTS; full text stays in events.json.

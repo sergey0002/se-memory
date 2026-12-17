@@ -18,11 +18,15 @@ use rmcp::service::{RequestContext, RoleServer, ServiceExt};
 use rmcp::{ServerHandler, tool, tool_router};
 use serde_json::Value;
 
+use crate::config::SessionToolsConfig;
 use crate::db::DbPool;
 use crate::mcp::tools::{
     self, GetChatInfoParams, GetContextParams, GetCoverageParams, GetMessagesParams,
     GetProjectStatsParams, GetThreadParams, ListChatsParams, ListParticipantsParams,
-    ListProjectsParams, ListSourcesParams, SearchMessagesParams, ToolError,
+    ListProjectsParams, ListSourcesParams, ProjectBriefParams, ProjectRecallParams,
+    SearchMessagesParams, SessionBriefParams, SessionCheckpointParams, SessionExpandParams,
+    SessionNoteParams, SessionRecallParams, SessionResumeParams, SessionStatusParams,
+    SessionTimelineParams, ToolError,
 };
 use crate::plugin_tools::PluginToolRegistry;
 use crate::sessions::{SessionError, SessionRegistry, SessionScope, StdioSessionEnv};
@@ -34,6 +38,7 @@ pub struct ChatSinkMcp {
     pool: Arc<DbPool>,
     plugin_tools: PluginToolRegistry,
     stdio_session: Option<StdioSessionEnv>,
+    session_tools: SessionToolsConfig,
 }
 
 impl ChatSinkMcp {
@@ -42,6 +47,7 @@ impl ChatSinkMcp {
             pool,
             plugin_tools: PluginToolRegistry::new(),
             stdio_session: None,
+            session_tools: SessionToolsConfig::default(),
         }
     }
 
@@ -51,6 +57,7 @@ impl ChatSinkMcp {
             pool,
             plugin_tools,
             stdio_session: None,
+            session_tools: SessionToolsConfig::default(),
         }
     }
 
@@ -65,7 +72,14 @@ impl ChatSinkMcp {
             pool,
             plugin_tools,
             stdio_session,
+            session_tools: SessionToolsConfig::default(),
         }
+    }
+
+    /// Override session tool budgets/defaults/caps from `config.session_tools`.
+    pub fn with_session_tools_config(mut self, cfg: SessionToolsConfig) -> Self {
+        self.session_tools = cfg;
+        self
     }
 
     fn render(result: Result<Value, ToolError>) -> Result<String, String> {
@@ -108,6 +122,27 @@ impl ChatSinkMcp {
         Ok(())
     }
 
+    /// Serve stdio with declarative plugin tools, optional stdio session
+    /// environment and explicit session tool budgets.
+    pub async fn run_stdio_with_registry_stdio_and_config(
+        pool: Arc<DbPool>,
+        plugin_tools: PluginToolRegistry,
+        stdio_session: Option<StdioSessionEnv>,
+        session_tools: SessionToolsConfig,
+    ) -> Result<(), String> {
+        let server = Self::with_registry_and_stdio(pool, plugin_tools, stdio_session)
+            .with_session_tools_config(session_tools);
+        let service = server
+            .serve(rmcp::transport::stdio())
+            .await
+            .map_err(|error| format!("MCP stdio initialization failed: {error}"))?;
+        service
+            .waiting()
+            .await
+            .map_err(|error| format!("MCP stdio server failed: {error}"))?;
+        Ok(())
+    }
+
     /// Resolve the effective session scope from server-side transport state:
     /// HTTP middleware extension (validated again by binding id) or variant-C
     /// stdio environment (binding token re-authenticated on each call).
@@ -131,6 +166,153 @@ impl ChatSinkMcp {
             return stdio.resolve(&self.pool).await;
         }
         Ok(None)
+    }
+
+    async fn call_session_tool(
+        &self,
+        name: &str,
+        arguments: Option<serde_json::Map<String, Value>>,
+        scope: Option<&SessionScope>,
+    ) -> Result<Value, String> {
+        let cfg = &self.session_tools;
+        if name == "project_recall" || name == "project_brief" {
+            return match name {
+                "project_recall" => {
+                    let params = parse_tool_args::<ProjectRecallParams>(arguments)?;
+                    let request = crate::session_mcp::RecallRequest {
+                        query: params.query,
+                        budget_tokens: params.budget_tokens,
+                        scope: Some("project".into()),
+                        kinds: params.kinds,
+                        from_ts: params.from_ts,
+                        to_ts: params.to_ts,
+                    };
+                    crate::session_mcp::project_recall(
+                        &self.pool,
+                        scope,
+                        params.project_id.as_deref(),
+                        request,
+                        cfg,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())
+                }
+                _ => {
+                    let params = parse_tool_args::<ProjectBriefParams>(arguments)?;
+                    crate::session_mcp::project_brief(
+                        &self.pool,
+                        scope,
+                        params.project_id.as_deref(),
+                        params.budget_tokens,
+                        cfg,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())
+                }
+            };
+        }
+        let Some(scope) = scope else {
+            return Err(format!(
+                "session scope required for {name}: use a session binding token (HTTP /mcp/s/{{token}}, bearer binding token or stdio CHATSINK_SESSION_ID/CHATSINK_SESSION_TOKEN)"
+            ));
+        };
+        let result = match name {
+            "session_brief" => {
+                let params = parse_tool_args::<SessionBriefParams>(arguments)?;
+                crate::session_mcp::session_brief(&self.pool, scope, params.budget_tokens, cfg)
+                    .await
+            }
+            "session_recall" => {
+                let params = parse_tool_args::<SessionRecallParams>(arguments)?;
+                let request = crate::session_mcp::RecallRequest {
+                    query: params.query,
+                    budget_tokens: params.budget_tokens,
+                    scope: params.scope,
+                    kinds: params.kinds,
+                    from_ts: params.from_ts,
+                    to_ts: params.to_ts,
+                };
+                crate::session_mcp::session_recall(&self.pool, scope, request, cfg).await
+            }
+            "session_timeline" => {
+                let params = parse_tool_args::<SessionTimelineParams>(arguments)?;
+                let request = crate::session_mcp::TimelineRequest {
+                    cursor: params.cursor,
+                    limit: params.limit,
+                    budget_tokens: params.budget_tokens,
+                    from_ts: params.from_ts,
+                    to_ts: params.to_ts,
+                };
+                crate::session_mcp::session_timeline(&self.pool, scope, request, cfg).await
+            }
+            "session_expand" => {
+                let params = parse_tool_args::<SessionExpandParams>(arguments)?;
+                let request = crate::session_mcp::ExpandRequest {
+                    event_id: params.event_id,
+                    before: params.before,
+                    after: params.after,
+                    budget_tokens: params.budget_tokens,
+                };
+                crate::session_mcp::session_expand(&self.pool, scope, request, cfg).await
+            }
+            "session_note" => {
+                let params = parse_tool_args::<SessionNoteParams>(arguments)?;
+                let input = crate::session_mcp::NoteInput {
+                    text: params.text,
+                    kind: params.kind.unwrap_or_else(|| "decision".to_string()),
+                    evidence_event_ids: params.evidence_event_ids,
+                    supersedes: params.supersedes,
+                    pinned: params.pinned,
+                    created_by: params.created_by,
+                };
+                crate::session_mcp::session_note(&self.pool, scope, input, cfg).await
+            }
+            "session_checkpoint" => {
+                let params = parse_tool_args::<SessionCheckpointParams>(arguments)?;
+                let session = SessionRegistry::new(&self.pool)
+                    .get_session(&scope.session_id)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| format!("session not found: {}", scope.session_id))?;
+                let outcome = crate::session_protocol::create_agent_checkpoint(
+                    &self.pool,
+                    &session,
+                    "manual",
+                    params.label.as_deref(),
+                    params.state.as_ref(),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+                let brief_version = crate::session_mcp::session_brief(
+                    &self.pool,
+                    scope,
+                    Some(cfg.default_brief_budget_tokens),
+                    cfg,
+                )
+                .await
+                .ok()
+                .and_then(|value| value.get("version").and_then(Value::as_i64));
+                Ok(checkpoint_json(outcome, brief_version))
+            }
+            "session_resume" => {
+                let params = parse_tool_args::<SessionResumeParams>(arguments)?;
+                crate::session_mcp::session_resume(
+                    &self.pool,
+                    scope,
+                    params.checkpoint_id.as_deref(),
+                    cfg,
+                )
+                .await
+            }
+            "session_status" => {
+                let _params = parse_tool_args::<SessionStatusParams>(arguments)?;
+                crate::session_mcp::session_status(&self.pool, scope, cfg).await
+            }
+            other => Err(crate::session_mcp::SessionMcpError::invalid(format!(
+                "unknown session tool {other}"
+            ))),
+        };
+        result.map_err(|error| error.to_string())
     }
 }
 
@@ -383,6 +565,225 @@ impl ChatSinkMcp {
     }
 }
 
+const SESSION_TOOL_NAMES: &[&str] = &[
+    "session_brief",
+    "session_recall",
+    "session_timeline",
+    "session_expand",
+    "session_note",
+    "session_checkpoint",
+    "session_resume",
+    "session_status",
+    "project_recall",
+    "project_brief",
+];
+
+fn schema_tool(
+    name: &str,
+    description: &str,
+    properties: Value,
+    required: &[&str],
+    read_only: bool,
+    idempotent: bool,
+) -> Tool {
+    let mut schema = serde_json::Map::new();
+    schema.insert("type".into(), Value::String("object".into()));
+    let mut props = properties.as_object().cloned().unwrap_or_default();
+    if name.starts_with("session_") && !props.contains_key("session_id") {
+        props.insert(
+            "session_id".into(),
+            serde_json::json!({
+                "type": "string",
+                "description": "Ignored hint; the server resolves scope only from the binding token."
+            }),
+        );
+    }
+    schema.insert("properties".into(), Value::Object(props));
+    if !required.is_empty() {
+        schema.insert(
+            "required".into(),
+            Value::Array(
+                required
+                    .iter()
+                    .map(|item| Value::String((*item).into()))
+                    .collect(),
+            ),
+        );
+    }
+    Tool::new(name.to_string(), description.to_string(), Arc::new(schema)).with_annotations(
+        ToolAnnotations::from_raw(
+            Some(name.to_string()),
+            Some(read_only),
+            Some(false),
+            Some(idempotent),
+            Some(false),
+        ),
+    )
+}
+
+fn session_tool_definitions() -> Vec<Tool> {
+    let mut defs = Vec::new();
+    defs.push(schema_tool(
+        "session_brief",
+        "Return the deterministic session brief (task/decisions/constraints/open questions/files/recent events with provenance) and its version; stale flag is true while a post-compaction rebuild is pending.",
+        serde_json::json!({
+            "budget_tokens": {"type": "integer", "minimum": 1, "description": "Token budget (default 1500, capped 1500-2500 target)."}
+        }),
+        &[],
+        true,
+        true,
+    ));
+    defs.push(schema_tool(
+        "session_recall",
+        "Budget-aware ranked recall over the bound session archive (default scope=session; scope=session|subtree|project|global|auto). Returns snippets with event_id + expand reference, never full texts/tool dumps.",
+        serde_json::json!({
+            "query": {"type": "string", "description": "Search query."},
+            "budget_tokens": {"type": "integer", "minimum": 1, "description": "Token budget; default 6000, capped at 25000."},
+            "scope": {"type": "string", "enum": ["session", "subtree", "project", "global", "auto"]},
+            "kinds": {"type": "array", "items": {"type": "string"}},
+            "from_ts": {"type": "integer"},
+            "to_ts": {"type": "integer"}
+        }),
+        &["query"],
+        true,
+        true,
+    ));
+    defs.push(schema_tool(
+        "session_timeline",
+        "Lossless budgeted paging over the bound session feed (chronological, cursor <ts>:<event_id>, snippets + expand).",
+        serde_json::json!({
+            "cursor": {"type": "string"},
+            "limit": {"type": "integer", "minimum": 1},
+            "budget_tokens": {"type": "integer", "minimum": 1},
+            "from_ts": {"type": "integer"},
+            "to_ts": {"type": "integer"}
+        }),
+        &[],
+        true,
+        true,
+    ));
+    defs.push(schema_tool(
+        "session_expand",
+        "Expand a compact temporal window around one event of the bound session (before/after default 3, clamped 0..20) within a token budget.",
+        serde_json::json!({
+            "event_id": {"type": "string"},
+            "before": {"type": "integer", "minimum": 0, "maximum": 20},
+            "after": {"type": "integer", "minimum": 0, "maximum": 20},
+            "budget_tokens": {"type": "integer", "minimum": 1}
+        }),
+        &["event_id"],
+        true,
+        true,
+    ));
+    defs.push(schema_tool(
+        "session_note",
+        "Append-only pinned note in the bound session (decision|constraint|todo|artifact|warning) with provenance; synchronously rebuilds the brief.",
+        serde_json::json!({
+            "text": {"type": "string"},
+            "kind": {"type": "string", "enum": ["decision", "constraint", "todo", "artifact", "warning"]},
+            "evidence_event_ids": {"type": "array", "items": {"type": "string"}},
+            "supersedes": {"type": "string"},
+            "pinned": {"type": "boolean"},
+            "created_by": {"type": "string", "enum": ["agent", "hook", "user", "plugin"]}
+        }),
+        &["text"],
+        false,
+        false,
+    ));
+    defs.push(schema_tool(
+        "session_checkpoint",
+        "Write a session checkpoint (server fills deterministic transcript/table fields and merges agent-supplied state_json: task/plan/active_files/decisions/rejected_hypotheses/pending_actions/artifacts).",
+        serde_json::json!({
+            "label": {"type": "string"},
+            "state": {"type": "object"}
+        }),
+        &[],
+        false,
+        false,
+    ));
+    defs.push(schema_tool(
+        "session_resume",
+        "Return the latest (or specified) checkpoint of the bound session together with the deterministic session brief; wrappers/hooks should inject after compaction.",
+        serde_json::json!({
+            "checkpoint_id": {"type": "string"}
+        }),
+        &[],
+        true,
+        true,
+    ));
+    defs.push(schema_tool(
+        "session_status",
+        "Exact memory coverage status: indexed_messages, last_indexed_event_id, last_compaction, estimated_context_tokens, compact_threshold_tokens, gaps[], brief_version.",
+        serde_json::json!({}),
+        &[],
+        true,
+        true,
+    ));
+    defs.push(schema_tool(
+        "project_recall",
+        "Explicit project-scope recall (wraps the same recall engine with scope=project) and marks outside_session_scope/scope_extended; session-bound tokens may only query their bound project.",
+        serde_json::json!({
+            "project_id": {"type": "string"},
+            "query": {"type": "string"},
+            "budget_tokens": {"type": "integer", "minimum": 1},
+            "kinds": {"type": "array", "items": {"type": "string"}},
+            "from_ts": {"type": "integer"},
+            "to_ts": {"type": "integer"}
+        }),
+        &["query"],
+        true,
+        true,
+    ));
+    defs.push(schema_tool(
+        "project_brief",
+        "Deterministic project brief (goal, architectural decisions, active tasks, important facts, recent changes, source references) from core data/summary_nodes within budget_tokens.",
+        serde_json::json!({
+            "project_id": {"type": "string"},
+            "budget_tokens": {"type": "integer", "minimum": 1}
+        }),
+        &[],
+        true,
+        true,
+    ));
+    defs
+}
+
+fn tool_definition_by_name(name: &str) -> Option<Tool> {
+    if !SESSION_TOOL_NAMES.contains(&name) {
+        return None;
+    }
+    session_tool_definitions()
+        .into_iter()
+        .find(|tool| tool.name.as_ref() == name)
+}
+
+fn parse_tool_args<T: serde::de::DeserializeOwned>(
+    arguments: Option<serde_json::Map<String, Value>>,
+) -> Result<T, String> {
+    let value = arguments
+        .map(Value::Object)
+        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+    serde_json::from_value(value).map_err(|error| format!("invalid arguments: {error}"))
+}
+
+fn checkpoint_json(
+    outcome: crate::session_protocol::CheckpointOutcome,
+    brief_version: Option<i64>,
+) -> Value {
+    serde_json::json!({
+        "checkpoint_id": outcome.checkpoint_id,
+        "parent_checkpoint_id": outcome.parent_checkpoint_id,
+        "trigger_kind": outcome.trigger_kind,
+        "label": outcome.label,
+        "covered_to_event_id": outcome.covered_to_event_id,
+        "state_json": outcome.state_json,
+        "token_estimate": outcome.token_estimate,
+        "created_at": outcome.created_at,
+        "deduplicated": outcome.deduplicated,
+        "brief_version": brief_version,
+    })
+}
+
 fn plugin_tool_definition(tool: &crate::plugin_tools::CompiledPluginTool) -> Tool {
     let input = match tool.input_schema() {
         Value::Object(map) => map,
@@ -458,6 +859,7 @@ impl ServerHandler for ChatSinkMcp {
                 .map(|tool| plugin_tool_definition(tool)),
         );
         tools.push(session_whoami_tool_definition());
+        tools.extend(session_tool_definitions());
         Ok(ListToolsResult::with_all_items(tools))
     }
 
@@ -484,6 +886,24 @@ impl ServerHandler for ChatSinkMcp {
             let text = serde_json::to_string(&session_whoami_json(scope.as_ref()))
                 .unwrap_or_else(|_| "{\"bound\":false,\"scope\":null}".to_string());
             return Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into());
+        }
+        if SESSION_TOOL_NAMES.contains(&name.as_str()) {
+            let arguments = request.arguments.clone();
+            let result = self
+                .call_session_tool(&name, arguments, scope.as_ref())
+                .await;
+            return match result {
+                Ok(value) => {
+                    let text = serde_json::to_string(&value).map_err(|error| {
+                        rmcp::ErrorData::internal_error(
+                            format!("failed to serialize session tool result: {error}"),
+                            None,
+                        )
+                    })?;
+                    Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into())
+                }
+                Err(error) => Ok(CallToolResult::error(vec![ContentBlock::text(error)]).into()),
+            };
         }
         if !Self::tool_router().has_route(&name) && self.plugin_tools.contains(&name) {
             let arguments = request
@@ -520,6 +940,9 @@ impl ServerHandler for ChatSinkMcp {
         }
         if name == SESSION_WHOAMI_TOOL {
             return Some(session_whoami_tool_definition());
+        }
+        if let Some(tool) = tool_definition_by_name(name) {
+            return Some(tool);
         }
         self.plugin_tools
             .find(name)
