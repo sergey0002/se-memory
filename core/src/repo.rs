@@ -692,6 +692,88 @@ impl<'a> Repository<'a> {
         ))
     }
 
+    /// Fetch the full `files` row by content hash. Used by the media module to
+    /// derive thumbnails/metadata without touching immutable CAS fields.
+    pub async fn get_file(&self, sha256: &str) -> Result<Option<FileRecord>, RepoError> {
+        let sql = format!(
+            "SELECT sha256, disk_path, thumb_path, mime_type, size_bytes, width, height, duration_ms, created_at FROM files WHERE sha256 = {}",
+            self.pool.dialect().placeholder(1)
+        );
+        let row: Option<FileRow> = match self.pool {
+            DbPool::Sqlite(pool) => {
+                sqlx::query_as(&sql)
+                    .bind(sha256)
+                    .fetch_optional(pool)
+                    .await?
+            }
+            DbPool::Postgres(pool) => {
+                sqlx::query_as(&sql)
+                    .bind(sha256)
+                    .fetch_optional(pool)
+                    .await?
+            }
+            DbPool::MySql(pool) => {
+                sqlx::query_as(&sql)
+                    .bind(sha256)
+                    .fetch_optional(pool)
+                    .await?
+            }
+        };
+        Ok(row.map(
+            |(
+                sha256,
+                disk_path,
+                thumb_path,
+                mime_type,
+                size_bytes,
+                width,
+                height,
+                duration_ms,
+                created_at,
+            )| FileRecord {
+                sha256,
+                disk_path,
+                thumb_path,
+                mime_type,
+                size_bytes,
+                width,
+                height,
+                duration_ms,
+                created_at,
+            },
+        ))
+    }
+
+    /// Update only derived media metadata on an existing `files` row. Immutable
+    /// CAS fields (`sha256`, `size_bytes`, `disk_path`, `created_at`) are never
+    /// modified. Returns whether the row existed.
+    pub async fn update_file_media(
+        &self,
+        sha256: &str,
+        mime_type: &str,
+        thumb_path: Option<&str>,
+        width: Option<i32>,
+        height: Option<i32>,
+        duration_ms: Option<i32>,
+    ) -> Result<bool, RepoError> {
+        let dialect = self.pool.dialect();
+        let sql = format!(
+            "UPDATE files SET thumb_path = {}, mime_type = {}, width = {}, height = {}, duration_ms = {} WHERE sha256 = {}",
+            dialect.placeholder(1),
+            dialect.placeholder(2),
+            dialect.placeholder(3),
+            dialect.placeholder(4),
+            dialect.placeholder(5),
+            dialect.placeholder(6)
+        );
+        let affected = execute_bound!(
+            self.pool,
+            &sql,
+            [thumb_path, mime_type, width, height, duration_ms, sha256]
+        );
+        Ok(affected > 0)
+    }
+
     /// Map an MXC URI to a stored CAS file; mxc is unique and sha256 is FK
     /// checked by the schema.
     pub async fn upsert_media_map(&self, mxc: &str, sha256: &str) -> Result<(), RepoError> {
@@ -1269,6 +1351,17 @@ type MessageRow = (
     String,
     Option<String>,
     Option<String>,
+);
+type FileRow = (
+    String,
+    String,
+    Option<String>,
+    String,
+    i64,
+    Option<i32>,
+    Option<i32>,
+    Option<i32>,
+    String,
 );
 type SearchRow = (String, f64, Option<String>);
 type ParticipantRow = (

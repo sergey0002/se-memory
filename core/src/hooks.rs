@@ -13,7 +13,9 @@ use serde_json::{Value, json};
 
 use crate::config::HooksConfig;
 use crate::db::DbPool;
-use crate::ingest::{HookDispatcher, HookError, HookFailure, HookOutcome, HookTx, NormalizedEvent};
+use crate::ingest::{
+    HookDispatcher, HookError, HookFailure, HookOutcome, HookTx, NormalizedEvent, StoredAttachment,
+};
 
 /// Hook lifecycle phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -445,6 +447,16 @@ impl HookDispatcher for HookEngine {
         self.dispatch_post_commit(&ingest_hook_events(events)).await;
     }
 
+    async fn post_commit_attachments(&self, attachments: &[StoredAttachment]) {
+        let events: Vec<HookEvent> = attachments
+            .iter()
+            .map(attachment_stored_hook_event)
+            .collect();
+        if !events.is_empty() {
+            self.dispatch_post_commit(&events).await;
+        }
+    }
+
     async fn after_rollback(&self, failure: &HookFailure) {
         if let Err(error) = insert_failure(&self.pool, failure, true).await {
             tracing::error!(
@@ -456,6 +468,20 @@ impl HookDispatcher for HookEngine {
             );
         }
     }
+}
+
+fn attachment_stored_hook_event(attachment: &StoredAttachment) -> HookEvent {
+    HookEvent::new(
+        "attachment.stored",
+        json!({
+            "attachment_id": &attachment.attachment_id,
+            "event_id": &attachment.event_id,
+            "sha256": &attachment.sha256,
+            "disk_path": &attachment.disk_path,
+            "mime": &attachment.mime,
+        }),
+    )
+    .with_event_id(attachment.event_id.clone())
 }
 
 fn ingest_hook_events(events: &[NormalizedEvent]) -> Vec<HookEvent> {

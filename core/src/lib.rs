@@ -16,6 +16,8 @@ pub mod db;
 pub mod hooks;
 pub mod ingest;
 pub mod logging;
+#[cfg(feature = "media")]
+pub mod media;
 pub mod plugin_api;
 pub mod plugins;
 pub mod repo;

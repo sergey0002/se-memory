@@ -60,9 +60,13 @@ Builtin-плагины по аудиту A1 будут жить модулями
 - Runtime-переключатели модулей (`modules.mcp/kv/vectorizer/semantic/graph/media`,
   `ai.enabled`) — отдельный слой в конфиге; сверка плагинных
   `requires_modules` с **обоими** слоями реализована задачей 09.
-- Флаги пока декларативны: ни один модуль ещё не гейтится `#[cfg(feature)]`
-  в продуктовом коде (единственное место — `compiled_modules()` в bootstrap).
-  Бэкенд-крейты (rmcp, redb и т.д.) подключают их владельцы-задачи (23 и др.).
+- Модуль `media` реализован в задаче 25: опциональные зависимости
+  `image` (+webp) и `kamadak-exif` включены только при `--features media`,
+  код модуля — `#[cfg(feature = "media")] pub mod media;`, регистрация хука в
+  `serve` также под `cfg`; при выключенном флаге зависимостей модуля в
+  бинаре нет (подробности — [media.md](media.md)). Остальные флаги (`ai`,
+  `mcp`, `kv`, `vectorizer`, `semantic`, `graph`) пока декларативны:
+  бэкенд-крейты (rmcp, redb и т.д.) подключают их владельцы-задачи (13/15/23 и др.).
 
 ## Конфиг (`config.yaml`, §17)
 
@@ -153,7 +157,7 @@ Builtin-плагины по аудиту A1 будут жить модулями
 
 | Подкоманда | Поведение сейчас |
 |---|---|
-| `serve [--config <path>]` (дефолт `config.yaml`) | Читает YAML, bootstrap валидирует конфиг, ставит лог, подключает/мигрирует БД, сканирует `connectors_dir`, поднимает объединённый Matrix CS/HS-shim router на `bind:appservice_port`, CAS root берёт из `files_dir`; обслуживает запросы до Ctrl-C и выполняет graceful shutdown. Startup-ошибки — stderr и код 1. |
+| `serve [--config <path>]` (дефолт `config.yaml`) | Читает YAML, bootstrap валидирует конфиг, ставит лог, подключает/мигрирует БД, сканирует `connectors_dir`, поднимает объединённый Matrix CS/HS-shim router на `bind:appservice_port`, CAS root берёт из `files_dir`; при сборке с `--features media` и `modules.media=true` регистрирует post-commit обработчик `attachment.stored`; обслуживает запросы до Ctrl-C и выполняет graceful shutdown. Startup-ошибки — stderr и код 1. |
 | `install-plugin <path> [--config <path>]` | Устанавливает каталог через SQL lifecycle loader задачи 09; ошибки операции — код 1. |
 | `list-plugins [--config <path>]` | Выводит установленные плагины, версии, schema_version и enabled. |
 | `enable-plugin <name> [--config <path>]` | Включает ранее установленный plugin и восстанавливает его subscriptions. |
@@ -214,6 +218,10 @@ api_port=8085 mcp_port=8090`), SIGINT → строка shutdown, код 0.
 `ai`/`mcp` на один cfg-тест меньше в `bootstrap::compiled_modules`.
 `--all-features` проверяется CI; cfg-тесты `compiled_modules` проверяют
 включённые и выключенные `ai`/`mcp`/`kv`.
+Задача 25 добавила модуль media: `cargo test --workspace --all-targets` —
+214 тестов по умолчанию (media-тесты не компилируются), 213 с
+`--no-default-features`, 234 с `--features media` (9 unit `media::tests` +
+11 интеграционных `core/tests/media_module.rs`; подробности — [media.md](media.md)).
 
 По модулям unit-тестов `core` (дефолтные фичи): config 37, logging 29,
 cli 13, bootstrap 12, db 34, hooks 3, ingest 3, sink::matrix_cs 5, repo 2,
@@ -294,8 +302,10 @@ Ctrl-C/shutdown) покрыты интеграционным smoke с реаль
   задачами 08–09 ([hooks.md](hooks.md), [plugins.md](plugins.md)); Plugin
   API/mapper, AI execution и builtin demo — задачи 10/13/11. Runtime каталоги
   `plugins/` и `matrix_connectors/` не содержат bundled plugin/process code.
-- **Модули ai/mcp/kv/vectorizer/semantic/graph/media**: только feature-флаги
+- **Модули ai/mcp/kv/vectorizer/semantic/graph**: только feature-флаги
   и runtime-тогглы конфига; самого кода модулей нет (задачи 13/15/23…).
+  **media** реализован в задаче 25 при `--features media` и
+  `modules.media=true` (см. [media.md](media.md)).
 - **Backfill/import orchestration** — задачи 21/22; ingest API готов, CLI всё
   ещё заглушки до подключения этих задач.
 - **tracing-appender** — не подключён сознательно (см. «Единый лог»).
