@@ -1,0 +1,10 @@
+# Bind the summarize preprocessor to post-commit message.created events.
+# Condition uses the queue's safe expression evaluator: chat context comes
+# from the chats table (chat.type), text length is character length, and
+# min_text_length / batch parameters come from effective plugin config
+# (defaults + source/chat/project overrides).
+handlers:
+  - preprocessor: summarize
+    schema: schemas/summaries.yaml
+    condition: "chat.type in ['group', 'channel'] and len(text_body) >= min_text_length"
+    mode: batch

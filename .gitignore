@@ -9,6 +9,8 @@
 !/plugins/.gitkeep
 !/plugins/demo_echo/
 !/plugins/demo_echo/**
+!/plugins/ai_summarizer/
+!/plugins/ai_summarizer/**
 /matrix_connectors/*
 !/matrix_connectors/.gitkeep
 !/matrix_connectors/telegram/

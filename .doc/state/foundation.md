@@ -1,6 +1,6 @@
 # Foundation: workspace, конфиг, лог, CLI, bootstrap (задача 01, M0)
 
-**Обновлено:** задача 01 (M0, скелет репозитория); сведения о SQL-слое актуализированы после задачи 02, см. [storage.md](storage.md); задачи 09–11, 15–16 (плагины, MCP core/plugin tools) отражены ниже.
+**Обновлено:** задача 01 (M0, скелет репозитория); сведения о SQL-слое актуализированы после задачи 02, см. [storage.md](storage.md); задачи 09–11, 13–16 (плагины, AI-очередь/ai_summarizer, MCP core/plugin tools) отражены ниже.
 Фактическое состояние кода; планы — в `.doc/plan/`, здесь только реализованное
 и явно помеченное нереализованное.
 
@@ -31,7 +31,7 @@
 | `core/src/ingest.rs` | Matrix-нормализация, единый пакетный ingest и hook seam задачи 04; см. [ingest.md](ingest.md). |
 | `core/src/plugins.rs` | Manifest loader, semver/module checks, SQL AST prefix guard, config и lifecycle задачи 09; см. [plugins.md](plugins.md). |
 | `core/src/plugin_api.rs` | Plugin API, declarative mapper `schemas/*.yaml`, template query engine `TemplateQuery` задачи 10; см. [plugin-api.md](plugin-api.md). |
-| `core/src/ai_queue.rs` | Персистентная AI-очередь и воркеры задачи 13 (`ai_enqueue`, дедуп/кэш, dialect claim, token bucket, retry/backoff, persistent batch/cron, declarative hooks); см. [ai.md](ai.md). |
+| `core/src/ai_queue.rs` | Персистентная AI-очередь и воркеры задачи 13 (`ai_enqueue`, дедуп/кэш, dialect claim, token bucket, retry/backoff, persistent batch/cron, declarative hooks); задача 14 добавила per-source config/`enabled` для declarative hooks и лог enqueue; см. [ai.md](ai.md). |
 | `core/src/plugin_tools.rs` | Declarative plugin MCP-tools (`mcp/*.yaml`, exact `LIMIT :limit`, обязательный bounded limit), preflight дублей/core-tool имён и общий `PluginToolRegistry` задачи 16; см. [mcp.md](mcp.md). |
 | `core/src/projects.rs` | Привязки проектов (`ProjectRepository`) и пересчёт `messages.project_id`/hook `project.assigned` задачи 16; см. [mcp.md](mcp.md). |
 | `core/src/mcp/` | rmcp-сервер (stdio + Streamable HTTP с bearer), read-only core tools v1 (11 шт.), `get_project_stats`, динамические plugin-tools, read-side SQL/SearchProvider-интеграция задач 15–16; см. [mcp.md](mcp.md). |
@@ -39,7 +39,7 @@
 | `tests/cli.rs` | Интеграционные тесты реального бинаря. |
 | `config.yaml` | Конфиг по §17, без секретов (только имена env-переменных). |
 | `core/migrations/{common,sqlite,postgres,mysql}/` | Common core schema и per-backend FTS migrations из задачи 03; раннер миграций реализован в задаче 02. |
-| `data/`, `logs/`, `plugins/`, `matrix_connectors/` | Runtime-каталоги; в git хранятся только `.gitkeep` (`.gitignore` с negations), остальное содержимое не коммитится. Каталоги при необходимости создаёт код (лог — `create_dir_all` родителя). |
+| `data/`, `logs/`, `plugins/`, `matrix_connectors/` | Runtime-каталоги; в git хранятся только `.gitkeep`, отслеживаемые плагины (`plugins/demo_echo/`, `plugins/ai_summarizer/`) и `matrix_connectors/telegram/` через negations в `.gitignore`; остальное содержимое не коммитится. Каталоги при необходимости создаёт код (лог — `create_dir_all` родителя). |
 
 Builtin-плагины по аудиту A1 будут жить модулями внутри `core`, а не
 отдельными крейтами — структура выше это уже предполагает.
@@ -71,10 +71,12 @@ Builtin-плагины по аудиту A1 будут жить модулями
   код модуля — `#[cfg(feature = "media")] pub mod media;`, регистрация хука в
   `serve` также под `cfg`; при выключенном флаге зависимостей модуля в
   бинаре нет (подробности — [media.md](media.md)).
-- `ai` (задачи 12–13) гейтит `core/src/ai.rs`, `core/src/ai_queue.rs` и
+- `ai` (задачи 12–14) гейтит `core/src/ai.rs`, `core/src/ai_queue.rs` и
   optional-зависимость `reqwest` (`default-features = false`,
   `features = ["json"]`, без TLS/ML): конфиг `ai.*`, клиент
-  OpenAI-compatible, prompt pipeline и персистентная очередь/воркеры; при
+  OpenAI-compatible, prompt pipeline, персистентная очередь/воркеры и
+  declarative плагин `plugins/ai_summarizer/` (`requires_modules: [ai]`;
+  тесты `core/tests/ai_summarizer.rs` под `#![cfg(feature = "ai")]`); при
   выключенной фиче модули и зависимость не компилируются (см. [ai.md](ai.md)).
 - `mcp` гейтит `rmcp` и `core/src/mcp/` (задача 15): CLI `mcp`, HTTP MCP в
   `serve`. Остальные бэкенд-крейты (redb и т.д.) подключают их владельцы-задачи (23 и др.).
@@ -177,7 +179,7 @@ Builtin-плагины по аудиту A1 будут жить модулями
 
 | Подкоманда | Поведение сейчас |
 |---|---|
-| `serve [--config <path>]` (дефолт `config.yaml`) | Читает YAML, bootstrap валидирует конфиг, ставит лог, подключает/мигрирует БД, сканирует `connectors_dir`, загружает enabled-плагины (подписки хуков + declarative MCP-tools в общем registry), поднимает объединённый Matrix CS/HS-shim router на `bind:appservice_port`, backfill API router на `bind:api_port` (задача 21, bearer обязателен всегда — даже при `modules.mcp=false`/без feature `mcp`; тот же `server.mcp_bearer_env`, без env — ошибка старта, код 1) и (при `modules.mcp` + feature `mcp`) MCP HTTP router `router_with_registry` на `bind:mcp_port` с тем же bearer и plugin-tools из registry; загружает `driver.yaml` коннекторов, восстанавливает прерванные backfill-джобы, запускает worker и cron-gap-fill (если `backfill.cron` задан/валиден, иначе ошибка старта), CAS root берёт из `files_dir`; при сборке с `--features media` и `modules.media=true` регистрирует post-commit обработчик `attachment.stored`; обслуживает запросы до Ctrl-C и выполняет graceful shutdown всех серверов/задач. Startup-ошибки — stderr и код 1. |
+| `serve [--config <path>]` (дефолт `config.yaml`) | Читает YAML, bootstrap валидирует конфиг, ставит лог, подключает/мигрирует БД, сканирует `connectors_dir`, загружает enabled-плагины (подписки хуков + declarative MCP-tools в общем registry; declarative AI-hooks `ai_summarizer` регистрируются очередью при готовом AI), поднимает объединённый Matrix CS/HS-shim router на `bind:appservice_port`, backfill API router на `bind:api_port` (задача 21, bearer обязателен всегда — даже при `modules.mcp=false`/без feature `mcp`; тот же `server.mcp_bearer_env`, без env — ошибка старта, код 1) и (при `modules.mcp` + feature `mcp`) MCP HTTP router `router_with_registry` на `bind:mcp_port` с тем же bearer и plugin-tools из registry; загружает `driver.yaml` коннекторов, восстанавливает прерванные backfill-джобы, запускает worker и cron-gap-fill (если `backfill.cron` задан/валиден, иначе ошибка старта), CAS root берёт из `files_dir`; при сборке с `--features media` и `modules.media=true` регистрирует post-commit обработчик `attachment.stored`; обслуживает запросы до Ctrl-C и выполняет graceful shutdown всех серверов/задач. Startup-ошибки — stderr и код 1. |
 | `mcp [--config <path>]` | Только при feature `mcp`: подключает/мигрирует БД, загружает enabled-плагины и их declarative MCP-tools, обслуживает read-only core tools + plugin-tools по stdio (rmcp); bearer не нужен, выход по EOF с кодом 0. |
 | `install-plugin <path> [--config <path>]` | Устанавливает каталог через SQL lifecycle loader задачи 09; ошибки операции — код 1. |
 | `list-plugins [--config <path>]` | Выводит установленные плагины, версии, schema_version и enabled. |

@@ -1,6 +1,6 @@
 # Plugin loader и lifecycle (задача 09, M2)
 
-**Обновлено:** 2026-12-17, ветка `feat/16-projects-mcp` (задача 16: declarative MCP-tools/registry; demo_echo tool).
+**Обновлено:** 2026-12-17, ветка `feat/14-summarizer` (задача 14: declarative AI-плагин `ai_summarizer`).
 Фактическое состояние; контракт задачи — `.doc/plan/se-memory/tasks/09-plugin-loader-lifecycle.md`.
 
 ## Модель и границы безопасности
@@ -177,6 +177,62 @@ resolver features); схема должна описывать и структу
   использует portable `TEXT`-колонки; MySQL DDL implicit commit — общее
   ограничение lifecycle.
 
+## Declarative AI-плагин ai_summarizer (задача 14, M3)
+
+- Каталог `plugins/ai_summarizer/` (отслеживается в git исключением из
+  `/plugins/*` в `.gitignore`): `kind: declarative`, `requires_modules: [ai]`,
+  hook `message.created` `post_commit`/`on_error: continue` →
+  `preprocessors/hook/message.created.yaml`, `config_schema: config.schema.json`,
+  whitelist таблиц `ai_summarizer_summaries` и `ai_summarizer_chat_state`.
+  Opt-in в `builtin_plugins` не требуется (declarative); `serve`/`load_enabled`
+  регистрирует preprocessor binding и `register_declarative_hooks`.
+- `config.yaml` + `config.schema.json` — defaults (`enabled: true`,
+  `model: null`, `mode: batch`, `batch {max_messages: 50,
+  max_window_seconds: 3600}`, `min_text_length: 20`, `priority: 50`) и
+  overrides `sources.<source>.chats.<chat|*>` / `projects.<project>` (§10.5,
+  merge defaults → source → chat `*` → chat → project). Валидация raw
+  документа — `jsonschema` через loader.
+- `preprocessors/summarize/prompt.md` — системная инструкция, плейсхолдеры
+  `{{batch}}`/`{{message_json}}`/`{{chat}}`/`{{project}}`/`{{config}}`,
+  требование JSON по схеме и few-shot пример.
+- `preprocessors/hook/message.created.yaml` — condition
+  `chat.type in ['group', 'channel'] and len(text_body) >= min_text_length`
+  (очередь подгружает `chat.type` из `chats`), `mode: batch`; параметры
+  batch/priority/model/enabled берутся из effective-конфига плагина с учётом
+  per-source/chat/project overrides (очередь передаёт `source_id` из
+  chat-контекста).
+- `schemas/summaries.yaml` — mapping в `ai_summarizer_summaries`
+  (`on_conflict: upsert`, `conflict_key: [chat_id, window_start]`), validation
+  JSON Schema (`summary` 10..4000, `message_count >= 1`, `topics` ≤20,
+  `additionalProperties: false`; необязательные эхо-поля chat_id/project_id
+  валидируются, но маппинг их игнорирует), `chat_id`/`project_id`/
+  `window_start`/`model` только из `TaskContext`, `created_at` системный.
+- `migrations/install.sql` создаёт обе таблицы (`VARCHAR`/`BIGINT`/`TEXT`,
+  PK/индексы с префиксом `ai_summarizer_`; индексы названы
+  `ai_summarizer_*`), `uninstall.sql` удаляет только их. Таблица
+  `ai_summarizer_chat_state` пока не обновляется кодом/схемой (зарезервирована
+  под состояние чата).
+- Доработки ядра задачи 14 (`core/src/ai_queue.rs`): per-source config lookup в
+  declarative hooks/очереди (`payload_source_id` из `chat.source_id`),
+  пропуск handler при `enabled: false` в effective-конфиге, передача
+  batch/priority/model из effective-конфига в `EnqueueOpts`, `AiScope.source`
+  при `prepare_request`, info-лог `plugin=<name> hook=... task_id=... "AI
+  task enqueued"` (grep `plugin=ai_summarizer`).
+- Тесты `core/tests/ai_summarizer.rs` (target `ai_summarizer`,
+  `#![cfg(feature = "ai")]`, 5 тестов, SQLite + axum mock): install из
+  `plugins/ai_summarizer`, короткие сообщения ниже `min_text_length` не создают
+  задач, батч 50 длинных через `Ingestor`+`HookEngine` создаёт одну задачу и
+  строку в `ai_summarizer_summaries` (поля/topics/message_count/window_start),
+  подмена `chat_id`/`project_id` в ответе модели игнорируется, рестарт
+  посередине batch-окна (новые HookEngine/loader/queue на той же БД) не теряет
+  задачу и доводит до `done`, невалидный JSON → retry с backoff → `failed` +
+  лог `plugin=ai_summarizer` + `core_hook_failures` без строки в таблице,
+  schema-invalid JSON → retry → `failed` без записи; условия group/channel vs
+  room, `enabled:false` wildcard, per-source/chat и per-project overrides
+  (`min_text_length`, `batch.max_messages`, `priority`). Ручной прогон на
+  реальном локальном endpoint не выполнялся (использовался мок; реальные
+  ключи/сеть не задействовались).
+
 ## Проверки и не входит
 
 `core/tests/plugins_lifecycle.rs` проверяет на SQLite manifest/name/unknown
@@ -205,5 +261,6 @@ Plugin API/mapper реализован задачей 10 (`PluginLoader::plugin_
 [plugin-api.md](plugin-api.md)); declarative plugin MCP-tools и registry
 реализованы задачей 16 (`core/src/plugin_tools.rs`, см. [mcp.md](mcp.md)).
 Демо-плагин `demo_echo` реализован задачей 11 (выше) и получил tool
-`demo_echo_get_seen` в задаче 16. Не реализованы: AI preprocessor execution —
-задача 13. `matrix_connectors/` остаётся отдельной системой процессов.
+`demo_echo_get_seen` в задаче 16. Declarative AI-плагин `ai_summarizer`
+реализован задачей 14 (выше). `matrix_connectors/` остаётся отдельной
+системой процессов.

@@ -2,7 +2,7 @@
 
 **Правило:** файлы в этом каталоге всегда отражают *фактическое* состояние кода в репозитории, а не планы из `.doc/plan/`. Если код изменился — обнови соответствующий state-файл в том же коммите. Не пиши сюда то, чего в коде нет: нереализованное помечай явно как «не реализовано» со ссылкой на задачу плана.
 
-**Обновлено:** задачи 05–13 (CS ingest, HS-shim, Hook Engine, plugin loader, Plugin API/mapper, demo_echo, AI-клиент, AI-очередь/воркеры), 15–16 (MCP core tools, проекты/статистика, declarative plugin-tools), 21 (backfill jobs API, ConnectorDriver, cron gap-fill) и 25 (модуль media), ветка `main`.
+**Обновлено:** задачи 05–14 (CS ingest, HS-shim, Hook Engine, plugin loader, Plugin API/mapper, demo_echo, AI-клиент, AI-очередь/воркеры, declarative AI-плагин `ai_summarizer`), 15–16 (MCP core tools, проекты/статистика, declarative plugin-tools), 21 (backfill jobs API, ConnectorDriver, cron gap-fill) и 25 (модуль media), ветка `feat/14-summarizer`.
 
 ## Домены
 
@@ -13,12 +13,12 @@
 | [schema.md](schema.md) | Таблицы ядра, backend FTS, репозитории и SearchProvider; привязки проектов/пересчёт `messages.project_id` | Реализовано в задаче 03; проектные привязки/stats — задача 16; Plugin API — [plugin-api.md](plugin-api.md) |
 | [ingest.md](ingest.md) | Matrix-нормализация, транзакционная запись, проекции и hook seam | Реализовано в задаче 04 |
 | [hooks.md](hooks.md) | Hook Engine: реестр internal/preprocessor bindings, фазы, ошибки и аудит; declarative AI bindings исполняются очередью (13) | Реализовано в задаче 08; AI queue execution — 13 |
-| [plugins.md](plugins.md) | Plugin kinds, manifest, compile/runtime gates, AST prefix guard, config и lifecycle CLI; builtin demo_echo + declarative MCP-tools (task 16) | Реализовано в задачах 09–11, 16 (schemas — 10, demo_echo — 11); AI execution (13) — [ai.md](ai.md) |
+| [plugins.md](plugins.md) | Plugin kinds, manifest, compile/runtime gates, AST prefix guard, config и lifecycle CLI; builtin demo_echo + declarative MCP-tools (task 16) + declarative AI-плагин `ai_summarizer` (task 14: manifest/config/migrations/prompt/hook/schema) | Реализовано в задачах 09–11, 14, 16 (schemas — 10, demo_echo — 11); AI execution (13) — [ai.md](ai.md) |
 | [plugin-api.md](plugin-api.md) | PluginApi, declarative mapper `schemas/*.yaml`, transforms, template query engine (аудит A6) и интеграция с loader/HookEngine | Реализовано в задаче 10 (демо-плагин 11 — [plugins.md](plugins.md), plugin MCP-tools 16 — [mcp.md](mcp.md)); AI-очередь 13 — [ai.md](ai.md), kv/graph 23/24 отложены |
 | [matrix-cs-ingest.md](matrix-cs-ingest.md) | CS API sink, appservice auth/registry и идемпотентность send | Реализовано в задаче 05 |
 | [hs-shim.md](hs-shim.md) | Matrix homeserver shim, media upload/download и локальный CAS; живой mautrix-гейт | Shim реализован в задаче 06; фаза A ожидает стенд задачи 07 |
 | [media.md](media.md) | Опциональный модуль `media`: feature flag, WebP-превью, метаданные и post-commit триггер `attachment.stored` | Реализовано в задаче 25; ffmpeg/видео duration и транскрипция не входят |
-| [ai.md](ai.md) | AI-клиент и очередь: feature `ai`/reqwest, конфиг `ai.*`, ключ из env, override модели/json_mode, prompt-плейсхолдеры, HTTP `chat/completions`, `prompt_hash`, `core_ai_tasks`/дедуп/кэш, воркеры/claim, rate-limit, retry/backoff, persistent batch/cron, declarative hooks | Реализовано в задачах 12–13; `ai_summarizer` 14 не входит |
+| [ai.md](ai.md) | AI-клиент и очередь: feature `ai`/reqwest, конфиг `ai.*`, ключ из env, override модели/json_mode, prompt-плейсхолдеры, HTTP `chat/completions`, `prompt_hash`, `core_ai_tasks`/дедуп/кэш, воркеры/claim, rate-limit, retry/backoff, persistent batch/cron, declarative hooks, плагин `ai_summarizer` (source/enabled overrides, лог enqueue) | Реализовано в задачах 12–14 |
 | [mcp.md](mcp.md) | MCP-сервер rmcp (stdio + Streamable HTTP с bearer), read-only core tools v1 (11, включая `get_project_stats`), проектные фильтры, declarative plugin-tools и registry, лимиты/курсоры/проекции, SearchProvider-поиск | Реализовано в задачах 15–16; session-tools (20), semantic (24), замер JOIN §21.4 (28) отложены |
 | [backfill.md](backfill.md) | Backfill API на `api_port` с bearer, `ConnectorDriver`/`driver.yaml` (`admin_api|command|config_only`), fixture/mautrix драйверы, очередь джоб с курсором и watermark X-S7, дозирование `batch_pause_ms`, cron gap-fill, бандл `matrix_connectors/telegram/` | Реализовано в задаче 21; живого mautrix/Telegram стенда нет (FR-2.5 ограничение), CLI `backfill` и импортёры — задача 22 |
 

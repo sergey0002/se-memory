@@ -1,10 +1,11 @@
 # AI-клиент, prompt pipeline и очередь (задачи 12–13, M3)
 
-**Обновлено:** 2026-12-17, ветка `feat/13-ai-queue`.
+**Обновлено:** 2026-12-17, ветка `feat/14-summarizer` (задача 14: плагин `ai_summarizer`).
 Фактическое состояние кода; контракты — `.doc/plan/se-memory/tasks/12-ai-config-client.md`
 и `13-ai-queue-worker.md`, ТЗ §11.1/§11.2 (FR-5.1/FR-5.4, FR-5.2/FR-5.3).
 Очередь/воркеры реализованы в задаче 13 (ниже); конкретный плагин
-`ai_summarizer` (14) и семантические эмбеддинги (24) не входят.
+`ai_summarizer` реализован задачей 14 (см. ниже и [plugins.md](plugins.md));
+семантические эмбеддинги (24) не входят.
 
 ## Feature flag и зависимости
 
@@ -354,6 +355,34 @@ VARCHAR. Таблицы задачи 03 (`core_ai_tasks`, `core_ai_active_dedup`
   ошибка условия логируется и пропускает handler. Для `chat.*` при
   наличии `chat_id` подгружается контекст `chats`.
 
+### Плагин ai_summarizer и доработки задачи 14
+
+- `plugins/ai_summarizer/` — declarative AI-плагин: hook
+  `preprocessors/hook/message.created.yaml` (`chat.type in ['group',
+  'channel'] and len(text_body) >= min_text_length`, `mode: batch`),
+  `preprocessors/summarize/prompt.md`, `schemas/summaries.yaml` (upsert в
+  `ai_summarizer_summaries` по `(chat_id, window_start)`, ids из
+  `TaskContext`), миграции `ai_summarizer_summaries` и
+  `ai_summarizer_chat_state`, `config.yaml`/`config.schema.json` (§10.5
+  defaults + per-source/chat/project overrides).
+- В `core/src/ai_queue.rs` declarative hook/queue теперь учитывает
+  `source_id` из `payload.chat.source_id`/`payload.source_id` при чтении
+  effective-конфига плагина (`effective_plugin_config`), пропускает обработку
+  при `enabled: false` в effective-конфиге, переносит `batch`/`priority`/
+  `model` из effective-конфига в `EnqueueOpts` (handler YAML имеет приоритет
+  для `mode`, `batch` — handler.batch, иначе config.batch), передаёт
+  `AiScope.source` в `prepare_request` и пишет info-лог
+  `plugin=<name> hook=<hook> preprocessor=... task_id=... "AI task enqueued"`
+  (grep `plugin=ai_summarizer`). Ошибки/фатальный failed уже логируются с
+  `plugin=<plugin>`.
+- Тесты задачи 14: `core/tests/ai_summarizer.rs` (target `ai_summarizer`,
+  5 тестов) — install/lifecycle, короткий/длинный батч через ingest+хук,
+  ignore подменённых моделью ids, restart посередине batch, невалидный JSON →
+  retry/backoff → failed + лог + `core_hook_failures`, schema-invalid JSON,
+  group/channel/room condition и per-source/chat/project overrides. Ручной
+  реальный endpoint не запускался (мок axum; реальный ключ/сеть не
+  использовались).
+
 ### Конфиг
 
 `AiQueueConfig` (serde defaults, `Serialize`/`Deserialize`): `workers` (2),
@@ -413,8 +442,10 @@ VARCHAR. Таблицы задачи 03 (`core_ai_tasks`, `core_ai_active_dedup`
 
 ## Не реализовано (не выдавать за сделанное)
 
-- Плагин `ai_summarizer`/end-to-end mapper-интеграция — задача 14;
-  `schemas/*.yaml` → `json_schema` для `json_mode=json_schema` автоматически
+- Плагин `ai_summarizer` (задача 14) реализован выше; его
+  `ai_summarizer_chat_state` пока не обновляется, MCP-tools плагина — задача 16
+  (для этого плагина не добавлялись).
+- `schemas/*.yaml` → `json_schema` для `json_mode=json_schema` автоматически
   не связываются (вызывающий передаёт `AiRequest::with_json_schema`).
 - TLS/HTTPS-транспорт: `reqwest` собран без TLS-фич (endpoint §11.1
   локальный HTTP); при необходимости внешнего HTTPS — отдельное решение с
