@@ -15,6 +15,8 @@ use sha2::{Digest, Sha256};
 use sqlx::Error as SqlxError;
 
 use crate::db::{DbError, DbPool, Dialect, is_mysql_duplicate};
+use crate::hooks::{HookEngine, HookEvent};
+use crate::ingest::HookTx;
 
 /// Environment variable read by the per-session stdio launcher (variant C)
 /// to identify the expected session.
@@ -27,6 +29,7 @@ pub const SESSION_BINDING_TOKEN_ENV: &str = "CHATSINK_SESSION_BINDING_TOKEN";
 
 const SESSION_SOURCE_PREFIX: &str = "sessions:";
 const MAX_ID_CHARS: usize = 255;
+const MAX_TOKEN_LIMIT: i64 = 100_000_000;
 
 macro_rules! fetch_optional_row {
     ($pool:expr, $sql:expr, $row:ty, [$($bind:expr),* $(,)?]) => {{
@@ -61,25 +64,6 @@ macro_rules! fetch_all_rows {
             DbPool::MySql(pool) => sqlx::query_as::<_, $row>($sql)
                 $(.bind($bind))*
                 .fetch_all(pool)
-                .await?,
-        }
-    }};
-}
-
-macro_rules! fetch_one_scalar {
-    ($pool:expr, $sql:expr, $ty:ty, [$($bind:expr),* $(,)?]) => {{
-        match $pool {
-            DbPool::Sqlite(pool) => sqlx::query_scalar::<_, $ty>($sql)
-                $(.bind($bind))*
-                .fetch_one(pool)
-                .await?,
-            DbPool::Postgres(pool) => sqlx::query_scalar::<_, $ty>($sql)
-                $(.bind($bind))*
-                .fetch_one(pool)
-                .await?,
-            DbPool::MySql(pool) => sqlx::query_scalar::<_, $ty>($sql)
-                $(.bind($bind))*
-                .fetch_one(pool)
                 .await?,
         }
     }};
@@ -131,6 +115,12 @@ pub enum SessionError {
     MissingSessionToken,
     #[error("failed to generate binding token: {0}")]
     Rng(String),
+    #[error("binding transport is not valid for this authentication channel")]
+    TransportMismatch,
+    #[error("active matrix binding already exists for this room/thread")]
+    BindingConflict,
+    #[error("project assignment hook rejected the change: {0}")]
+    Hook(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -198,6 +188,131 @@ impl RegisterSession {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ValidatedRegister {
+    harness: String,
+    external_session_id: String,
+    project_id: Option<String>,
+    parent_session_id: Option<String>,
+    agent_kind: Option<String>,
+    cwd: Option<String>,
+    repo: Option<String>,
+    branch: Option<String>,
+    model: Option<String>,
+    context_limit_tokens: Option<i64>,
+    compact_threshold_tokens: Option<i64>,
+    status: Option<String>,
+    started_at: Option<String>,
+    ended_at: Option<String>,
+    title: Option<String>,
+}
+
+fn trim_nonempty(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn validate_varchar_optional(
+    raw: Option<&str>,
+    field: &str,
+    max: usize,
+) -> Result<Option<String>, SessionError> {
+    match raw.and_then(trim_nonempty) {
+        Some(value) => {
+            validate_required(&value, field, max)?;
+            Ok(Some(value))
+        }
+        None => Ok(None),
+    }
+}
+
+fn validate_timestamp_optional(
+    raw: Option<&str>,
+    field: &str,
+) -> Result<Option<String>, SessionError> {
+    match raw.and_then(trim_nonempty) {
+        Some(value) => {
+            validate_required(&value, field, 64)?;
+            Ok(Some(value))
+        }
+        None => Ok(None),
+    }
+}
+
+fn validate_token_limit(raw: Option<i64>, field: &str) -> Result<Option<i64>, SessionError> {
+    if let Some(value) = raw {
+        if value < 0 {
+            return Err(SessionError::InvalidField(format!(
+                "{field} must not be negative"
+            )));
+        }
+        if value > MAX_TOKEN_LIMIT {
+            return Err(SessionError::InvalidField(format!(
+                "{field} exceeds {MAX_TOKEN_LIMIT}"
+            )));
+        }
+    }
+    Ok(raw)
+}
+
+fn validate_register(input: &RegisterSession) -> Result<ValidatedRegister, SessionError> {
+    let harness = input.harness.trim().to_string();
+    validate_harness(&harness)?;
+    let external_session_id = input.external_session_id.trim().to_string();
+    validate_required(&external_session_id, "external_session_id", MAX_ID_CHARS)?;
+    let agent_kind = match input.agent_kind.as_deref() {
+        Some(kind) => {
+            let kind = kind.trim();
+            validate_agent_kind(kind)?;
+            Some(kind.to_string())
+        }
+        None => None,
+    };
+    let project_id =
+        validate_varchar_optional(input.project_id.as_deref(), "project_id", MAX_ID_CHARS)?;
+    let parent_session_id = validate_varchar_optional(
+        input.parent_session_id.as_deref(),
+        "parent_session_id",
+        MAX_ID_CHARS,
+    )?;
+    let status = validate_varchar_optional(input.status.as_deref(), "status", 32)?;
+    let branch = validate_varchar_optional(input.branch.as_deref(), "branch", 255)?;
+    let model = validate_varchar_optional(input.model.as_deref(), "model", 255)?;
+    let cwd = input.cwd.as_deref().and_then(trim_nonempty);
+    let repo = input.repo.as_deref().and_then(trim_nonempty);
+    let started_at = validate_timestamp_optional(input.started_at.as_deref(), "started_at")?;
+    let ended_at = validate_timestamp_optional(input.ended_at.as_deref(), "ended_at")?;
+    let title = input.title.as_deref().and_then(trim_nonempty);
+    let context_limit_tokens =
+        validate_token_limit(input.context_limit_tokens, "context_limit_tokens")?;
+    let compact_threshold_tokens =
+        validate_token_limit(input.compact_threshold_tokens, "compact_threshold_tokens")?;
+    if let (Some(limit), Some(threshold)) = (context_limit_tokens, compact_threshold_tokens)
+        && threshold > limit
+    {
+        return Err(SessionError::InvalidField(
+            "compact_threshold_tokens must not exceed context_limit_tokens".to_string(),
+        ));
+    }
+    Ok(ValidatedRegister {
+        harness,
+        external_session_id,
+        project_id,
+        parent_session_id,
+        agent_kind,
+        cwd,
+        repo,
+        branch,
+        model,
+        context_limit_tokens,
+        compact_threshold_tokens,
+        status,
+        started_at,
+        ended_at,
+        title,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionBinding {
     pub binding_id: String,
@@ -245,11 +360,21 @@ impl CreateBinding {
 }
 
 /// Result of `create_binding`: the token is plaintext and returned exactly
-/// once; only its SHA-256 hash is persisted.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// once; only its SHA-256 hash is persisted. `Debug` redacts the token.
+#[derive(Clone, PartialEq, Eq)]
 pub struct CreatedBinding {
     pub binding: SessionBinding,
     pub token: String,
+}
+
+impl std::fmt::Debug for CreatedBinding {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CreatedBinding")
+            .field("binding", &self.binding)
+            .field("token", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Server-resolved request scope. Never built from tool arguments.
@@ -321,7 +446,9 @@ impl StdioSessionEnv {
         let Some(token) = self.token.as_deref().filter(|value| !value.is_empty()) else {
             return Err(SessionError::MissingSessionToken);
         };
-        let scope = SessionRegistry::new(pool).authenticate_token(token).await?;
+        let scope = SessionRegistry::new(pool)
+            .authenticate_token_for_transport(token, "stdio")
+            .await?;
         if let Some(expected) = self.session_id.as_deref()
             && expected != scope.session_id
         {
@@ -350,6 +477,33 @@ struct SessionRow {
     ended_at: Option<String>,
     created_at: String,
     updated_at: String,
+}
+
+macro_rules! decode_session_row {
+    ($row:expr) => {{
+        use sqlx::Row as _;
+        let row = $row;
+        Ok::<SessionRow, sqlx::Error>(SessionRow {
+            session_id: row.try_get("session_id")?,
+            chat_id: row.try_get("chat_id")?,
+            project_id: row.try_get("project_id")?,
+            parent_session_id: row.try_get("parent_session_id")?,
+            external_session_id: row.try_get("external_session_id")?,
+            harness: row.try_get("harness")?,
+            agent_kind: row.try_get("agent_kind")?,
+            cwd: row.try_get("cwd")?,
+            repo: row.try_get("repo")?,
+            branch: row.try_get("branch")?,
+            model: row.try_get("model")?,
+            context_limit_tokens: row.try_get("context_limit_tokens")?,
+            compact_threshold_tokens: row.try_get("compact_threshold_tokens")?,
+            status: row.try_get("status")?,
+            started_at: row.try_get("started_at")?,
+            ended_at: row.try_get("ended_at")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
+        })
+    }};
 }
 
 macro_rules! fetch_session_optional {
@@ -576,333 +730,457 @@ fn is_unique_violation(error: &SqlxError) -> bool {
 }
 
 /// Core session registry / bindings repository.
-pub struct SessionRegistry<'a> {
-    pool: &'a DbPool,
-}
+macro_rules! register_tx_body {
+    ($tx:expr, $dialect:expr, $hook_variant:ident, $input:expr, $now:expr, $hooks:expr) => {{
+        let dialect: Dialect = $dialect;
+        let input: &ValidatedRegister = $input;
+        let now: &str = $now;
 
-impl<'a> SessionRegistry<'a> {
-    pub fn new(pool: &'a DbPool) -> Self {
-        Self { pool }
-    }
-
-    /// Register or update a session by `(harness, external_session_id)`.
-    /// Creates a synthetic per-harness source and a `chats(chat_type='session')`
-    /// row on first registration; repeated calls return the same session_id
-    /// and chat_id without creating duplicates.
-    pub async fn register(&self, input: RegisterSession) -> Result<AgentSession, SessionError> {
-        let harness = input.harness.trim().to_string();
-        let external_session_id = input.external_session_id.trim().to_string();
-        validate_harness(&harness)?;
-        validate_required(&external_session_id, "external_session_id", MAX_ID_CHARS)?;
-        let agent_kind = match input.agent_kind.as_deref() {
-            Some(kind) => {
-                validate_agent_kind(kind)?;
-                Some(kind.to_string())
-            }
-            None => None,
-        };
-        if let Some(status) = input.status.as_deref() {
-            validate_required(status.trim(), "status", 32)?;
-        }
         if let Some(project_id) = input.project_id.as_deref() {
-            validate_required(project_id.trim(), "project_id", MAX_ID_CHARS)?;
-            let count = fetch_one_scalar!(
-                self.pool,
-                &format!(
-                    "SELECT COUNT(*) FROM projects WHERE project_id = {}",
-                    p(self.pool.dialect(), 1)
-                ),
-                i64,
-                [project_id]
+            let sql = format!(
+                "SELECT COUNT(*) FROM projects WHERE project_id = {}",
+                p(dialect, 1)
             );
+            let count: i64 = sqlx::query_scalar(&sql)
+                .bind(project_id)
+                .fetch_one(&mut **$tx)
+                .await?;
             if count == 0 {
                 return Err(SessionError::ProjectNotFound(project_id.to_string()));
             }
         }
         if let Some(parent_id) = input.parent_session_id.as_deref() {
-            validate_required(parent_id.trim(), "parent_session_id", MAX_ID_CHARS)?;
-            if self.get_session(parent_id).await?.is_none() {
+            let sql = format!(
+                "SELECT COUNT(*) FROM agent_sessions WHERE session_id = {}",
+                p(dialect, 1)
+            );
+            let count: i64 = sqlx::query_scalar(&sql)
+                .bind(parent_id)
+                .fetch_one(&mut **$tx)
+                .await?;
+            if count == 0 {
                 return Err(SessionError::ParentNotFound(parent_id.to_string()));
             }
         }
 
-        let now = now_iso();
-        let dialect = self.pool.dialect();
-
-        if let Some(existing) = self
-            .find_session_by_external(&harness, &external_session_id)
+        let find_sql = format!(
+            "SELECT {SESSION_COLUMNS} FROM agent_sessions WHERE harness = {} AND external_session_id = {}",
+            p(dialect, 1),
+            p(dialect, 2)
+        );
+        let existing = sqlx::query(&find_sql)
+            .bind(&input.harness)
+            .bind(&input.external_session_id)
+            .fetch_optional(&mut **$tx)
             .await?
-        {
-            self.apply_session_update(&existing.session_id, &input, agent_kind.as_deref(), &now)
+            .map(|row| decode_session_row!(row).map(session_from_row))
+            .transpose()?;
+
+        let (session_id, chat_id) = if let Some(existing) = existing {
+            let sql = session_update_sql(dialect);
+            sqlx::query(&sql)
+                .bind(input.project_id.as_deref())
+                .bind(input.parent_session_id.as_deref())
+                .bind(input.agent_kind.as_deref())
+                .bind(input.cwd.as_deref())
+                .bind(input.repo.as_deref())
+                .bind(input.branch.as_deref())
+                .bind(input.model.as_deref())
+                .bind(input.context_limit_tokens)
+                .bind(input.compact_threshold_tokens)
+                .bind(input.status.as_deref())
+                .bind(input.ended_at.as_deref())
+                .bind(now)
+                .bind(&existing.session_id)
+                .execute(&mut **$tx)
                 .await?;
-            let updated = self
-                .get_session(&existing.session_id)
+            (existing.session_id, existing.chat_id)
+        } else {
+            let source_id = format!("{SESSION_SOURCE_PREFIX}{}", input.harness);
+            let display_name = format!("Session harness {}", input.harness);
+            let (_, source_conflict) = dialect
+                .upsert_clause(&["source_id"], &["display_name", "updated_at"], false)
+                .map_err(invalid_upsert)?;
+            let source_sql = format!(
+                "INSERT INTO sources (source_id, source_type, external_id, display_name, avatar_sha256, config, created_at, updated_at) VALUES ({}) {source_conflict}",
+                placeholders(dialect, 8)
+            );
+            sqlx::query(&source_sql)
+                .bind(&source_id)
+                .bind("session")
+                .bind(Some(input.harness.as_str()))
+                .bind(Some(display_name.as_str()))
+                .bind(Option::<&str>::None)
+                .bind(Option::<&str>::None)
+                .bind(now)
+                .bind(now)
+                .execute(&mut **$tx)
+                .await?;
+
+            let insert_title = input
+                .title
+                .as_deref()
+                .unwrap_or(input.external_session_id.as_str());
+            let (_, chat_conflict) = dialect
+                .upsert_clause(
+                    &["source_id", "external_id"],
+                    &["chat_type", "updated_at"],
+                    false,
+                )
+                .map_err(invalid_upsert)?;
+            let chat_sql = format!(
+                "INSERT INTO chats (chat_id, source_id, external_id, chat_type, title, topic, avatar_sha256, is_archived, last_activity_ts, backfill_cursor, metadata, created_at, updated_at) VALUES ({}) {chat_conflict}",
+                placeholders(dialect, 13)
+            );
+            let new_chat_id = crate::new_ulid();
+            sqlx::query(&chat_sql)
+                .bind(&new_chat_id)
+                .bind(&source_id)
+                .bind(Some(input.external_session_id.as_str()))
+                .bind("session")
+                .bind(Some(insert_title))
+                .bind(Option::<&str>::None)
+                .bind(Option::<&str>::None)
+                .bind(false)
+                .bind(Option::<i64>::None)
+                .bind(Option::<&str>::None)
+                .bind(Option::<&str>::None)
+                .bind(now)
+                .bind(now)
+                .execute(&mut **$tx)
+                .await?;
+            let chat_select_sql = format!(
+                "SELECT chat_id FROM chats WHERE source_id = {} AND external_id = {}",
+                p(dialect, 1),
+                p(dialect, 2)
+            );
+            let chat_id: String = sqlx::query_scalar(&chat_select_sql)
+                .bind(&source_id)
+                .bind(&input.external_session_id)
+                .fetch_one(&mut **$tx)
+                .await?;
+
+            let session_id = crate::new_ulid();
+            let insert_sql = format!(
+                "INSERT INTO agent_sessions (session_id, chat_id, project_id, parent_session_id, \
+                 external_session_id, harness, agent_kind, cwd, repo, branch, model, \
+                 context_limit_tokens, compact_threshold_tokens, status, started_at, ended_at, \
+                 created_at, updated_at) VALUES ({})",
+                placeholders(dialect, 18)
+            );
+            let insert_sql = if dialect == Dialect::Sqlite || dialect == Dialect::Postgres {
+                format!("{insert_sql} ON CONFLICT (harness, external_session_id) DO NOTHING")
+            } else {
+                format!("{insert_sql} ON DUPLICATE KEY UPDATE session_id = session_id")
+            };
+            let status = input.status.as_deref().unwrap_or("active");
+            let started_at = input
+                .started_at
+                .as_deref()
+                .unwrap_or(now)
+                .to_string();
+            sqlx::query(&insert_sql)
+                .bind(&session_id)
+                .bind(&chat_id)
+                .bind(input.project_id.as_deref())
+                .bind(input.parent_session_id.as_deref())
+                .bind(&input.external_session_id)
+                .bind(&input.harness)
+                .bind(input.agent_kind.as_deref().unwrap_or("main"))
+                .bind(input.cwd.as_deref())
+                .bind(input.repo.as_deref())
+                .bind(input.branch.as_deref())
+                .bind(input.model.as_deref())
+                .bind(input.context_limit_tokens)
+                .bind(input.compact_threshold_tokens)
+                .bind(status)
+                .bind(&started_at)
+                .bind(input.ended_at.as_deref())
+                .bind(now)
+                .bind(now)
+                .execute(&mut **$tx)
+                .await?;
+
+            let row = sqlx::query(&find_sql)
+                .bind(&input.harness)
+                .bind(&input.external_session_id)
+                .fetch_optional(&mut **$tx)
                 .await?
-                .ok_or_else(|| SessionError::SessionNotFound(existing.session_id.clone()))?;
-            if let Some(project_id) = input.project_id.as_deref() {
-                self.sync_project_chat(&updated.chat_id, project_id, &now)
+                .ok_or_else(|| {
+                    SessionError::SessionNotFound(format!(
+                        "{}/{}",
+                        input.harness, input.external_session_id
+                    ))
+                })?;
+            let session = session_from_row(decode_session_row!(row)?);
+            let update_sql = session_update_sql(dialect);
+            sqlx::query(&update_sql)
+                .bind(input.project_id.as_deref())
+                .bind(input.parent_session_id.as_deref())
+                .bind(input.agent_kind.as_deref())
+                .bind(input.cwd.as_deref())
+                .bind(input.repo.as_deref())
+                .bind(input.branch.as_deref())
+                .bind(input.model.as_deref())
+                .bind(input.context_limit_tokens)
+                .bind(input.compact_threshold_tokens)
+                .bind(input.status.as_deref())
+                .bind(input.ended_at.as_deref())
+                .bind(now)
+                .bind(&session.session_id)
+                .execute(&mut **$tx)
+                .await?;
+            (session.session_id, session.chat_id)
+        };
+
+        if let Some(title) = input.title.as_deref() {
+            let title_sql = format!(
+                "UPDATE chats SET title = {}, updated_at = {} WHERE chat_id = {}",
+                p(dialect, 1),
+                p(dialect, 2),
+                p(dialect, 3)
+            );
+            sqlx::query(&title_sql)
+                .bind(title)
+                .bind(now)
+                .bind(&chat_id)
+                .execute(&mut **$tx)
+                .await?;
+        }
+
+        if let Some(project_id) = input.project_id.as_deref() {
+            let rows_sql = format!(
+                "SELECT project_id, role FROM project_chats WHERE chat_id = {}",
+                p(dialect, 1)
+            );
+            let rows: Vec<(String, Option<String>)> = sqlx::query_as(&rows_sql)
+                .bind(&chat_id)
+                .fetch_all(&mut **$tx)
+                .await?;
+            let old_session_projects: Vec<String> = rows
+                .iter()
+                .filter(|(pid, role)| {
+                    pid != project_id && role.as_deref() == Some("session")
+                })
+                .map(|(pid, _)| pid.clone())
+                .collect();
+            for old_project in &old_session_projects {
+                let delete_sql = format!(
+                    "DELETE FROM project_chats WHERE project_id = {} AND chat_id = {} AND role = {}",
+                    p(dialect, 1),
+                    p(dialect, 2),
+                    p(dialect, 3)
+                );
+                sqlx::query(&delete_sql)
+                    .bind(old_project)
+                    .bind(&chat_id)
+                    .bind("session")
+                    .execute(&mut **$tx)
                     .await?;
             }
-            return Ok(updated);
+            let already_linked = rows
+                .iter()
+                .any(|(pid, _)| pid == project_id);
+            let mut new_assigned = false;
+            if !already_linked {
+                let (_, conflict) = dialect
+                    .upsert_clause(&["project_id", "chat_id"], &["role"], true)
+                    .map_err(invalid_upsert)?;
+                let insert_sql = format!(
+                    "INSERT INTO project_chats (project_id, chat_id, role, assigned_at) VALUES ({}) {conflict}",
+                    placeholders(dialect, 4)
+                );
+                let affected = sqlx::query(&insert_sql)
+                    .bind(project_id)
+                    .bind(&chat_id)
+                    .bind("session")
+                    .bind(now)
+                    .execute(&mut **$tx)
+                    .await?
+                    .rows_affected();
+                new_assigned = affected > 0;
+            }
+            if !old_session_projects.is_empty() || new_assigned {
+                let count_sql = format!(
+                    "SELECT COUNT(*) FROM project_chats WHERE chat_id = {}",
+                    p(dialect, 1)
+                );
+                let count: i64 = sqlx::query_scalar(&count_sql)
+                    .bind(&chat_id)
+                    .fetch_one(&mut **$tx)
+                    .await?;
+                let target = if count == 1 {
+                    Some(project_id)
+                } else {
+                    None
+                };
+                let recalc_sql = format!(
+                    "UPDATE messages SET project_id = {} WHERE chat_id = {}",
+                    p(dialect, 1),
+                    p(dialect, 2)
+                );
+                sqlx::query(&recalc_sql)
+                    .bind(target)
+                    .bind(&chat_id)
+                    .execute(&mut **$tx)
+                    .await?;
+                if let Some(engine) = $hooks {
+                    for old_project in &old_session_projects {
+                        let event = HookEvent::new(
+                            "project.assigned",
+                            serde_json::json!({
+                                "project_id": old_project,
+                                "chat_id": chat_id,
+                            }),
+                        );
+                        let mut hook_tx = HookTx::$hook_variant(&mut **$tx);
+                        engine
+                            .emit_pre_commit(&mut hook_tx, std::slice::from_ref(&event))
+                            .await
+                            .map_err(|error| SessionError::Hook(error.to_string()))?;
+                    }
+                    if new_assigned {
+                        let event = HookEvent::new(
+                            "project.assigned",
+                            serde_json::json!({
+                                "project_id": project_id,
+                                "chat_id": chat_id,
+                            }),
+                        );
+                        let mut hook_tx = HookTx::$hook_variant(&mut **$tx);
+                        engine
+                            .emit_pre_commit(&mut hook_tx, std::slice::from_ref(&event))
+                            .await
+                            .map_err(|error| SessionError::Hook(error.to_string()))?;
+                    }
+                }
+            }
         }
 
-        // First registration (or a race with one): upsert the synthetic
-        // source and session chat by their natural keys, then insert the
-        // session with conflict-do-nothing so concurrent callers converge on
-        // one row.
-        let source_id = format!("{SESSION_SOURCE_PREFIX}{harness}");
-        let display_name = format!("Session harness {harness}");
-        let (_, source_conflict) = dialect
-            .upsert_clause(&["source_id"], &["display_name", "updated_at"], false)
-            .map_err(invalid_upsert)?;
-        let source_sql = format!(
-            "INSERT INTO sources (source_id, source_type, external_id, display_name, avatar_sha256, config, created_at, updated_at) VALUES ({}) {source_conflict}",
-            placeholders(dialect, 8)
+        let final_sql = format!(
+            "SELECT {SESSION_COLUMNS} FROM agent_sessions WHERE session_id = {}",
+            p(dialect, 1)
         );
-        execute_rows!(
-            self.pool,
-            &source_sql,
-            [
-                &source_id,
-                "session",
-                Some(harness.as_str()),
-                Some(display_name.as_str()),
-                Option::<&str>::None,
-                Option::<&str>::None,
-                &now,
-                &now
-            ]
-        );
-
-        let title = input
-            .title
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or(external_session_id.as_str());
-        let (_, chat_conflict) = dialect
-            .upsert_clause(
-                &["source_id", "external_id"],
-                &["chat_type", "title", "updated_at"],
-                false,
-            )
-            .map_err(invalid_upsert)?;
-        let chat_sql = format!(
-            "INSERT INTO chats (chat_id, source_id, external_id, chat_type, title, topic, avatar_sha256, is_archived, last_activity_ts, backfill_cursor, metadata, created_at, updated_at) VALUES ({}) {chat_conflict}",
-            placeholders(dialect, 13)
-        );
-        let new_chat_id = crate::new_ulid();
-        execute_rows!(
-            self.pool,
-            &chat_sql,
-            [
-                &new_chat_id,
-                &source_id,
-                Some(external_session_id.as_str()),
-                "session",
-                Some(title),
-                Option::<&str>::None,
-                Option::<&str>::None,
-                false,
-                Option::<i64>::None,
-                Option::<&str>::None,
-                Option::<&str>::None,
-                &now,
-                &now
-            ]
-        );
-        let chat_sql_select = format!(
-            "SELECT chat_id FROM chats WHERE source_id = {} AND external_id = {}",
-            p(dialect, 1),
-            p(dialect, 2)
-        );
-        let chat_id = fetch_one_scalar!(
-            self.pool,
-            &chat_sql_select,
-            String,
-            [&source_id, &external_session_id]
-        );
-
-        let session_id = crate::new_ulid();
-        let connect = format!(
-            "INSERT INTO agent_sessions (session_id, chat_id, project_id, parent_session_id, \
-             external_session_id, harness, agent_kind, cwd, repo, branch, model, \
-             context_limit_tokens, compact_threshold_tokens, status, started_at, ended_at, \
-             created_at, updated_at) VALUES ({})",
-            placeholders(dialect, 18)
-        );
-        let connect = if dialect == Dialect::Sqlite || dialect == Dialect::Postgres {
-            format!("{connect} ON CONFLICT (harness, external_session_id) DO NOTHING")
-        } else {
-            format!("{connect} ON DUPLICATE KEY UPDATE session_id = session_id")
-        };
-        let status = input
-            .status
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or("active");
-        let started_at = input
-            .started_at
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| now.clone());
-        execute_rows!(
-            self.pool,
-            &connect,
-            [
-                &session_id,
-                &chat_id,
-                input.project_id.as_deref(),
-                input.parent_session_id.as_deref(),
-                &external_session_id,
-                &harness,
-                agent_kind.as_deref().unwrap_or("main"),
-                input.cwd.as_deref(),
-                input.repo.as_deref(),
-                input.branch.as_deref(),
-                input.model.as_deref(),
-                input.context_limit_tokens,
-                input.compact_threshold_tokens,
-                status,
-                &started_at,
-                input.ended_at.as_deref(),
-                &now,
-                &now
-            ]
-        );
-
-        // The conflict-do-nothing path may have converged on a concurrent
-        // caller's row; re-read and apply the same coalescing update.
-        let session = self
-            .find_session_by_external(&harness, &external_session_id)
+        let row = sqlx::query(&final_sql)
+            .bind(&session_id)
+            .fetch_optional(&mut **$tx)
             .await?
-            .ok_or_else(|| {
-                SessionError::SessionNotFound(format!("{harness}/{external_session_id}"))
-            })?;
-        self.apply_session_update(&session.session_id, &input, agent_kind.as_deref(), &now)
-            .await?;
-        let session = self
-            .get_session(&session.session_id)
-            .await?
-            .ok_or_else(|| SessionError::SessionNotFound(session.session_id.clone()))?;
-        if let Some(project_id) = input.project_id.as_deref() {
-            self.sync_project_chat(&session.chat_id, project_id, &now)
-                .await?;
+            .ok_or_else(|| SessionError::SessionNotFound(session_id.clone()))?;
+        Ok::<AgentSession, SessionError>(session_from_row(decode_session_row!(row)?))
+    }};
+}
+
+macro_rules! finish_register_tx {
+    ($tx:expr, $result:expr) => {{
+        match $result {
+            Ok(session) => {
+                $tx.commit().await?;
+                Ok(session)
+            }
+            Err(error) => {
+                let _ = $tx.rollback().await;
+                Err(error)
+            }
         }
-        Ok(session)
+    }};
+}
+
+fn session_update_sql(dialect: Dialect) -> String {
+    format!(
+        "UPDATE agent_sessions SET \
+         project_id = COALESCE({}, project_id), \
+         parent_session_id = COALESCE({}, parent_session_id), \
+         agent_kind = COALESCE({}, agent_kind), \
+         cwd = COALESCE({}, cwd), \
+         repo = COALESCE({}, repo), \
+         branch = COALESCE({}, branch), \
+         model = COALESCE({}, model), \
+         context_limit_tokens = COALESCE({}, context_limit_tokens), \
+         compact_threshold_tokens = COALESCE({}, compact_threshold_tokens), \
+         status = COALESCE({}, status), \
+         ended_at = COALESCE({}, ended_at), \
+         updated_at = {} WHERE session_id = {}",
+        p(dialect, 1),
+        p(dialect, 2),
+        p(dialect, 3),
+        p(dialect, 4),
+        p(dialect, 5),
+        p(dialect, 6),
+        p(dialect, 7),
+        p(dialect, 8),
+        p(dialect, 9),
+        p(dialect, 10),
+        p(dialect, 11),
+        p(dialect, 12),
+        p(dialect, 13)
+    )
+}
+
+pub struct SessionRegistry<'a> {
+    pool: &'a DbPool,
+    hooks: Option<&'a HookEngine>,
+}
+
+impl<'a> SessionRegistry<'a> {
+    pub fn new(pool: &'a DbPool) -> Self {
+        Self { pool, hooks: None }
     }
 
-    async fn apply_session_update(
-        &self,
-        session_id: &str,
-        input: &RegisterSession,
-        agent_kind: Option<&str>,
-        now: &str,
-    ) -> Result<(), SessionError> {
-        let dialect = self.pool.dialect();
-        let sql = format!(
-            "UPDATE agent_sessions SET \
-             project_id = COALESCE({}, project_id), \
-             parent_session_id = COALESCE({}, parent_session_id), \
-             agent_kind = COALESCE({}, agent_kind), \
-             cwd = COALESCE({}, cwd), \
-             repo = COALESCE({}, repo), \
-             branch = COALESCE({}, branch), \
-             model = COALESCE({}, model), \
-             context_limit_tokens = COALESCE({}, context_limit_tokens), \
-             compact_threshold_tokens = COALESCE({}, compact_threshold_tokens), \
-             status = COALESCE({}, status), \
-             ended_at = COALESCE({}, ended_at), \
-             updated_at = {} WHERE session_id = {}",
-            p(dialect, 1),
-            p(dialect, 2),
-            p(dialect, 3),
-            p(dialect, 4),
-            p(dialect, 5),
-            p(dialect, 6),
-            p(dialect, 7),
-            p(dialect, 8),
-            p(dialect, 9),
-            p(dialect, 10),
-            p(dialect, 11),
-            p(dialect, 12),
-            p(dialect, 13)
-        );
-        let status = input
-            .status
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty());
-        execute_rows!(
-            self.pool,
-            &sql,
-            [
-                input.project_id.as_deref(),
-                input.parent_session_id.as_deref(),
-                agent_kind,
-                input.cwd.as_deref(),
-                input.repo.as_deref(),
-                input.branch.as_deref(),
-                input.model.as_deref(),
-                input.context_limit_tokens,
-                input.compact_threshold_tokens,
-                status,
-                input.ended_at.as_deref(),
-                now,
-                session_id
-            ]
-        );
-        Ok(())
+    /// Registry that emits pre-commit `project.assigned` events through the
+    /// hook engine when a session's project binding changes.
+    pub fn with_hooks(pool: &'a DbPool, hooks: &'a HookEngine) -> Self {
+        Self {
+            pool,
+            hooks: Some(hooks),
+        }
     }
 
-    async fn sync_project_chat(
-        &self,
-        chat_id: &str,
-        project_id: &str,
-        now: &str,
-    ) -> Result<(), SessionError> {
-        let dialect = self.pool.dialect();
-        let delete_sql = format!(
-            "DELETE FROM project_chats WHERE chat_id = {} AND role = {} AND project_id <> {}",
-            p(dialect, 1),
-            p(dialect, 2),
-            p(dialect, 3)
-        );
-        execute_rows!(self.pool, &delete_sql, [chat_id, "session", project_id]);
-        let (_, conflict) = dialect
-            .upsert_clause(&["project_id", "chat_id"], &["role", "assigned_at"], false)
-            .map_err(invalid_upsert)?;
-        let upsert_sql = format!(
-            "INSERT INTO project_chats (project_id, chat_id, role, assigned_at) VALUES ({}) {conflict}",
-            placeholders(dialect, 4)
-        );
-        execute_rows!(
-            self.pool,
-            &upsert_sql,
-            [project_id, chat_id, "session", now]
-        );
-        // Keep the denormalized fast-path consistent with the documented
-        // single-project/zero-or-multi-project rule.
-        let count = fetch_one_scalar!(
-            self.pool,
-            &format!(
-                "SELECT COUNT(*) FROM project_chats WHERE chat_id = {}",
-                p(dialect, 1)
-            ),
-            i64,
-            [chat_id]
-        );
-        let target = if count == 1 { Some(project_id) } else { None };
-        let update_sql = format!(
-            "UPDATE messages SET project_id = {} WHERE chat_id = {}",
-            p(dialect, 1),
-            p(dialect, 2)
-        );
-        execute_rows!(self.pool, &update_sql, [target, chat_id]);
-        Ok(())
+    /// Register or update a session by `(harness, external_session_id)` inside
+    /// one transaction together with its synthetic source, session chat and
+    /// project binding (reusing the `project.assigned`/recalc contract).
+    pub async fn register(&self, input: RegisterSession) -> Result<AgentSession, SessionError> {
+        let validated = validate_register(&input)?;
+        let now = now_iso();
+        match self.pool {
+            DbPool::Sqlite(pool) => {
+                let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+                let result = async {
+                    register_tx_body!(
+                        &mut tx,
+                        Dialect::Sqlite,
+                        Sqlite,
+                        &validated,
+                        &now,
+                        self.hooks
+                    )
+                }
+                .await;
+                finish_register_tx!(tx, result)
+            }
+            DbPool::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                let result = async {
+                    register_tx_body!(
+                        &mut tx,
+                        Dialect::Postgres,
+                        Postgres,
+                        &validated,
+                        &now,
+                        self.hooks
+                    )
+                }
+                .await;
+                finish_register_tx!(tx, result)
+            }
+            DbPool::MySql(pool) => {
+                let mut tx = pool.begin().await?;
+                let result = async {
+                    register_tx_body!(&mut tx, Dialect::MySql, MySql, &validated, &now, self.hooks)
+                }
+                .await;
+                finish_register_tx!(tx, result)
+            }
+        }
     }
 
     pub async fn get_session(
@@ -976,6 +1254,76 @@ impl<'a> SessionRegistry<'a> {
         }
         if self.get_session(&input.session_id).await?.is_none() {
             return Err(SessionError::SessionNotFound(input.session_id));
+        }
+        if transport == "matrix" {
+            let dialect = self.pool.dialect();
+            let sql = match thread_root_event_id.as_deref() {
+                Some(_) => format!(
+                    "SELECT binding_id FROM session_bindings \
+                     WHERE transport = {} AND room_id = {} AND thread_root_event_id = {} \
+                       AND revoked_at IS NULL LIMIT 1",
+                    p(dialect, 1),
+                    p(dialect, 2),
+                    p(dialect, 3)
+                ),
+                None => format!(
+                    "SELECT binding_id FROM session_bindings \
+                     WHERE transport = {} AND room_id = {} AND thread_root_event_id IS NULL \
+                       AND revoked_at IS NULL LIMIT 1",
+                    p(dialect, 1),
+                    p(dialect, 2)
+                ),
+            };
+            let existing: Option<String> = match (thread_root_event_id.as_deref(), self.pool) {
+                (Some(root), DbPool::Sqlite(pool)) => {
+                    sqlx::query_scalar(&sql)
+                        .bind("matrix")
+                        .bind(room_id.as_deref())
+                        .bind(root)
+                        .fetch_optional(pool)
+                        .await?
+                }
+                (Some(root), DbPool::Postgres(pool)) => {
+                    sqlx::query_scalar(&sql)
+                        .bind("matrix")
+                        .bind(room_id.as_deref())
+                        .bind(root)
+                        .fetch_optional(pool)
+                        .await?
+                }
+                (Some(root), DbPool::MySql(pool)) => {
+                    sqlx::query_scalar(&sql)
+                        .bind("matrix")
+                        .bind(room_id.as_deref())
+                        .bind(root)
+                        .fetch_optional(pool)
+                        .await?
+                }
+                (None, DbPool::Sqlite(pool)) => {
+                    sqlx::query_scalar(&sql)
+                        .bind("matrix")
+                        .bind(room_id.as_deref())
+                        .fetch_optional(pool)
+                        .await?
+                }
+                (None, DbPool::Postgres(pool)) => {
+                    sqlx::query_scalar(&sql)
+                        .bind("matrix")
+                        .bind(room_id.as_deref())
+                        .fetch_optional(pool)
+                        .await?
+                }
+                (None, DbPool::MySql(pool)) => {
+                    sqlx::query_scalar(&sql)
+                        .bind("matrix")
+                        .bind(room_id.as_deref())
+                        .fetch_optional(pool)
+                        .await?
+                }
+            };
+            if existing.is_some() {
+                return Err(SessionError::BindingConflict);
+            }
         }
 
         let token = generate_binding_token()?;
@@ -1124,9 +1472,30 @@ impl<'a> SessionRegistry<'a> {
         self.revoke_binding(&binding.binding_id).await
     }
 
-    /// Authenticate a binding token on every request/call. Rejects revoked
-    /// bindings and updates `last_seen_at`.
+    /// Authenticate a non-Matrix binding token on every request/call.
+    /// Rejects revoked bindings and updates `last_seen_at`. Matrix bindings
+    /// are scoped to room identity and are never accepted as bearer tokens.
     pub async fn authenticate_token(&self, token: &str) -> Result<SessionScope, SessionError> {
+        self.authenticate_token_for_transports(token, &["http", "stdio"])
+            .await
+    }
+
+    /// Authenticate a binding token that must belong to the given transport
+    /// (`http` for MCP HTTP/Bearer, `stdio` for the variant-C env wrapper).
+    pub async fn authenticate_token_for_transport(
+        &self,
+        token: &str,
+        transport: &str,
+    ) -> Result<SessionScope, SessionError> {
+        self.authenticate_token_for_transports(token, &[transport])
+            .await
+    }
+
+    async fn authenticate_token_for_transports(
+        &self,
+        token: &str,
+        allowed_transports: &[&str],
+    ) -> Result<SessionScope, SessionError> {
         let token = token.trim();
         if token.is_empty() {
             return Err(SessionError::InvalidToken);
@@ -1135,17 +1504,24 @@ impl<'a> SessionRegistry<'a> {
         let Some(binding) = self.find_binding_by_token_hash(&token_hash).await? else {
             return Err(SessionError::InvalidToken);
         };
+        if binding.revoked_at.is_some() {
+            return Err(SessionError::BindingRevoked);
+        }
+        if !allowed_transports.contains(&binding.transport.as_str()) {
+            return Err(SessionError::TransportMismatch);
+        }
         self.scope_for_active_binding(&binding).await
     }
 
-    /// HTTP authentication entry point: additionally records the transport
-    /// `Mcp-Session-Id` header when present (audit only).
+    /// HTTP authentication entry point: only `http` bindings are accepted,
+    /// additionally records the transport `Mcp-Session-Id` header when present
+    /// (audit only).
     pub async fn authenticate_http_token(
         &self,
         token: &str,
         mcp_session_id: Option<&str>,
     ) -> Result<SessionScope, SessionError> {
-        let scope = self.authenticate_token(token).await?;
+        let scope = self.authenticate_token_for_transport(token, "http").await?;
         if let Some(mcp_session_id) = mcp_session_id
             .map(str::trim)
             .filter(|value| !value.is_empty())

@@ -104,8 +104,9 @@
   реализацией по умолчанию.
 - `serve` после задачи 09 создаёт `HookEngine`, загружает persisted enabled
   plugins через `PluginLoader` и передаёт dispatcher в Matrix CS router.
-  Declarative preprocessor subscriptions пока остаются metadata и не
-  исполняются до задачи 13; подробности — [plugins.md](plugins.md).
+  Declarative preprocessor subscriptions исполняются через AI-очередь
+  (задачи 13–14, `ai_summarizer`); подробности — [ai.md](ai.md),
+  [plugins.md](plugins.md).
 - Для rollback failures ingest сначала явно откатывает транзакцию, потом
   зовёт `after_rollback`; Engine записывает аудит через отдельный pool.
   Продолженные ошибки аудируются внутри ingest TX с `rolled_back=false`.

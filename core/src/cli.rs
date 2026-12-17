@@ -222,6 +222,22 @@ where
 /// the local stdio transport.
 #[cfg(feature = "mcp")]
 fn mcp_stdio(config_path: &std::path::Path) -> i32 {
+    mcp_stdio_with_session_env(
+        config_path,
+        crate::sessions::StdioSessionEnv::from_process_env(),
+        std::path::Path::new(crate::db::DEFAULT_MIGRATIONS_DIR),
+    )
+}
+
+/// Testable variant-C stdio entry point with explicit env and migrations dir.
+/// Validates configured env before touching stdio so invalid/revoked bindings
+/// fail closed (code 1) instead of hanging on an open stdin pipe.
+#[cfg(feature = "mcp")]
+fn mcp_stdio_with_session_env(
+    config_path: &std::path::Path,
+    stdio_session: crate::sessions::StdioSessionEnv,
+    migrations_dir: &std::path::Path,
+) -> i32 {
     let config = match AppConfig::load_from_path(config_path) {
         Ok(config) => config,
         Err(error) => {
@@ -240,12 +256,9 @@ fn mcp_stdio(config_path: &std::path::Path) -> i32 {
         }
     };
     let result = runtime.block_on(async {
-        let pool = crate::db::init(
-            &config,
-            std::path::Path::new(crate::db::DEFAULT_MIGRATIONS_DIR),
-        )
-        .await
-        .map_err(|error| error.to_string())?;
+        let pool = crate::db::init(&config, migrations_dir)
+            .await
+            .map_err(|error| error.to_string())?;
         let mut plugin_loader = crate::plugins::PluginLoader::new(pool.clone(), None);
         crate::builtin_plugins::register_builtin_plugins(&mut plugin_loader);
         plugin_loader
@@ -253,7 +266,6 @@ fn mcp_stdio(config_path: &std::path::Path) -> i32 {
             .await
             .map_err(|error| format!("failed to load enabled plugins: {error}"))?;
         let registry = plugin_loader.tool_registry();
-        let stdio_session = crate::sessions::StdioSessionEnv::from_process_env();
         let stdio_session = if stdio_session.is_empty() {
             None
         } else {
@@ -352,14 +364,20 @@ fn serve(config_path: &std::path::Path) -> i32 {
     // AI with an explicit warning instead of failing startup; ai.enabled alone
     // never pretends the client is usable.
     #[cfg(feature = "ai")]
-    if let Err(error) = crate::ai::AiClient::from_config(&config.ai, &crate::config::env_lookup) {
-        tracing::warn!(
-            plugin = "core",
-            module = "ai",
-            error = %error,
-            "AI client unavailable; continuing without AI"
-        );
-    }
+    let ai_client = match crate::ai::AiClient::from_config(&config.ai, &crate::config::env_lookup) {
+        Ok(client) => Some(client),
+        Err(error) => {
+            tracing::warn!(
+                plugin = "core",
+                module = "ai",
+                error = %error,
+                "AI client unavailable; continuing without AI"
+            );
+            None
+        }
+    };
+    #[cfg(feature = "ai")]
+    let ai_ready = ai_client.as_ref().is_some_and(|client| client.is_enabled());
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -425,7 +443,18 @@ fn serve(config_path: &std::path::Path) -> i32 {
         }
     };
     let hooks = crate::hooks::HookEngine::new(pool.clone(), config.hooks.clone());
+    #[cfg(feature = "ai")]
+    let ai_queue = Arc::new(crate::ai_queue::AiQueue::from_config(
+        pool.clone(),
+        &config,
+        ai_client,
+        Some(hooks.clone()),
+    ));
     let mut plugin_loader = crate::plugins::PluginLoader::new(pool.clone(), Some(hooks.clone()));
+    #[cfg(feature = "ai")]
+    {
+        plugin_loader = plugin_loader.with_ai_queue(ai_queue.clone());
+    }
     crate::builtin_plugins::register_builtin_plugins(&mut plugin_loader);
     if let Err(error) = runtime
         .block_on(plugin_loader.load_enabled(std::path::Path::new(&config.plugins_dir), &config))
@@ -443,6 +472,27 @@ fn serve(config_path: &std::path::Path) -> i32 {
     if config.modules.media {
         crate::media::register_media_hook(&hooks, pool.clone(), PathBuf::from(&config.files_dir));
     }
+    #[cfg(feature = "ai")]
+    let ai_workers = {
+        if config.ai.enabled && ai_ready {
+            crate::ai_queue::register_declarative_hooks(
+                &hooks,
+                ai_queue.clone(),
+                std::path::Path::new(&config.plugins_dir),
+            );
+            let _enter = runtime.enter();
+            Some(ai_queue.start_workers())
+        } else {
+            tracing::info!(
+                plugin = "core",
+                module = "ai",
+                enabled = config.ai.enabled,
+                client_ready = ai_ready,
+                "AI queue workers and declarative hooks not started (AI disabled or client not configured)"
+            );
+            None
+        }
+    };
     #[cfg(feature = "mcp")]
     let mcp_listener = match mcp_bearer {
         Some(_) => match runtime.block_on(tokio::net::TcpListener::bind(SocketAddr::new(
@@ -535,6 +585,8 @@ fn serve(config_path: &std::path::Path) -> i32 {
         "se-memory (ChatSink) starting"
     );
 
+    #[cfg(feature = "ai")]
+    let mut ai_workers = ai_workers;
     let result = runtime.block_on(async {
         #[cfg(feature = "mcp")]
         let mcp_task = match (mcp_listener, mcp_app) {
@@ -591,6 +643,10 @@ fn serve(config_path: &std::path::Path) -> i32 {
         let _ = worker_task.await;
         if let Some(task) = cron_task {
             let _ = task.await;
+        }
+        #[cfg(feature = "ai")]
+        if let Some(handle) = ai_workers.take() {
+            handle.shutdown().await;
         }
         result
     });
@@ -826,6 +882,73 @@ mod tests {
             "--config".to_string(),
             path.display().to_string(),
         ]);
+        assert_eq!(code, 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn mcp_stdio_invalid_or_revoked_session_env_fails_closed_without_serving() {
+        let dir = test_dir("mcpsessionenv");
+        let plugins = dir.join("plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        let cfg = dir.join("config.yaml");
+        let db_path = dir.join("db.sqlite");
+        std::fs::write(
+            &cfg,
+            format!(
+                "plugins_dir: {}\ndb:\n  driver: sqlite\n  sqlite:\n    path: {}\n    wal: true\n    pool: 3\n",
+                plugins.display(),
+                db_path.display()
+            ),
+        )
+        .unwrap();
+        let migrations = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+
+        // Invalid token: fail closed at startup (code 1) before stdio serving.
+        let token = "csb_0000000000000000000000000000000000000000000000000000000000000000";
+        let invalid = crate::sessions::StdioSessionEnv::new(
+            Some("missing-session".into()),
+            Some(token.into()),
+        );
+        let code = mcp_stdio_with_session_env(&cfg, invalid, &migrations);
+        assert_eq!(code, 1);
+
+        // Seed a real stdio session/binding, revoke it, then the same env
+        // must also fail closed at startup.
+        let app_config = AppConfig::load_from_path(&cfg).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (session_id, revoked_token) = runtime.block_on(async {
+            let pool = crate::db::init(&app_config, &migrations).await.unwrap();
+            let registry = crate::sessions::SessionRegistry::new(&pool);
+            let session = registry
+                .register(crate::sessions::RegisterSession::new(
+                    "claude_code",
+                    "cli-env-revoked",
+                ))
+                .await
+                .unwrap();
+            let binding = registry
+                .create_binding(crate::sessions::CreateBinding::new(
+                    &session.session_id,
+                    "stdio",
+                ))
+                .await
+                .unwrap();
+            assert!(
+                registry
+                    .revoke_binding(&binding.binding.binding_id)
+                    .await
+                    .unwrap()
+            );
+            let token = binding.token;
+            pool.close().await;
+            (session.session_id, token)
+        });
+        let revoked = crate::sessions::StdioSessionEnv::new(Some(session_id), Some(revoked_token));
+        let code = mcp_stdio_with_session_env(&cfg, revoked, &migrations);
         assert_eq!(code, 1);
         std::fs::remove_dir_all(&dir).ok();
     }

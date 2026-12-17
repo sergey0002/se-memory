@@ -4,15 +4,22 @@
 //! `SEMEMORY_TEST_PG_URL` / `SEMEMORY_TEST_MYSQL_URL` is set.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use se_memory_core::DbDriver;
-use se_memory_core::config::{AppConfig, DbUrlConfig};
+use se_memory_core::config::{AppConfig, DbUrlConfig, HooksConfig};
 use se_memory_core::db::{self, DbPool};
+use se_memory_core::hooks::{HookEngine, HookEvent, HookPhase, HookRegistration, InternalHandler};
+use se_memory_core::ingest::{HookError, HookTx};
 use se_memory_core::new_ulid;
 use se_memory_core::sessions::{
     CreateBinding, RegisterSession, SESSION_BINDING_TOKEN_ENV, SESSION_ID_ENV, SESSION_TOKEN_ENV,
     SessionError, SessionRegistry, StdioSessionEnv, generate_binding_token, hash_binding_token,
 };
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 fn temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -356,15 +363,27 @@ async fn bindings_store_only_hash_audit_transports_matrix_and_stdin_env_resoluti
         .create_binding(CreateBinding::new(&session.session_id, "http"))
         .await
         .unwrap();
-    assert!(http_binding.token.starts_with("csb_"));
-    assert_eq!(http_binding.token.len(), 68);
-    assert_eq!(
-        hash_binding_token(&http_binding.token),
-        hash_binding_token(&http_binding.token)
+    let token = &http_binding.token;
+    assert_eq!(token.len(), 68);
+    let hex_part = token.strip_prefix("csb_").expect("token prefix");
+    assert_eq!(hex_part.len(), 64);
+    assert!(
+        hex_part
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        "token must be csb_ + 64 lowercase hex chars: {token}"
     );
+    let second_token = generate_binding_token().unwrap();
+    assert!(second_token.starts_with("csb_"));
+    assert_ne!(&second_token, token);
+    let expected_hash = hex::encode(Sha256::digest(token.as_bytes()));
+    assert_eq!(expected_hash.len(), 64);
+    assert_eq!(hash_binding_token(token), expected_hash);
     assert_eq!(hash_binding_token("same").len(), 64);
     assert_ne!(hash_binding_token("a"), hash_binding_token("b"));
-    assert!(generate_binding_token().unwrap().starts_with("csb_"));
+    let debug = format!("{http_binding:?}");
+    assert!(debug.contains("<redacted>"));
+    assert!(!debug.contains(token));
     let binding = registry
         .get_binding(&http_binding.binding.binding_id)
         .await
@@ -387,8 +406,9 @@ async fn bindings_store_only_hash_audit_transports_matrix_and_stdin_env_resoluti
             .fetch_one(sqlite)
             .await
             .unwrap();
-    assert_eq!(stored_hash, hash_binding_token(&http_binding.token));
+    assert_eq!(stored_hash, expected_hash);
     assert_ne!(stored_hash, http_binding.token);
+    assert!(!stored_hash.contains(&http_binding.token));
     assert!(
         !http_binding
             .binding
@@ -437,6 +457,28 @@ async fn bindings_store_only_hash_audit_transports_matrix_and_stdin_env_resoluti
         matrix_binding.binding.thread_root_event_id.as_deref(),
         Some("$root")
     );
+    // Another active matrix binding for the same room/thread is rejected
+    // instead of silently shadowing the existing session mapping.
+    assert!(matches!(
+        registry
+            .create_binding(CreateBinding::matrix_room(
+                &session.session_id,
+                "!room:example.org",
+                Some("$root".into()),
+            ))
+            .await,
+        Err(SessionError::BindingConflict)
+    ));
+    assert!(matches!(
+        registry
+            .create_binding(CreateBinding::matrix_room(
+                &session.session_id,
+                "!room2:example.org",
+                None,
+            ))
+            .await,
+        Err(SessionError::BindingConflict)
+    ));
     assert_ne!(
         http_binding.binding.mcp_session_id,
         stdio_binding.binding.mcp_session_id
@@ -515,19 +557,47 @@ async fn bindings_store_only_hash_audit_transports_matrix_and_stdin_env_resoluti
         Some("mcp-transport-1")
     );
 
-    // Variant C env: ID + token, ID mismatch, missing token, blank env.
+    // Transport-scoped auth: matrix tokens never authenticate as bearer/stdio,
+    // and HTTP/stdio tokens are not interchangeable across channels.
+    assert!(matches!(
+        registry.authenticate_token(&matrix_binding.token).await,
+        Err(SessionError::TransportMismatch)
+    ));
+    assert!(matches!(
+        registry
+            .authenticate_http_token(&matrix_binding.token, None)
+            .await,
+        Err(SessionError::TransportMismatch)
+    ));
+    assert!(matches!(
+        registry
+            .authenticate_http_token(&stdio_binding.token, None)
+            .await,
+        Err(SessionError::TransportMismatch)
+    ));
+    assert!(matches!(
+        StdioSessionEnv::new(
+            Some(session.session_id.clone()),
+            Some(http_binding.token.clone())
+        )
+        .resolve(&pool)
+        .await,
+        Err(SessionError::TransportMismatch)
+    ));
+
+    // Variant C env: stdio ID + token, ID mismatch, missing token, blank env.
     let env = StdioSessionEnv::from_lookup(|name| match name {
         SESSION_ID_ENV => Some(session.session_id.clone()),
-        SESSION_TOKEN_ENV => Some(http_binding.token.clone()),
+        SESSION_TOKEN_ENV => Some(stdio_binding.token.clone()),
         _ => None,
     });
     assert!(!env.is_empty());
     let env_scope = env.resolve(&pool).await.unwrap().unwrap();
     assert_eq!(env_scope.session_id, session.session_id);
-    assert_eq!(env_scope.transport, "http");
+    assert_eq!(env_scope.transport, "stdio");
     let mismatch = StdioSessionEnv::new(
         Some("other-session".into()),
-        Some(http_binding.token.clone()),
+        Some(stdio_binding.token.clone()),
     );
     assert!(matches!(
         mismatch.resolve(&pool).await,
@@ -546,7 +616,7 @@ async fn bindings_store_only_hash_audit_transports_matrix_and_stdin_env_resoluti
             .is_none()
     );
     let alias_env = StdioSessionEnv::from_lookup(|name| match name {
-        SESSION_BINDING_TOKEN_ENV => Some(http_binding.token.clone()),
+        SESSION_BINDING_TOKEN_ENV => Some(stdio_binding.token.clone()),
         _ => None,
     });
     assert_eq!(
@@ -587,17 +657,17 @@ async fn bindings_store_only_hash_audit_transports_matrix_and_stdin_env_resoluti
             .is_none()
     );
 
-    // Revoke closes token auth, stdio env and matrix resolution immediately.
+    // Revoke closes token auth; revoking a channel's own binding is required.
     assert!(registry.revoke_binding(&binding.binding_id).await.unwrap());
     assert!(!registry.revoke_binding(&binding.binding_id).await.unwrap());
     assert!(matches!(
         registry.authenticate_token(&http_binding.token).await,
         Err(SessionError::BindingRevoked)
     ));
-    assert!(matches!(
-        env.resolve(&pool).await,
-        Err(SessionError::BindingRevoked)
-    ));
+    assert_eq!(
+        env.resolve(&pool).await.unwrap().unwrap().session_id,
+        session.session_id
+    );
     assert!(
         registry
             .get_binding(&binding.binding_id)
@@ -613,6 +683,10 @@ async fn bindings_store_only_hash_audit_transports_matrix_and_stdin_env_resoluti
     ));
     assert!(registry.revoke_token(&stdio_binding.token).await.unwrap());
     assert!(!registry.revoke_token(&stdio_binding.token).await.unwrap());
+    assert!(matches!(
+        env.resolve(&pool).await,
+        Err(SessionError::BindingRevoked)
+    ));
     assert!(
         registry
             .revoke_binding(&matrix_binding.binding.binding_id)
@@ -626,6 +700,356 @@ async fn bindings_store_only_hash_audit_transports_matrix_and_stdin_env_resoluti
             .unwrap()
             .is_none()
     );
+    // After revoking the old active matrix binding the room/thread can be
+    // explicitly rebound to a deterministic new session.
+    let mut input2 = RegisterSession::new("claude_code", "binding-session-2");
+    input2.project_id = Some("proj-1".into());
+    let session2 = registry.register(input2).await.unwrap();
+    let rebound = registry
+        .create_binding(CreateBinding::matrix_room(
+            &session2.session_id,
+            "!room:example.org",
+            Some("$root".into()),
+        ))
+        .await
+        .unwrap();
+    let rebound_scope = registry
+        .resolve_matrix("!room:example.org", Some("$root"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rebound_scope.session_id, session2.session_id);
+    assert_eq!(rebound_scope.binding_id, rebound.binding.binding_id);
+
+    pool.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct AssignmentObserver {
+    calls: Arc<AtomicUsize>,
+    payloads: Arc<Mutex<Vec<Value>>>,
+}
+
+#[async_trait]
+impl InternalHandler for AssignmentObserver {
+    async fn pre_commit(&self, _tx: &mut HookTx<'_>, event: &HookEvent) -> Result<(), HookError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.payloads.lock().unwrap().push(event.payload.clone());
+        Ok(())
+    }
+}
+
+struct RejectingHandler;
+
+#[async_trait]
+impl InternalHandler for RejectingHandler {
+    async fn pre_commit(&self, _tx: &mut HookTx<'_>, _event: &HookEvent) -> Result<(), HookError> {
+        Err(HookError::new("reject project assignment"))
+    }
+}
+
+#[tokio::test]
+async fn register_validates_fields_trims_values_and_updates_chat_title() {
+    let dir = temp_dir("validate");
+    let pool = fresh_pool(&dir).await;
+    let DbPool::Sqlite(sqlite) = &pool else {
+        panic!("expected sqlite");
+    };
+    insert_project(&pool, "p1", "Project One").await;
+    let registry = SessionRegistry::new(&pool);
+
+    let mut input = RegisterSession::new(" claude_code ", " ext-trim ");
+    input.project_id = Some(" p1 ".into());
+    input.cwd = Some("  /work/repo  ".into());
+    input.repo = Some("  repo  ".into());
+    input.branch = Some("  main  ".into());
+    input.model = Some("  model-x  ".into());
+    input.title = Some("  First title  ".into());
+    input.context_limit_tokens = Some(1000);
+    input.compact_threshold_tokens = Some(800);
+    let session = registry.register(input).await.unwrap();
+    assert_eq!(session.harness, "claude_code");
+    assert_eq!(session.external_session_id, "ext-trim");
+    assert_eq!(session.project_id.as_deref(), Some("p1"));
+    assert_eq!(session.cwd.as_deref(), Some("/work/repo"));
+    assert_eq!(session.repo.as_deref(), Some("repo"));
+    assert_eq!(session.branch.as_deref(), Some("main"));
+    assert_eq!(session.model.as_deref(), Some("model-x"));
+    let (external_id, title): (String, String) =
+        sqlx::query_as("SELECT external_id, title FROM chats WHERE chat_id = ?")
+            .bind(&session.chat_id)
+            .fetch_one(sqlite)
+            .await
+            .unwrap();
+    assert_eq!(external_id, "ext-trim");
+    assert_eq!(title, "First title");
+
+    let mut retitle = RegisterSession::new("claude_code", "ext-trim");
+    retitle.title = Some("  Second title  ".into());
+    let updated = registry.register(retitle).await.unwrap();
+    assert_eq!(updated.session_id, session.session_id);
+    let title: String = sqlx::query_scalar("SELECT title FROM chats WHERE chat_id = ?")
+        .bind(&session.chat_id)
+        .fetch_one(sqlite)
+        .await
+        .unwrap();
+    assert_eq!(title, "Second title");
+
+    // Registering again without a title preserves the stored title.
+    registry
+        .register(RegisterSession::new("claude_code", "ext-trim"))
+        .await
+        .unwrap();
+    let title: String = sqlx::query_scalar("SELECT title FROM chats WHERE chat_id = ?")
+        .bind(&session.chat_id)
+        .fetch_one(sqlite)
+        .await
+        .unwrap();
+    assert_eq!(title, "Second title");
+
+    let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_sessions")
+        .fetch_one(sqlite)
+        .await
+        .unwrap();
+    let long_branch = "x".repeat(256);
+    let mut bad = RegisterSession::new("claude_code", "bad-branch");
+    bad.branch = Some(long_branch);
+    assert!(matches!(
+        registry.register(bad).await,
+        Err(SessionError::InvalidField(_))
+    ));
+    let long_model = "m".repeat(256);
+    let mut bad = RegisterSession::new("claude_code", "bad-model");
+    bad.model = Some(long_model);
+    assert!(matches!(
+        registry.register(bad).await,
+        Err(SessionError::InvalidField(_))
+    ));
+    let mut bad = RegisterSession::new("claude_code", "bad-negative");
+    bad.context_limit_tokens = Some(-1);
+    assert!(matches!(
+        registry.register(bad).await,
+        Err(SessionError::InvalidField(_))
+    ));
+    let mut bad = RegisterSession::new("claude_code", "bad-threshold-negative");
+    bad.compact_threshold_tokens = Some(-5);
+    assert!(matches!(
+        registry.register(bad).await,
+        Err(SessionError::InvalidField(_))
+    ));
+    let mut bad = RegisterSession::new("claude_code", "bad-threshold-above");
+    bad.context_limit_tokens = Some(100);
+    bad.compact_threshold_tokens = Some(101);
+    assert!(matches!(
+        registry.register(bad).await,
+        Err(SessionError::InvalidField(_))
+    ));
+    let mut bad = RegisterSession::new("claude_code", "bad-timestamp");
+    bad.started_at = Some("t".repeat(65));
+    assert!(matches!(
+        registry.register(bad).await,
+        Err(SessionError::InvalidField(_))
+    ));
+    let mut bad = RegisterSession::new(" claude code ", "bad-harness");
+    bad.agent_kind = Some("main".into());
+    assert!(matches!(
+        registry.register(bad).await,
+        Err(SessionError::InvalidField(_))
+    ));
+    let mut bad = RegisterSession::new("claude_code", "  ");
+    bad.agent_kind = Some("main".into());
+    assert!(matches!(
+        registry.register(bad).await,
+        Err(SessionError::InvalidField(_))
+    ));
+    let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_sessions")
+        .fetch_one(sqlite)
+        .await
+        .unwrap();
+    assert_eq!(after, before, "rejected inputs must not create sessions");
+
+    pool.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn concurrent_registration_converges_to_one_session_and_chat() {
+    let dir = temp_dir("concurrent");
+    let pool = fresh_pool(&dir).await;
+    let registry = SessionRegistry::new(&pool);
+    let input_a = RegisterSession::new("claude_code", "concurrent-session");
+    let input_b = RegisterSession::new("claude_code", "concurrent-session");
+    let (left, right) = tokio::join!(registry.register(input_a), registry.register(input_b));
+    let left = left.expect("left registration");
+    let right = right.expect("right registration");
+    assert_eq!(left.session_id, right.session_id);
+    assert_eq!(left.chat_id, right.chat_id);
+    let DbPool::Sqlite(sqlite) = &pool else {
+        panic!("expected sqlite");
+    };
+    let sessions: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agent_sessions WHERE harness = 'claude_code' AND external_session_id = 'concurrent-session'",
+    )
+    .fetch_one(sqlite)
+    .await
+    .unwrap();
+    let chats: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM chats WHERE source_id = 'sessions:claude_code' AND external_id = 'concurrent-session'",
+    )
+    .fetch_one(sqlite)
+    .await
+    .unwrap();
+    assert_eq!(sessions, 1);
+    assert_eq!(chats, 1);
+    pool.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn project_binding_uses_hook_contract_preserves_foreign_roles_and_rolls_back() {
+    let dir = temp_dir("project-hook");
+    let pool = fresh_pool(&dir).await;
+    let DbPool::Sqlite(sqlite) = &pool else {
+        panic!("expected sqlite");
+    };
+    insert_project(&pool, "p1", "Project One").await;
+    insert_project(&pool, "p2", "Project Two").await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let payloads = Arc::new(Mutex::new(Vec::new()));
+    let hooks = HookEngine::new(pool.clone(), HooksConfig::default());
+    hooks.register_internal(
+        HookRegistration::new("observer", "project.assigned", HookPhase::PreCommit),
+        AssignmentObserver {
+            calls: calls.clone(),
+            payloads: payloads.clone(),
+        },
+    );
+    let registry = SessionRegistry::with_hooks(&pool, &hooks);
+
+    let mut input = RegisterSession::new("claude_code", "project-session");
+    input.project_id = Some("p1".into());
+    let session = registry.register(input).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        payloads.lock().unwrap().last().unwrap(),
+        &serde_json::json!({"project_id": "p1", "chat_id": session.chat_id})
+    );
+    let role: Option<String> = sqlx::query_scalar(
+        "SELECT role FROM project_chats WHERE project_id = 'p1' AND chat_id = ?",
+    )
+    .bind(&session.chat_id)
+    .fetch_optional(sqlite)
+    .await
+    .unwrap();
+    assert_eq!(role.as_deref(), Some("session"));
+
+    // Turn the link into a foreign role; re-registering the same project must
+    // not overwrite it or emit a duplicate assignment event.
+    sqlx::query(
+        "UPDATE project_chats SET role = 'primary' WHERE project_id = 'p1' AND chat_id = ?",
+    )
+    .bind(&session.chat_id)
+    .execute(sqlite)
+    .await
+    .unwrap();
+    let mut same = RegisterSession::new("claude_code", "project-session");
+    same.project_id = Some("p1".into());
+    registry.register(same).await.unwrap();
+    let role: Option<String> = sqlx::query_scalar(
+        "SELECT role FROM project_chats WHERE project_id = 'p1' AND chat_id = ?",
+    )
+    .bind(&session.chat_id)
+    .fetch_optional(sqlite)
+    .await
+    .unwrap();
+    assert_eq!(role.as_deref(), Some("primary"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Switching project keeps the foreign role on p1, adds p2/session and
+    // records a project.assigned event for p2.
+    let mut moved = RegisterSession::new("claude_code", "project-session");
+    moved.project_id = Some("p2".into());
+    let moved_session = registry.register(moved).await.unwrap();
+    assert_eq!(moved_session.project_id.as_deref(), Some("p2"));
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT project_id, role FROM project_chats WHERE chat_id = ? ORDER BY project_id",
+    )
+    .bind(&session.chat_id)
+    .fetch_all(sqlite)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            ("p1".to_string(), Some("primary".to_string())),
+            ("p2".to_string(), Some("session".to_string())),
+        ]
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        payloads.lock().unwrap().last().unwrap(),
+        &serde_json::json!({"project_id": "p2", "chat_id": session.chat_id})
+    );
+
+    // Moving back removes only the p2 session-role link and preserves p1's
+    // foreign role unchanged.
+    let mut back = RegisterSession::new("claude_code", "project-session");
+    back.project_id = Some("p1".into());
+    registry.register(back).await.unwrap();
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT project_id, role FROM project_chats WHERE chat_id = ? ORDER BY project_id",
+    )
+    .bind(&session.chat_id)
+    .fetch_all(sqlite)
+    .await
+    .unwrap();
+    assert_eq!(rows, vec![("p1".to_string(), Some("primary".to_string()))]);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        payloads.lock().unwrap().last().unwrap(),
+        &serde_json::json!({"project_id": "p2", "chat_id": session.chat_id})
+    );
+
+    // A rejecting hook rolls back source/chat/session/project_chats together.
+    let reject_hooks = HookEngine::new(pool.clone(), HooksConfig::default());
+    reject_hooks.register_internal(
+        HookRegistration::new("rejector", "project.assigned", HookPhase::PreCommit),
+        RejectingHandler,
+    );
+    let rejecting = SessionRegistry::with_hooks(&pool, &reject_hooks);
+    let mut rejected_input = RegisterSession::new("rejected_harness", "rejected-session");
+    rejected_input.project_id = Some("p1".into());
+    assert!(matches!(
+        rejecting.register(rejected_input).await,
+        Err(SessionError::Hook(_))
+    ));
+    let sessions: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agent_sessions WHERE harness = 'rejected_harness' AND external_session_id = 'rejected-session'",
+    )
+    .fetch_one(sqlite)
+    .await
+    .unwrap();
+    let chats: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM chats WHERE external_id = 'rejected-session'")
+            .fetch_one(sqlite)
+            .await
+            .unwrap();
+    let links: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM project_chats WHERE chat_id NOT IN (SELECT chat_id FROM chats)",
+    )
+    .fetch_one(sqlite)
+    .await
+    .unwrap();
+    let sources: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sources WHERE source_id = 'sessions:rejected_harness'",
+    )
+    .fetch_one(sqlite)
+    .await
+    .unwrap();
+    assert_eq!(sessions, 0);
+    assert_eq!(chats, 0);
+    assert_eq!(links, 0);
+    assert_eq!(sources, 0);
 
     pool.close().await;
     let _ = std::fs::remove_dir_all(&dir);

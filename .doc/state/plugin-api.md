@@ -29,8 +29,12 @@ Row}`.
     `project_id` в `TaskContext`/scope и условия `WHERE ... project_id =
     :project_id` в каждом SELECT (см. ниже).
   - `ai_enqueue(preprocessor, input, EnqueueOpts) -> Result<TaskId, ApiError>` —
-    только точка постановки; до задачи 13 возвращает `ApiError::NotImplemented`
-    и ничего не пишет в `core_ai_tasks` (синхронного HTTP в API нет).
+    ставит персистентную задачу через подключённую `AiQueue`
+    (`PluginApi::with_ai_queue(Arc<AiQueue>)`, `PluginLoader::with_ai_queue`);
+    синхронного HTTP нет, cache-hit пишется через `insert_mapped`). Без
+    подключённой очереди/дескриптора — `ApiError::Config`, пустой
+    preprocessor — `ApiError::InvalidParams`. `EnqueueOpts` дополнен
+    необязательными `hook`/`schema`; детали очереди — [ai.md](ai.md).
   - `config_get()` / `config_get_for(source, chat, project)` — `config.yaml`
     плагина + merges из §10.5 (defaults → source → chat `*` → chat → project);
     источник контекста — `source_id`/`chat_id`/`project_id` из `TaskContext`.
@@ -227,8 +231,9 @@ scope/locks.
 
 ## Не реализовано (не выдавать за сделанное)
 
-- AI-очередь и воркеры, реальная постановка `ai_enqueue` — задача 13 (сейчас
-  `ApiError::NotImplemented`, строк в `core_ai_tasks` не создаётся).
+- AI-очередь и воркеры, реальная постановка `ai_enqueue` реализованы задачей
+  13 (`core/src/ai_queue.rs`, см. [ai.md](ai.md)); без подключённой `AiQueue`
+  вызов возвращает `ApiError::Config`.
 - Модули `kv` (`KvStore`) и `graph` (`GraphStore`) — задачи 23/24; API отдаёт
   `None` без инъекции.
 - Реестр/исполнение declarative plugin MCP-tools реализован задачей 16 в

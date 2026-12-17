@@ -1,6 +1,6 @@
 # Foundation: workspace, конфиг, лог, CLI, bootstrap (задача 01, M0)
 
-**Обновлено:** задача 01 (M0, скелет репозитория); сведения о SQL-слое актуализированы после задачи 02, см. [storage.md](storage.md); задачи 09–11, 15–16 (плагины, MCP core/plugin tools), 18 (сессионный слой/bindings) и 21 отражены ниже.
+**Обновлено:** задача 01 (M0, скелет репозитория); сведения о SQL-слое актуализированы после задачи 02, см. [storage.md](storage.md); задачи 09–11, 13–16 (плагины, AI-очередь/ai_summarizer, MCP core/plugin tools), 18 (сессионный слой/bindings) и 21 отражены ниже.
 Фактическое состояние кода; планы — в `.doc/plan/`, здесь только реализованное
 и явно помеченное нереализованное.
 
@@ -24,13 +24,14 @@
 | `core/src/lib.rs` | Точка входа библиотеки: модули + `run()` (argv без argv[0] → `cli::run_cli`). |
 | `core/src/config.rs` | Конфиг §17: структуры, дефолты, валидация, `*_env`-секреты. |
 | `core/src/logging.rs` | Единый лог `logs/app.log`, ротация по размеру, поле `plugin=`. |
-| `core/src/cli.rs` | `serve` и plugin lifecycle CLI; `backfill`/`import` пока заглушки. |
+| `core/src/cli.rs` | `serve` и plugin lifecycle CLI; `backfill`/`import` пока заглушки. `serve` стартует AI-воркеры и регистрирует declarative AI-hooks только при `ai.enabled && client.is_enabled()`, иначе очередь отклоняет enqueue без накопления pending. |
 | `core/src/bootstrap.rs` | Bootstrap-шов (аудит B8): валидация конфига → `BootstrapInfo`. |
 | `core/src/db.rs` | SQL-слой задачи 02: `DbPool` (SQLite/PostgreSQL/MySQL), `Dialect`, пулы и `after_connect`, раннер миграций; см. [storage.md](storage.md). |
 | `core/src/repo.rs` | Репозитории схемы и `SearchProvider` задачи 03; см. [schema.md](schema.md). |
 | `core/src/ingest.rs` | Matrix-нормализация, единый пакетный ingest и hook seam задачи 04; см. [ingest.md](ingest.md). |
 | `core/src/plugins.rs` | Manifest loader, semver/module checks, SQL AST prefix guard, config и lifecycle задачи 09; см. [plugins.md](plugins.md). |
 | `core/src/plugin_api.rs` | Plugin API, declarative mapper `schemas/*.yaml`, template query engine `TemplateQuery` задачи 10; см. [plugin-api.md](plugin-api.md). |
+| `core/src/ai_queue.rs` | Персистентная AI-очередь и воркеры задачи 13 (`ai_enqueue`, дедуп/кэш, dialect claim, token bucket, retry/backoff, persistent batch/cron, declarative hooks); задача 14 добавила per-source config/`enabled` для declarative hooks и лог enqueue; см. [ai.md](ai.md). |
 | `core/src/plugin_tools.rs` | Declarative plugin MCP-tools (`mcp/*.yaml`, exact `LIMIT :limit`, обязательный bounded limit), preflight дублей/core-tool имён и общий `PluginToolRegistry` задачи 16; см. [mcp.md](mcp.md). |
 | `core/src/projects.rs` | Привязки проектов (`ProjectRepository`) и пересчёт `messages.project_id`/hook `project.assigned` задачи 16; см. [mcp.md](mcp.md). |
 | `core/src/sessions.rs` | Реестр сессий/`agent_sessions`, bindings (CSPRNG-токен → sha256, transport http/stdio/matrix, revoke/audit), `SessionScope` и резолв B/C/A задачи 18; см. [sessions.md](sessions.md). |
@@ -38,8 +39,8 @@
 | `core/src/backfill/` | Backfill API (`api_port`, bearer), `ConnectorDriver`/режимы `driver.yaml`, fixture и mautrix драйверы, персистентная очередь с `job_cursor`/`chats.backfill_cursor`, `batch_pause_ms`, cron gap-fill и `core/tests/backfill_jobs.rs` задачи 21; см. [backfill.md](backfill.md). |
 | `tests/cli.rs` | Интеграционные тесты реального бинаря. |
 | `config.yaml` | Конфиг по §17, без секретов (только имена env-переменных). |
-| `core/migrations/{common,sqlite,postgres,mysql}/` | Common core schema (`0001`/`0002` задачи 03, `0003` сессионного слоя задачи 18) и per-backend FTS migrations из задачи 03; раннер миграций реализован в задаче 02. |
-| `data/`, `logs/`, `plugins/`, `matrix_connectors/` | Runtime-каталоги; в git хранятся только `.gitkeep` (`.gitignore` с negations), остальное содержимое не коммитится. Каталоги при необходимости создаёт код (лог — `create_dir_all` родителя). |
+| `core/migrations/{common,sqlite,postgres,mysql}/` | Common core schema (`0001`/`0002` задачи 03, `0003`/`0004` AI-очереди задачи 13, `0005` сессионного слоя задачи 18) и per-backend FTS migrations из задачи 03; раннер миграций реализован в задаче 02. |
+| `data/`, `logs/`, `plugins/`, `matrix_connectors/` | Runtime-каталоги; в git хранятся только `.gitkeep`, отслеживаемые плагины (`plugins/demo_echo/`, `plugins/ai_summarizer/`) и `matrix_connectors/telegram/` через negations в `.gitignore`; остальное содержимое не коммитится. Каталоги при необходимости создаёт код (лог — `create_dir_all` родителя). |
 
 Builtin-плагины по аудиту A1 будут жить модулями внутри `core`, а не
 отдельными крейтами — структура выше это уже предполагает.
@@ -71,10 +72,13 @@ Builtin-плагины по аудиту A1 будут жить модулями
   код модуля — `#[cfg(feature = "media")] pub mod media;`, регистрация хука в
   `serve` также под `cfg`; при выключенном флаге зависимостей модуля в
   бинаре нет (подробности — [media.md](media.md)).
-- `ai` (задача 12) гейтит `core/src/ai.rs` и optional-зависимость `reqwest`
-  (`default-features = false`, `features = ["json"]`, без TLS/ML): конфиг
-  `ai.*`, клиент OpenAI-compatible и prompt pipeline; при выключенной фиче
-  модуль и зависимость не компилируются (см. [ai.md](ai.md)).
+- `ai` (задачи 12–14) гейтит `core/src/ai.rs`, `core/src/ai_queue.rs` и
+  optional-зависимость `reqwest` (`default-features = false`,
+  `features = ["json"]`, без TLS/ML): конфиг `ai.*`, клиент
+  OpenAI-compatible, prompt pipeline, персистентная очередь/воркеры и
+  declarative плагин `plugins/ai_summarizer/` (`requires_modules: [ai]`;
+  тесты `core/tests/ai_summarizer.rs` под `#![cfg(feature = "ai")]`); при
+  выключенной фиче модули и зависимость не компилируются (см. [ai.md](ai.md)).
 - `mcp` гейтит `rmcp` и `core/src/mcp/` (задача 15): CLI `mcp`, HTTP MCP в
   `serve`. Остальные бэкенд-крейты (redb и т.д.) подключают их владельцы-задачи (23 и др.).
 
@@ -110,7 +114,9 @@ Builtin-плагины по аудиту A1 будут жить модулями
   порты 8080/8085/8090,
   sqlite `data/chatsink.db` wal pool 3, pg/my pool 5, AI
   `http://127.0.0.1:8081/v1` модель `qwen4-35b-a3b`, `request_timeout_s=120`,
-  `json_mode=auto` (workers 2, 30 rpm, 3 попытки; кеш 30 дней), модули:
+  `json_mode=auto` (workers 2, sqlite_workers 1, 30 rpm, 3 попытки,
+  backoff 5/300 с, claim_timeout_s 300 (> request_timeout_s), poll_interval_ms 100,
+  batch 50 сообщений/30 с; кеш 30 дней), модули:
   media=true, остальные false,
   hooks 100 мс / rollback, backfill cron `0 4 * * *` пауза 500 мс,
   лог `logs/app.log` info 50 МБ keep 7, `plugins`, `matrix_connectors`.
@@ -174,7 +180,7 @@ Builtin-плагины по аудиту A1 будут жить модулями
 
 | Подкоманда | Поведение сейчас |
 |---|---|
-| `serve [--config <path>]` (дефолт `config.yaml`) | Читает YAML, bootstrap валидирует конфиг, ставит лог, подключает/мигрирует БД, сканирует `connectors_dir`, загружает enabled-плагины (подписки хуков + declarative MCP-tools в общем registry), поднимает объединённый Matrix CS/HS-shim router на `bind:appservice_port`, backfill API router на `bind:api_port` (задача 21, bearer обязателен всегда — даже при `modules.mcp=false`/без feature `mcp`; тот же `server.mcp_bearer_env`, без env — ошибка старта, код 1) и (при `modules.mcp` + feature `mcp`) MCP HTTP router `router_with_registry` на `bind:mcp_port` с тем же bearer и plugin-tools из registry; загружает `driver.yaml` коннекторов, восстанавливает прерванные backfill-джобы, запускает worker и cron-gap-fill (если `backfill.cron` задан/валиден, иначе ошибка старта), CAS root берёт из `files_dir`; при сборке с `--features media` и `modules.media=true` регистрирует post-commit обработчик `attachment.stored`; обслуживает запросы до Ctrl-C и выполняет graceful shutdown всех серверов/задач. Startup-ошибки — stderr и код 1. |
+| `serve [--config <path>]` (дефолт `config.yaml`) | Читает YAML, bootstrap валидирует конфиг, ставит лог, подключает/мигрирует БД, сканирует `connectors_dir`, загружает enabled-плагины (подписки хуков + declarative MCP-tools в общем registry; declarative AI-hooks `ai_summarizer` регистрируются очередью при готовом AI), поднимает объединённый Matrix CS/HS-shim router на `bind:appservice_port`, backfill API router на `bind:api_port` (задача 21, bearer обязателен всегда — даже при `modules.mcp=false`/без feature `mcp`; тот же `server.mcp_bearer_env`, без env — ошибка старта, код 1) и (при `modules.mcp` + feature `mcp`) MCP HTTP router `router_with_registry` на `bind:mcp_port` с тем же bearer и plugin-tools из registry; загружает `driver.yaml` коннекторов, восстанавливает прерванные backfill-джобы, запускает worker и cron-gap-fill (если `backfill.cron` задан/валиден, иначе ошибка старта), CAS root берёт из `files_dir`; при сборке с `--features media` и `modules.media=true` регистрирует post-commit обработчик `attachment.stored`; обслуживает запросы до Ctrl-C и выполняет graceful shutdown всех серверов/задач. Startup-ошибки — stderr и код 1. |
 | `mcp [--config <path>]` | Только при feature `mcp`: подключает/мигрирует БД, загружает enabled-плагины и их declarative MCP-tools, обслуживает read-only core tools + plugin-tools по stdio (rmcp); bearer не нужен; variant-C env `CHATSINK_SESSION_ID` + `CHATSINK_SESSION_TOKEN` (алиас `CHATSINK_SESSION_BINDING_TOKEN`) при задании валидируется на старте и на каждом вызове (невалидный/отозванный — код 1/ошибка tool), без env скоупа нет; выход по EOF с кодом 0. |
 | `install-plugin <path> [--config <path>]` | Устанавливает каталог через SQL lifecycle loader задачи 09; ошибки операции — код 1. |
 | `list-plugins [--config <path>]` | Выводит установленные плагины, версии, schema_version и enabled. |
@@ -225,18 +231,20 @@ api_port=8085 mcp_port=8090`), SIGINT → строка shutdown, код 0.
 
 ## Тесты
 
-Всего **298** при дефолтных фичах (`ai`+`mcp`): 161 unit в `core` + 137
-интеграционный (12 `tests/cli.rs`, 15 `ai_client`, 8 `cs_ingest`, 2 env-gated
-DB smoke, 6 `demo_plugin`, 17 `hooks`, 4 `hs_shim`, 4 `ingest`,
-1 `logging_init`, 7 `mcp_core`, 7 `mcp_plugin_tools`, 6 `mcp_projects`,
-15 `plugin_mapper`, 24 `plugins_lifecycle`, 3 `schema`, 6 `sessions_registry`). Doc-тестов нет.
-`cargo test --features media` — **312** (170 unit + 142 интеграционных,
+Всего **359** при дефолтных фичах (`ai`+`mcp`): 170 unit в `core` (включая
+`ai_queue::tests`, `backfill::cron` и `cli::tests` fail-closed stdio-env) + 189
+интеграционных (12 `tests/cli.rs`, 15 `ai_client`, 28 `ai_queue`,
+5 `ai_summarizer`, 16 `backfill_jobs`, 8 `cs_ingest`, 2 env-gated DB smoke,
+6 `demo_plugin`, 17 `hooks`, 4 `hs_shim`, 4 `ingest`, 1 `logging_init`,
+7 `mcp_core`, 7 `mcp_plugin_tools`, 6 `mcp_projects`, 15 `plugin_mapper`,
+24 `plugins_lifecycle`, 3 `schema`, 9 `sessions_registry`). Doc-тестов нет.
+`cargo test --features media` — **379** (179 unit + 200 интеграционных,
 включая 11 `media_module`). `--no-default-features` отключает
 `mcp`-unit/`mcp_core`/`mcp_*`, CLI-тест stdio и cfg-тесты `ai`/`mcp`;
 `--all-features` проверяется CI. cfg-тесты `compiled_modules` проверяют
 включённые и выключенные `ai`/`mcp`/`kv`. Подробности по доменам — в
 [ai.md](ai.md), [mcp.md](mcp.md), [plugins.md](plugins.md),
-[media.md](media.md).
+[media.md](media.md), [backfill.md](backfill.md).
 
 ## Покрытие тестами
 
@@ -299,7 +307,8 @@ Ctrl-C/shutdown) покрыты интеграционным smoke с реаль
   и не роняет старт.
 - Runtime/compile module validation and plugin lifecycle are implemented in
   task 09; Plugin API/mapper is implemented in task 10 ([plugin-api.md](plugin-api.md));
-  AI queue execution remains deferred to task 13.
+  персистентная AI-очередь/воркеры и `ai_enqueue` реализованы в задаче 13
+  ([ai.md](ai.md)).
 
 ## Что НЕ реализовано (не выдавать за сделанное)
 
@@ -316,10 +325,13 @@ Ctrl-C/shutdown) покрыты интеграционным smoke с реаль
   API/mapper — задача 10 ([plugin-api.md](plugin-api.md)); builtin-демо
   `demo_echo` — задача 11 (data-only каталог `plugins/demo_echo/` и
   Rust-хендлеры в `core/src/builtin_plugins.rs`; в задаче 16 добавлен
-  declarative tool `demo_echo_get_seen`). AI preprocessor execution —
-  задача 13. `matrix_connectors/` не содержит bundled process code.
+  declarative tool `demo_echo_get_seen`). AI preprocessor execution
+  (declarative post-commit bindings -> AI-очередь) реализован задачами 13–14,
+  включая плагин `ai_summarizer` ([ai.md](ai.md), [plugins.md](plugins.md)).
+  `matrix_connectors/` не содержит bundled process code.
 - **Модули ai/mcp/kv/vectorizer/semantic/graph**: `ai` — клиент и prompt
-  pipeline задачи 12 ([ai.md](ai.md); очередь/воркеры — задача 13);
+  pipeline задачи 12 и персистентная очередь/воркеры задачи 13
+  ([ai.md](ai.md));
   `mcp` реализован в задаче 15 (feature `mcp`, rmcp), core tools 11 +
   declarative plugin-tools и проектные фильтры/статистика — в задаче 16
   (session/semantic tools отложены); `media` реализован в задаче 25 при
@@ -363,7 +375,7 @@ cron). Проверено: `cargo test --offline --locked --test backfill_jobs`
 пройдены `cargo test --offline --locked --test mcp_projects --test
 mcp_plugin_tools` (13 тестов), `--test mcp_core --test plugins_lifecycle --test
 demo_plugin` (37 тестов), `--test cli` (12, включая stdio `tools/list` = 11
-core tools), `cargo fmt --all -- --check`, `cargo clippy --offline --locked
+core tools на момент задачи 16; сейчас 12 с `session_whoami`), `cargo fmt --all -- --check`, `cargo clippy --offline --locked
 --all-targets -- -D warnings`, `cargo check --offline --locked
 --no-default-features`. Полный workspace-прогон/coverage в рамках задачи 16
 не пересчитывался; живые PG/MySQL ветки новых запросов требуют env-gated
@@ -371,4 +383,4 @@ core tools), `cargo fmt --all -- --check`, `cargo clippy --offline --locked
 
 ## Задача 18: сессионный слой и MCP bindings
 
-Подробности — в [sessions.md](sessions.md). Кратко: common-миграция `0003_common_session_memory.sql` (9 таблиц сессионного слоя + `messages.token_count/salience/normalized_body`); `core/src/sessions.rs` — идемпотентный `SessionRegistry::register` (чат `session`, synthetic source `sessions:<harness>`, project/parent/agent_kind), bindings с CSPRNG-токеном и только `sha256` в БД (`getrandom = "0.4"` добавлен прямой зависимостью, Cargo.lock +1 строка), `revoked_at`/`last_seen_at`/`client_name`/`mcp_session_id`, резолв B (`/mcp/s/{token}` + bearer binding token на `/mcp`, middleware проверяет каждый запрос), C (`CHATSINK_SESSION_ID`+`CHATSINK_SESSION_TOKEN`, fail-closed), A (`resolve_matrix(room_id, thread_root)`); `session_whoami` как 12-й read-only core tool. Проверено: `cargo test --offline --locked --test sessions_registry --test schema --test mcp_core --test cli`, `cargo fmt --all -- --check`, `cargo clippy --offline --locked --all-targets -- -D warnings`, `cargo check --offline --locked --no-default-features`; живые PG/MySQL локально не запускались (env-gated skip).
+Подробности — в [sessions.md](sessions.md). Кратко: common-миграция `0005_common_session_memory.sql` (9 таблиц сессионного слоя + `messages.token_count/salience/normalized_body`); `core/src/sessions.rs` — идемпотентный транзакционный `SessionRegistry::register` (чат `session`, synthetic source `sessions:<harness>`, project/parent/agent_kind, project-binding через pre-commit `project.assigned`/сохранение чужих ролей), bindings с CSPRNG-токеном и только `sha256` в БД (`getrandom = "0.4"` добавлен прямой зависимостью, Cargo.lock +1 строка; `CreatedBinding` Debug redacted), `revoked_at`/`last_seen_at`/`client_name`/`mcp_session_id`, transport-ограниченная аутентификация и уникальность активной matrix-пары, резолв B (`/mcp/s/{token}` + bearer binding token на `/mcp`, middleware проверяет каждый запрос), C (`CHATSINK_SESSION_ID`+`CHATSINK_SESSION_TOKEN`, fail-closed), A (`resolve_matrix(room_id, thread_root)`); `session_whoami` как 12-й read-only core tool. Проверено после merge main (задачи 13/14): `cargo test --offline --locked --test sessions_registry --test schema --test mcp_core --test cli`, релевантные `--test ai_queue --test ai_summarizer --test plugin_mapper --test plugins_lifecycle --test demo_plugin --test mcp_plugin_tools --test mcp_projects --test backfill_jobs`, полные `cargo test --offline --locked --quiet` (359) и `--features media` (379), `cargo fmt --all -- --check`, `cargo clippy --offline --locked --all-targets -- -D warnings`, `cargo check --offline --locked --no-default-features`; живые PG/MySQL локально не запускались (env-gated skip).

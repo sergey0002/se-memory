@@ -38,8 +38,15 @@
   `SessionScope` в extensions; `initialize` записывает `clientInfo.name` в
   `client_name` (телеметрия, не скоуп). `session_id` из аргументов
   tool-вызовов никогда не участвует в авторизации; токены не логируются.
-  Matrix (вариант A) — `SessionRegistry::resolve_matrix(room_id,
-  thread_root_event_id)` для будущего ingest; подробности —
+  Аутентификация ограничена транспортом: HTTP/Bearer принимает только
+  `http`-binding, stdio env — только `stdio`, matrix-токен не принимается
+  bearer/stdio (`401`/`TransportMismatch`). Matrix (вариант A) —
+  `SessionRegistry::resolve_matrix(room_id, thread_root_event_id)` для
+  будущего ingest; активная пара `(room_id, thread_root_event_id)`
+  уникальна (`BindingConflict` до явного revoke). Отзыв действует на каждом
+  HTTP-запросе (следующий запрос/вызов — `401`) и каждом stdio-вызове; уже
+  открытый фоновый SSE GET-поток не принудительно закрывается middleware
+  (честное ограничение, push-notifications в задаче 18 нет). Подробности —
   [sessions.md](sessions.md).
 - **Bearer**: HTTP требует `Authorization: Bearer <token>` на каждом запросе;
   отсутствующий/неверный/не-Bearer → `401` с `WWW-Authenticate: Bearer` до

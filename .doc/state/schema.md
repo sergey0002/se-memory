@@ -1,6 +1,6 @@
 # Core schema, repositories, and search (задача 03, M1)
 
-**Обновлено:** 2026-12-17, задачи 03–05 + 16 (проектные привязки/статистика) + 18 (сессионный слой) + 21 (backfill store), ветка `feat/18-sessions`.
+**Обновлено:** 2026-12-17, задачи 03–05 + 13 (поля/локи AI-очереди, миграции 0003–0004) + 16 (проектные привязки/статистика) + 18 (сессионный слой, миграция 0005) + 21 (backfill store), ветка `feat/18-sessions`.
 Фактическое состояние реализации; roadmap — `.doc/plan/se-memory/`.
 
 ## Миграции и таблицы
@@ -8,7 +8,7 @@
 Миграции применяются через `db::migrate()` после общей фазы и активной
 backend-фазы, с checksum-контролем в `_sememory_migrations`:
 
-- `core/migrations/common/0003_common_session_memory.sql` — сессионный слой (задача 18, подробно [sessions.md](sessions.md)): 9 таблиц `agent_sessions`, `session_bindings`, `compaction_events`, `session_state`, `session_notes`, `session_checkpoints`, `summary_nodes`, `session_leases`, `core_file_cursors` (`UNIQUE (harness, external_session_id)`/`UNIQUE (chat_id)`/уникальный индекс `idx_session_bindings_token(token_hash)`, FK на `chats`/`projects`/`agent_sessions`), плюс `messages.token_count` (default 0), `messages.salience`, `messages.normalized_body`. Таблица курсоров tailer’а живёт в ядре (аудит A5), без зависимости от `kv`. Как и `cursor`→`job_cursor` в задаче 03, `trigger` из DDL сессий назван `trigger_kind` в `compaction_events`/`session_checkpoints` (`TRIGGER` зарезервирован в MySQL), а `core_file_cursors.offset` — `byte_offset` (`OFFSET` reserved в PostgreSQL).
+- `core/migrations/common/0005_common_session_memory.sql` — сессионный слой (задача 18, подробно [sessions.md](sessions.md)): 9 таблиц `agent_sessions`, `session_bindings`, `compaction_events`, `session_state`, `session_notes`, `session_checkpoints`, `summary_nodes`, `session_leases`, `core_file_cursors` (`UNIQUE (harness, external_session_id)`/`UNIQUE (chat_id)`/уникальный индекс `idx_session_bindings_token(token_hash)`, FK на `chats`/`projects`/`agent_sessions`), плюс `messages.token_count` (default 0), `messages.salience`, `messages.normalized_body`. Таблица курсоров tailer’а живёт в ядре (аудит A5), без зависимости от `kv`. Как и `cursor`→`job_cursor` в задаче 03, `trigger` из DDL сессий назван `trigger_kind` в `compaction_events`/`session_checkpoints` (`TRIGGER` зарезервирован в MySQL), а `core_file_cursors.offset` — `byte_offset` (`OFFSET` reserved в PostgreSQL).
 - `core/migrations/common/0001_common_core_schema.sql` — 25 таблиц: доменные
   `projects`, `sources`, `chats`, `participants`, `chat_participants`,
   `project_chats`, `project_sources`, `project_participants`, `events`,
@@ -23,9 +23,24 @@ backend-фазы, с checksum-контролем в `_sememory_migrations`:
 - `postgres/00000001_postgres_messages_fts.sql` — generated `tsvector`
   (`russian` + `english`) и GIN.
 - `mysql/00000001_mysql_messages_fts.sql` — FULLTEXT индекс по `text_body`.
+- `common/0002_common_plugin_dependencies.sql` — зависимости плагинов (задача 09).
+- `common/0003_common_ai_queue_queue_fields.sql` (задача 13) — `ALTER TABLE
+  core_ai_tasks ADD COLUMN` для `updated_at`, `claimed_at`, `claim_token`,
+  `batch_key`, `model`, `result_schema`, `mode`, `window_start` (портативно
+  SQLite/PG/MySQL) и индекс `idx_ai_tasks_batch(batch_key, status)`.
+- `common/0004_common_ai_queue_locks.sql` (ревью задачи 13) —
+  `active_batch_key`/`cron_key` и UNIQUE-индексы
+  `idx_ai_tasks_active_batch(active_batch_key)`/
+  `idx_ai_tasks_cron_key(cron_key)` для портативных локов открытого
+  batch-окна и cron-окна (NULL допускается многократно).
+  Таблица `core_ai_tasks` остаётся персистентной очередью; `core_ai_active_dedup`
+  хранит только активные `prompt_hash`, `core_ai_cache` — JSON-ответы модели
+  (TTL по `created_at`). Очередь/воркеры/claim-стратегия/типы колонок по
+  диалектам описаны в [ai.md](ai.md).
 
 Первый интеграционный тест применяет миграции на новой SQLite-БД из временного
-каталога и проверяет повторный no-op. Env-gated тесты используют
+каталога (6 применений: `0001`–`0005` common + backend-FTS `00000001_sqlite_*`)
+и проверяет повторный no-op, 35 таблиц и FK. Env-gated тесты используют
 `SEMEMORY_TEST_PG_URL` и `SEMEMORY_TEST_MYSQL_URL` для миграций, репозиториев и
 поиска; без URL пропускаются.
 
@@ -45,7 +60,8 @@ stats` и `chats.backfill_cursor` без новой миграции: `core/src/
 
 FK объявлены табличными `FOREIGN KEY (...)` (26 ограничений) — это работает и в MySQL, где inline `REFERENCES` молча игнорируются; `messages.chat_id` имеет FK на `chats`; в
 `core_ai_tasks` нет `UNIQUE(prompt_hash,status)`, активные хэши хранятся в
-`core_ai_active_dedup(prompt_hash PK, task_id)`. `core_appservices` хранит
+`core_ai_active_dedup(prompt_hash PK, task_id)` (строка удаляется при переходе
+задачи в done/failed/cancelled; задача 13). `core_appservices` хранит
 только `token_hash` и содержит привязку к source; `core_media_map.sha256`
 ссылается на `files`. Поля `avatar_sha256` в `sources`, `chats` и
 `participants` также имеют FK на `files`. Env-gated smoke проверяет, что вставка события с несуществующим `chat_id` отклоняется FK на всех трёх СУБД.

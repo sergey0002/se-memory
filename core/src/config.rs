@@ -416,16 +416,74 @@ impl Default for AiConfig {
 #[serde(default)]
 pub struct AiQueueConfig {
     pub workers: u32,
+    /// Worker count used for SQLite. SQLite claims serialize through
+    /// `BEGIN IMMEDIATE`; the default is one worker per task contract.
+    pub sqlite_workers: u32,
     pub rate_limit_rpm: u32,
     pub max_attempts: u32,
+    pub backoff: AiBackoffConfig,
+    /// A running task whose claim is older than this is returned to pending.
+    pub claim_timeout_s: u64,
+    /// Idle worker poll interval (also used by tests for short waits).
+    pub poll_interval_ms: u64,
+    /// Default batch window (overridable by plugin hook YAML).
+    pub batch: AiBatchConfig,
 }
 
 impl Default for AiQueueConfig {
     fn default() -> Self {
         AiQueueConfig {
             workers: 2,
+            sqlite_workers: 1,
             rate_limit_rpm: 30,
             max_attempts: 3,
+            backoff: AiBackoffConfig::default(),
+            claim_timeout_s: 300,
+            poll_interval_ms: 100,
+            batch: AiBatchConfig::default(),
+        }
+    }
+}
+
+impl AiQueueConfig {
+    /// Effective worker count for the active SQL driver. SQLite defaults to a
+    /// single worker unless explicitly configured via `sqlite_workers`.
+    pub fn effective_workers(&self, driver: DbDriver) -> u32 {
+        match driver {
+            DbDriver::Sqlite => self.sqlite_workers,
+            DbDriver::Postgres | DbDriver::Mysql => self.workers,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct AiBackoffConfig {
+    pub base_s: u64,
+    pub max_s: u64,
+}
+
+impl Default for AiBackoffConfig {
+    fn default() -> Self {
+        AiBackoffConfig {
+            base_s: 5,
+            max_s: 300,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct AiBatchConfig {
+    pub max_messages: u32,
+    pub max_window_seconds: u64,
+}
+
+impl Default for AiBatchConfig {
+    fn default() -> Self {
+        AiBatchConfig {
+            max_messages: 50,
+            max_window_seconds: 30,
         }
     }
 }
@@ -632,6 +690,41 @@ impl AppConfig {
         if self.ai.request_timeout_s == 0 {
             return Err(ConfigError::InvalidAi(
                 "ai.request_timeout_s must be greater than zero".to_string(),
+            ));
+        }
+        if self.ai.queue.workers == 0 {
+            return Err(ConfigError::InvalidAi(
+                "ai.queue.workers must be greater than zero".to_string(),
+            ));
+        }
+        if self.ai.queue.sqlite_workers == 0 {
+            return Err(ConfigError::InvalidAi(
+                "ai.queue.sqlite_workers must be greater than zero".to_string(),
+            ));
+        }
+        if self.ai.queue.max_attempts == 0 {
+            return Err(ConfigError::InvalidAi(
+                "ai.queue.max_attempts must be greater than zero".to_string(),
+            ));
+        }
+        if self.ai.queue.claim_timeout_s == 0 {
+            return Err(ConfigError::InvalidAi(
+                "ai.queue.claim_timeout_s must be greater than zero".to_string(),
+            ));
+        }
+        if self.ai.queue.claim_timeout_s <= self.ai.request_timeout_s {
+            return Err(ConfigError::InvalidAi(
+                "ai.queue.claim_timeout_s must be greater than ai.request_timeout_s".to_string(),
+            ));
+        }
+        if self.ai.queue.poll_interval_ms == 0 {
+            return Err(ConfigError::InvalidAi(
+                "ai.queue.poll_interval_ms must be greater than zero".to_string(),
+            ));
+        }
+        if self.ai.queue.batch.max_messages == 0 {
+            return Err(ConfigError::InvalidAi(
+                "ai.queue.batch.max_messages must be greater than zero".to_string(),
             ));
         }
         Ok(())
@@ -1487,6 +1580,12 @@ files_dir: data/files
         cfg.ai.request_timeout_s = 0;
         let err = cfg.validate().unwrap_err();
         assert!(err.to_string().contains("ai.request_timeout_s"), "{err}");
+
+        let mut cfg = AppConfig::default();
+        cfg.ai.queue.claim_timeout_s = cfg.ai.request_timeout_s;
+        let err = cfg.validate().unwrap_err();
+        assert!(matches!(err, ConfigError::InvalidAi(_)), "{err:?}");
+        assert!(err.to_string().contains("claim_timeout_s"), "{err}");
 
         let err = AppConfig::load_from_str("ai: {json_mode: bogus}\n").unwrap_err();
         assert!(matches!(err, ConfigError::Parse(_)), "{err:?}");
