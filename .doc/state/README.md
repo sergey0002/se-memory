@@ -2,7 +2,7 @@
 
 **Правило:** файлы в этом каталоге всегда отражают *фактическое* состояние кода в репозитории, а не планы из `.doc/plan/`. Если код изменился — обнови соответствующий state-файл в том же коммите. Не пиши сюда то, чего в коде нет: нереализованное помечай явно как «не реализовано» со ссылкой на задачу плана.
 
-**Обновлено:** задачи 05–14 (CS ingest, HS-shim, Hook Engine, plugin loader, Plugin API/mapper, demo_echo, AI-клиент, AI-очередь/воркеры, declarative AI-плагин `ai_summarizer`), 15–16 (MCP core tools, проекты/статистика, declarative plugin-tools), 18 (сессионный слой/bindings/MCP scope), 21 (backfill jobs API, ConnectorDriver, cron gap-fill) и 25 (модуль media), ветка `feat/18-sessions`.
+**Обновлено:** задачи 05–14 (CS ingest, HS-shim, Hook Engine, plugin loader, Plugin API/mapper, demo_echo, AI-клиент, AI-очередь/воркеры, declarative AI-плагин `ai_summarizer`), 15–16 (MCP core tools, проекты/статистика, declarative plugin-tools), 18 (сессионный слой/bindings/MCP scope), 21 (backfill jobs API, ConnectorDriver, cron gap-fill), 25 (модуль media) и 26 (Jira-коннектор: declarative-плагин + builtin polling driver), ветка `main`.
 
 ## Домены
 
@@ -21,6 +21,7 @@
 | [media.md](media.md) | Опциональный модуль `media`: feature flag, WebP-превью, метаданные и post-commit триггер `attachment.stored` | Реализовано в задаче 25; ffmpeg/видео duration и транскрипция не входят |
 | [ai.md](ai.md) | AI-клиент и очередь: feature `ai`/reqwest, конфиг `ai.*`, ключ из env, override модели/json_mode, prompt-плейсхолдеры, HTTP `chat/completions`, `prompt_hash`, `core_ai_tasks`/дедуп/кэш, воркеры/claim, rate-limit, retry/backoff, persistent batch/cron, declarative hooks, плагин `ai_summarizer` (source/enabled overrides, лог enqueue) | Реализовано в задачах 12–14 |
 | [mcp.md](mcp.md) | MCP-сервер rmcp (stdio + Streamable HTTP с bearer и per-session bindings `/mcp/s/{token}`), read-only core tools v1 (12, включая `get_project_stats` и `session_whoami`), проектные фильтры, declarative plugin-tools и registry, лимиты/курсоры/проекции, SearchProvider-поиск | Реализовано в задачах 15–16, 18 (bindings/scope); session-tools (20), semantic (24), замер JOIN §21.4 (28) отложены |
+| [jira.md](jira.md) | Jira-коннектор: declarative-плагин `plugins/jira_connector/` (таблицы `jira_connector_issues/comments`, mapper-схемы, tool `get_issue` с `source_id?`), builtin polling driver `core/src/jira.rs` (Cloud v3 `/search/jql` + fallback legacy Basic / Server-DC v2 `/search` Bearer, HTTPS через rustls+ring, env-креды, JQL, sprint custom field, курсор per-issue, ingest, вложения issue в CAS, project_chats), feature `jira` | Реализовано в задаче 26; живой Jira/HTTPS-стенд и webhook не проверялись, вложения комментариев вне объёма |
 | [backfill.md](backfill.md) | Backfill API на `api_port` с bearer, `ConnectorDriver`/`driver.yaml` (`admin_api|command|config_only`), fixture/mautrix драйверы, очередь джоб с курсором и watermark X-S7, дозирование `batch_pause_ms`, cron gap-fill, бандл `matrix_connectors/telegram/` | Реализовано в задаче 21; живого mautrix/Telegram стенда нет (FR-2.5 ограничение), CLI `backfill` и импортёры — задача 22 |
 
 Каждый новый домен добавляется строкой в эту таблицу и создаётся в коммите своей задачи.

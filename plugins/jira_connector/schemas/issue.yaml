@@ -1,0 +1,43 @@
+# Declarative mapping of Jira issue properties into jira_connector_issues.
+# The builtin core driver calls PluginApi::insert_mapped with the issue
+# properties payload; identifiers source_id/updated_at come from trusted
+# context/system values.
+table: jira_connector_issues
+on_conflict: upsert
+conflict_key: [source_id, issue_key]
+
+validation:
+  type: object
+  required: [issue_key, updated_ts]
+  additionalProperties: false
+  properties:
+    issue_key: {type: string, minLength: 1}
+    project_key: {type: [string, "null"]}
+    summary: {type: [string, "null"]}
+    status: {type: [string, "null"]}
+    status_category: {type: [string, "null"]}
+    assignee: {type: [string, "null"]}
+    priority: {type: [string, "null"]}
+    sprint: {type: [string, "null"]}
+    issue_type: {type: [string, "null"]}
+    reporter: {type: [string, "null"]}
+    description: {type: [string, "null"]}
+    url: {type: [string, "null"]}
+    updated_ts: {type: integer, minimum: 0}
+
+mapping:
+  source_id: {from: context, key: source_id, type: text, required: true}
+  issue_key: {path: "$.issue_key", type: text, required: true}
+  project_key: {path: "$.project_key", type: text}
+  summary: {path: "$.summary", type: text}
+  status: {path: "$.status", type: text}
+  status_category: {path: "$.status_category", type: text}
+  assignee: {path: "$.assignee", type: text}
+  priority: {path: "$.priority", type: text}
+  sprint: {path: "$.sprint", type: text}
+  issue_type: {path: "$.issue_type", type: text}
+  reporter: {path: "$.reporter", type: text}
+  description: {path: "$.description", type: text}
+  url: {path: "$.url", type: text}
+  updated_ts: {path: "$.updated_ts", type: bigint, required: true}
+  updated_at: {from: system, key: now_iso, type: text}

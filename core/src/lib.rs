@@ -21,6 +21,8 @@ pub mod config;
 pub mod db;
 pub mod hooks;
 pub mod ingest;
+#[cfg(feature = "jira")]
+pub mod jira;
 pub mod logging;
 #[cfg(feature = "mcp")]
 pub mod mcp;

@@ -1,0 +1,22 @@
+---
+# Plugin-local Jira instance configuration. Secret VALUES never live here:
+# only the names of environment variables are stored.
+defaults:
+  # cloud -> Jira Cloud REST API v3 + Basic auth (email + API token)
+  # server_dc -> Jira Server/Data Center REST API v2 + Bearer PAT
+  instance_type: cloud
+  base_url: "http://127.0.0.1:8080"
+  email_env: JIRA_EMAIL
+  api_token_env: JIRA_API_TOKEN
+  personal_access_token_env: JIRA_PAT
+  jql: "project = PROJ ORDER BY updated ASC"
+  # Jira sprint is a custom field; the configured field id is requested in
+  # `fields=` and normalized (string / array of objects or strings).
+  sprint_field: customfield_10020
+  poll_interval_s: 60
+  request_timeout_s: 30
+  page_size: 50
+  max_attachment_bytes: 10485760
+  # Jira project key -> local se-memory project_id.
+  project_bindings:
+    PROJ: project_alpha

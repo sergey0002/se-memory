@@ -1,0 +1,65 @@
+{
+  "description": "jira_connector plugin config is defaults-only; poll/webhook driver settings (enable and source_id) live in the core connectors section.",
+  "type": "object",
+  "properties": {
+    "defaults": {
+      "type": "object",
+      "properties": {
+        "instance_type": {
+          "type": "string",
+          "enum": ["cloud", "server_dc"]
+        },
+        "base_url": {
+          "type": "string",
+          "minLength": 8
+        },
+        "email_env": {
+          "type": "string",
+          "minLength": 1
+        },
+        "api_token_env": {
+          "type": "string",
+          "minLength": 1
+        },
+        "personal_access_token_env": {
+          "type": "string",
+          "minLength": 1
+        },
+        "jql": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sprint_field": {
+          "type": ["string", "null"],
+          "minLength": 1
+        },
+        "poll_interval_s": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "request_timeout_s": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "page_size": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "max_attachment_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "project_bindings": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

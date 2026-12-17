@@ -464,6 +464,109 @@ fn serve(config_path: &std::path::Path) -> i32 {
     }
     #[cfg(feature = "mcp")]
     let plugin_tool_registry = plugin_loader.tool_registry();
+    // Task 26: built-in Jira polling connector. Opt-in via `connectors.jira`;
+    // missing credential env vars disable polling with an explicit warning
+    // instead of failing startup. Secrets are never logged.
+    #[cfg(feature = "jira")]
+    let jira_driver = if config.connectors.jira.enabled {
+        let plugin_name = config.connectors.jira.plugin.trim().to_string();
+        let installed_enabled = match runtime.block_on(plugin_loader.list()) {
+            Ok(plugins) => plugins
+                .iter()
+                .any(|plugin| plugin.name == plugin_name && plugin.enabled),
+            Err(error) => {
+                tracing::warn!(
+                    plugin = "jira_connector",
+                    error = %error,
+                    "failed to list plugins; Jira polling not started"
+                );
+                false
+            }
+        };
+        if !installed_enabled {
+            tracing::warn!(
+                plugin = "jira_connector",
+                plugin_name = %plugin_name,
+                "Jira connector enabled in core config but plugin is not installed/enabled; polling not started"
+            );
+            None
+        } else {
+            let plugin_dir = PathBuf::from(&config.plugins_dir).join(&plugin_name);
+            let built: Result<
+                Option<Arc<crate::jira::JiraConnectorDriver>>,
+                crate::jira::JiraError,
+            > = (|| {
+                let descriptor = crate::plugins::load_manifest(&plugin_dir).map_err(|error| {
+                    crate::jira::JiraError::PluginUnavailable(error.to_string())
+                })?;
+                let settings = crate::jira::JiraSettings::from_descriptor(&descriptor)?;
+                let auth = match crate::jira::JiraAuth::resolve(
+                    &settings,
+                    &crate::config::env_lookup,
+                ) {
+                    Ok(auth) => auth,
+                    Err(error @ crate::jira::JiraError::MissingCredentials(_)) => {
+                        tracing::warn!(
+                            plugin = "jira_connector",
+                            source_id = %config.connectors.jira.source_id,
+                            error = %error,
+                            "Jira polling disabled: credentials environment variables are not set"
+                        );
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error),
+                };
+                let ctx = crate::jira::JiraDriverContext {
+                    source_id: config.connectors.jira.source_id.clone(),
+                    descriptor,
+                    settings,
+                    auth,
+                    pool: pool.clone(),
+                    files_dir: PathBuf::from(&config.files_dir),
+                    server_name: config.server.server_name.clone(),
+                    hooks: Some(hooks.clone()),
+                };
+                let driver = crate::jira::JiraConnectorDriver::new(ctx)?;
+                tracing::info!(
+                    plugin = "jira_connector",
+                    source_id = %config.connectors.jira.source_id,
+                    plugin_name = %plugin_name,
+                    "Jira polling connector enabled"
+                );
+                Ok(Some(Arc::new(driver)))
+            })();
+            match built {
+                Ok(driver) => driver,
+                Err(error) => {
+                    tracing::warn!(
+                        plugin = "jira_connector",
+                        error = %error,
+                        "Jira polling connector disabled due to configuration/driver error"
+                    );
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(feature = "jira")]
+    if let Some(driver) = &jira_driver {
+        match runtime.block_on(crate::backfill::ConnectorDriver::start(driver.as_ref())) {
+            Ok(status) => tracing::info!(
+                plugin = "jira_connector",
+                source_id = %status.source_id,
+                running = status.running,
+                "Jira polling connector started"
+            ),
+            Err(error) => tracing::warn!(
+                plugin = "jira_connector",
+                source_id = %driver.source_id(),
+                error = %error,
+                "Jira polling connector start failed"
+            ),
+        }
+    }
     // Task 25: optional media module subscribes to post-commit
     // `attachment.stored` and derives thumbnails/metadata asynchronously.
     // Compiled out entirely without `--features media`; runtime config can
@@ -624,6 +727,13 @@ fn serve(config_path: &std::path::Path) -> i32 {
                 cron_shutdown,
             ))
         });
+        #[cfg(feature = "jira")]
+        let jira_task = jira_driver.clone().map(|driver| {
+            let jira_shutdown = shutdown_rx.clone();
+            tokio::spawn(async move {
+                driver.run_polling(jira_shutdown).await;
+            })
+        });
         let mut main_shutdown = shutdown_rx.clone();
         let result = axum::serve(listener, app)
             .with_graceful_shutdown(async move {
@@ -644,6 +754,10 @@ fn serve(config_path: &std::path::Path) -> i32 {
         if let Some(task) = cron_task {
             let _ = task.await;
         }
+        #[cfg(feature = "jira")]
+        if let Some(task) = jira_task {
+            let _ = task.await;
+        }
         #[cfg(feature = "ai")]
         if let Some(handle) = ai_workers.take() {
             handle.shutdown().await;
@@ -651,6 +765,10 @@ fn serve(config_path: &std::path::Path) -> i32 {
         result
     });
     runtime.block_on(orchestrator.stop_drivers());
+    #[cfg(feature = "jira")]
+    if let Some(driver) = &jira_driver {
+        let _ = runtime.block_on(crate::backfill::ConnectorDriver::stop(driver.as_ref()));
+    }
     signal_task.abort();
     shutdown_exit_code(result, signal_failed.load(Ordering::SeqCst))
 }

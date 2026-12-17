@@ -168,6 +168,9 @@ pub struct AppConfig {
     pub builtin_plugins: Vec<String>,
     pub connectors_dir: String,
     pub files_dir: String,
+    /// Built-in polling connectors enabled by core config (task 26). This is
+    /// separate from `connectors_dir`, which contains external bridge bundles.
+    pub connectors: ConnectorsConfig,
 }
 
 impl Default for AppConfig {
@@ -184,6 +187,37 @@ impl Default for AppConfig {
             builtin_plugins: Vec::new(),
             connectors_dir: "matrix_connectors".to_string(),
             files_dir: "data/files".to_string(),
+            connectors: ConnectorsConfig::default(),
+        }
+    }
+}
+
+/// Core-enabled built-in connectors section (task 26). External bridge
+/// bundles continue to live under `connectors_dir`.
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct ConnectorsConfig {
+    pub jira: JiraConnectorConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct JiraConnectorConfig {
+    /// Polling driver is opt-in; disabled by default.
+    pub enabled: bool,
+    /// Source id registered for Jira events (also the `sources.source_id`).
+    pub source_id: String,
+    /// Plugin directory name under `plugins_dir` whose config/tables/tool
+    /// describe the Jira issue properties and MCP tool.
+    pub plugin: String,
+}
+
+impl Default for JiraConnectorConfig {
+    fn default() -> Self {
+        JiraConnectorConfig {
+            enabled: false,
+            source_id: "jira_main".to_string(),
+            plugin: "jira_connector".to_string(),
         }
     }
 }
