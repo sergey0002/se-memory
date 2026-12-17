@@ -24,9 +24,13 @@ path = "src/lib.rs"
 # `media` pulls optional image/exif crates (task 25); other backing crates
 # (redb, vectorizers, ...) are wired by their owning tasks.
 [features]
-default = ["ai", "mcp"]
+default = ["ai", "mcp", "jira"]
 ai = ["dep:reqwest"]
 mcp = ["dep:rmcp"]
+# Jira polling connector (task 26): reuses the optional cached reqwest crate
+# (same feature wiring as AI: plain HTTP, no TLS stack); `--no-default-features`
+# pulls neither jira nor reqwest.
+jira = ["dep:reqwest"]
 kv = []
 vectorizer = []
 semantic = ["vectorizer"]
@@ -59,6 +63,7 @@ regex = "1"
 # plain HTTP keeps the binary free of a TLS stack on default builds.
 reqwest = { version = "0.13", optional = true, default-features = false, features = [
     "json",
+    "query",
 ] }
 rmcp = { version = "3.13", optional = true, default-features = false, features = [
     "macros",

@@ -59,3 +59,11 @@ plugins_dir: plugins
 builtin_plugins: [demo_echo]         # explicit opt-in; code registration is also required
 connectors_dir: matrix_connectors
 files_dir: data/files
+
+# Built-in polling connectors (task 26). Instance settings and env-var NAMES
+# live in plugins/jira_connector/config.yaml; secrets only in env.
+connectors:
+  jira:
+    enabled: false                   # opt-in polling driver (no webhook in MVP)
+    source_id: jira_main
+    plugin: jira_connector

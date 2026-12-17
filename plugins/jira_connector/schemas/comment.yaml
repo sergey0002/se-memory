@@ -1,0 +1,30 @@
+# Declarative mapping of Jira comments into jira_connector_comments (used by
+# get_issue and by the driver to detect edited comments without re-scanning
+# the messages table).
+table: jira_connector_comments
+on_conflict: upsert
+conflict_key: [source_id, issue_key, comment_id]
+
+validation:
+  type: object
+  required: [issue_key, comment_id, body, created_ts, updated_ts, event_id]
+  additionalProperties: false
+  properties:
+    issue_key: {type: string, minLength: 1}
+    comment_id: {type: string, minLength: 1}
+    author: {type: [string, "null"]}
+    body: {type: string}
+    created_ts: {type: integer, minimum: 0}
+    updated_ts: {type: integer, minimum: 0}
+    event_id: {type: string, minLength: 1}
+
+mapping:
+  source_id: {from: context, key: source_id, type: text, required: true}
+  issue_key: {path: "$.issue_key", type: text, required: true}
+  comment_id: {path: "$.comment_id", type: text, required: true}
+  author: {path: "$.author", type: text}
+  body: {path: "$.body", type: text, required: true}
+  created_ts: {path: "$.created_ts", type: bigint, required: true}
+  updated_ts: {path: "$.updated_ts", type: bigint, required: true}
+  event_id: {path: "$.event_id", type: text, required: true}
+  updated_at: {from: system, key: now_iso, type: text}

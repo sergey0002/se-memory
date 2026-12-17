@@ -1,0 +1,81 @@
+name: get_issue
+description: Get Jira issue properties and its compact chronological comment feed (one row per comment, issue properties on every row; bounded by limit).
+sql: |
+  SELECT
+    i.issue_key,
+    i.project_key,
+    i.summary,
+    i.status,
+    i.status_category,
+    i.assignee,
+    i.priority,
+    i.sprint,
+    i.issue_type,
+    i.reporter,
+    i.description,
+    i.url,
+    i.updated_ts,
+    c.comment_id,
+    c.author AS comment_author,
+    c.body AS comment_body,
+    c.created_ts AS comment_created_ts,
+    c.updated_ts AS comment_updated_ts
+  FROM jira_connector_issues i
+  LEFT JOIN jira_connector_comments c
+    ON c.source_id = i.source_id AND c.issue_key = i.issue_key
+  WHERE i.issue_key = :issue_key
+  ORDER BY c.created_ts ASC, c.comment_id ASC
+  LIMIT :limit
+params:
+  issue_key:
+    type: string
+    required: true
+    description: Jira issue key, for example PROJ-123.
+  limit:
+    type: integer
+    default: 50
+    max: 200
+    description: Maximum issue/comment rows to return (1..200, values above max are clamped).
+response:
+  type: array
+  items:
+    type: object
+    required:
+      - issue_key
+      - project_key
+      - summary
+      - status
+      - status_category
+      - assignee
+      - priority
+      - sprint
+      - issue_type
+      - reporter
+      - description
+      - url
+      - updated_ts
+      - comment_id
+      - comment_author
+      - comment_body
+      - comment_created_ts
+      - comment_updated_ts
+    properties:
+      issue_key: {type: string}
+      project_key: {type: [string, "null"]}
+      summary: {type: [string, "null"]}
+      status: {type: [string, "null"]}
+      status_category: {type: [string, "null"]}
+      assignee: {type: [string, "null"]}
+      priority: {type: [string, "null"]}
+      sprint: {type: [string, "null"]}
+      issue_type: {type: [string, "null"]}
+      reporter: {type: [string, "null"]}
+      description: {type: [string, "null"]}
+      url: {type: [string, "null"]}
+      updated_ts: {type: integer}
+      comment_id: {type: [string, "null"]}
+      comment_author: {type: [string, "null"]}
+      comment_body: {type: [string, "null"]}
+      comment_created_ts: {type: ["integer", "null"]}
+      comment_updated_ts: {type: ["integer", "null"]}
+    additionalProperties: false
