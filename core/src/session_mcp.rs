@@ -412,50 +412,91 @@ async fn load_session(pool: &DbPool, session_id: &str) -> Result<AgentSession, S
         .ok_or_else(|| SessionMcpError::not_found(format!("session not found: {session_id}")))
 }
 
-fn text_response_fit<F>(mut make: F, budget: u32, initial: &str) -> (String, u64, bool)
+fn estimate_json_tokens(value: &Value) -> usize {
+    let estimator = HeuristicTokenEstimator::new();
+    estimator.estimate(&serde_json::to_string(value).unwrap_or_default())
+}
+
+/// Fit a text field into a JSON response under a strict token budget.
+/// Returns `(text, used_tokens, truncated)` where `used_tokens` is the actual
+/// heuristic estimate of the final serialized response and is guaranteed
+/// `<= budget`. If even the minimal empty-text envelope cannot fit, returns an
+/// explicit invalid-params error instead of an over-budget response.
+fn text_response_fit<F>(
+    mut make: F,
+    budget: u32,
+    initial: &str,
+) -> Result<(String, u64, bool), SessionMcpError>
 where
     F: FnMut(&str, u64, bool) -> Value,
 {
-    let estimator = HeuristicTokenEstimator::new();
     let budget_usize = budget as usize;
-    let mut truncated = false;
-    let mut text = initial.to_string();
-    let mut used = 0u64;
-    for _ in 0..8 {
-        let value = make(&text, used, truncated);
-        let serialized = serde_json::to_string(&value).unwrap_or_default();
-        let estimate = estimator.estimate(&serialized) as u64;
-        if estimate > budget as u64 {
-            // Binary search the longest prefix that fits.
-            let chars: Vec<char> = text.chars().collect();
-            let mut low = 0usize;
-            let mut high = chars.len();
-            while low < high {
-                let mid = (low + high).div_ceil(2);
-                let prefix: String = chars.iter().take(mid).collect();
-                let value = make(&prefix, estimate, true);
-                let serialized = serde_json::to_string(&value).unwrap_or_default();
-                if estimator.estimate(&serialized) <= budget_usize {
-                    low = mid;
-                } else {
-                    high = mid - 1;
-                }
-            }
-            let prefix: String = chars.iter().take(low).collect();
-            text = if low < chars.len() {
-                format!("{}…", prefix)
-            } else {
-                prefix
-            };
-            truncated = true;
-            continue;
-        }
-        if estimate == used {
-            return (text, used, truncated);
-        }
-        used = estimate;
+    let minimal = make("", budget as u64, true);
+    let min_est = estimate_json_tokens(&minimal);
+    if min_est > budget_usize {
+        return Err(SessionMcpError::invalid(format!(
+            "budget_tokens {budget} is too small for the response envelope (minimum {min_est})"
+        )));
     }
-    (text, used, truncated)
+    let converge = |text: &str,
+                    truncated: bool,
+                    make: &mut F|
+     -> Result<Option<(String, u64, bool)>, SessionMcpError> {
+        let mut used = 0u64;
+        for _ in 0..8 {
+            let value = make(text, used, truncated);
+            let est = estimate_json_tokens(&value) as u64;
+            if est > budget as u64 {
+                return Ok(None);
+            }
+            if est == used {
+                return Ok(Some((text.to_string(), used, truncated)));
+            }
+            used = est;
+        }
+        let value = make(text, used, truncated);
+        let est = estimate_json_tokens(&value) as u64;
+        if est > budget as u64 {
+            return Ok(None);
+        }
+        Ok(Some((text.to_string(), used, truncated)))
+    };
+    if let Some(result) = converge(initial, false, &mut make)? {
+        return Ok(result);
+    }
+    // Truncate text with an explicit marker; try prefixes by char boundaries.
+    let chars: Vec<char> = initial.chars().collect();
+    let mut low = 0usize;
+    let mut high = chars.len();
+    let mut best: Option<(String, u64, bool)> = None;
+    while low <= high {
+        let mid = (low + high) / 2;
+        let candidate = if mid == 0 {
+            String::new()
+        } else if mid == chars.len() {
+            chars.iter().take(mid).collect()
+        } else {
+            format!("{}…", chars.iter().take(mid).collect::<String>())
+        };
+        if let Some(result) = converge(&candidate, true, &mut make)? {
+            best = Some(result);
+            if mid == chars.len() {
+                break;
+            }
+            low = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            high = mid - 1;
+        }
+    }
+    if let Some(result) = best {
+        return Ok(result);
+    }
+    Err(SessionMcpError::invalid(format!(
+        "budget_tokens {budget} is too small for the response envelope"
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -692,15 +733,10 @@ pub async fn rebuild_brief_with_summary(
                 open_lines.push(line);
                 if note.kind == "open_question" || note.kind == "question" {
                     push_unique(&mut open_questions, clean_line(&note.body));
-                } else {
-                    // todos are shown in open questions section but not mixed
-                    // into session_state.open_questions.
-                    decision_lines.shrink_to_fit();
                 }
             }
             "artifact" => {
                 artifact_lines.push(line.clone());
-                open_lines.push(line);
             }
             "warning" => {
                 constraint_lines.push(line.clone());
@@ -896,10 +932,8 @@ pub async fn rebuild_brief_with_summary(
         let mut section_lines: Vec<String> = Vec::new();
         for line in lines {
             let candidate = format!("{}{}{}\n", brief, header, section_lines.join("\n") + line);
-            let probe = format!("{candidate}…[brief truncated to budget]\n");
-            if estimator.estimate(&probe) <= max_tokens
-                || section_lines.is_empty() && *title == "Текущая задача"
-            {
+            let probe = format!("{candidate}\n…[brief truncated to budget]\n");
+            if estimator.estimate(&probe) <= max_tokens {
                 section_lines.push(line.clone());
             } else {
                 if *alternate {
@@ -915,6 +949,31 @@ pub async fn rebuild_brief_with_summary(
     }
     if any_truncated {
         brief.push_str("\n…[brief truncated to budget]\n");
+    }
+    if estimator.estimate(&brief) > max_tokens {
+        let suffix = "\n…[brief truncated to budget]";
+        let chars: Vec<char> = brief.chars().collect();
+        let mut low = 0usize;
+        let mut high = chars.len();
+        while low < high {
+            let mid = (low + high).div_ceil(2);
+            let prefix: String = chars.iter().take(mid).collect();
+            let candidate = format!("{prefix}{suffix}");
+            if estimator.estimate(&candidate) <= max_tokens {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        let prefix: String = chars.iter().take(low).collect();
+        brief = if low == 0 && estimator.estimate(suffix) > max_tokens {
+            String::new()
+        } else {
+            format!("{prefix}{suffix}")
+        };
+        if estimator.estimate(&brief) > max_tokens {
+            brief.clear();
+        }
     }
 
     let new_version = version + 1;
@@ -1051,14 +1110,8 @@ pub async fn session_brief(
     let (brief_md, version, updated_at) = state.expect("brief state just ensured");
     let stale = brief_stale(pool, &scope.session_id, &updated_at).await?;
     let session_id = scope.session_id.clone();
-    let (text, used, truncated) = {
-        // text_response_fit needs a closure returning the response value; we
-        // build a response with `used_tokens` filled after estimating.
-        let estimator = HeuristicTokenEstimator::new();
-        let mut used = 0u64;
-        let mut truncated = false;
-        let mut text = brief_md.clone();
-        let make = |text: &str, used: u64, truncated: bool| {
+    let (text, used, truncated) = text_response_fit(
+        |text, used, truncated| {
             json!({
                 "session_id": session_id,
                 "version": version,
@@ -1068,41 +1121,10 @@ pub async fn session_brief(
                 "brief_md": text,
                 "truncated": truncated,
             })
-        };
-        for _ in 0..8 {
-            let value = make(&text, used, truncated);
-            let estimate =
-                estimator.estimate(&serde_json::to_string(&value).unwrap_or_default()) as u64;
-            if estimate <= budget as u64 {
-                if estimate == used {
-                    break;
-                }
-                used = estimate;
-                continue;
-            }
-            // Trim text by binary search to fit.
-            let chars: Vec<char> = text.chars().collect();
-            let mut low = 0usize;
-            let mut high = chars.len();
-            while low < high {
-                let mid = (low + high).div_ceil(2);
-                let prefix: String = chars.iter().take(mid).collect();
-                let value = make(&prefix, used, true);
-                let estimate =
-                    estimator.estimate(&serde_json::to_string(&value).unwrap_or_default()) as u64;
-                if estimate <= budget as u64 {
-                    low = mid;
-                } else {
-                    high = mid - 1;
-                }
-            }
-            let prefix: String = chars.iter().take(low).collect();
-            text = format!("{prefix}…");
-            truncated = true;
-        }
-        (text, used, truncated)
-    };
-    let _ = text_response_fit::<fn(&str, u64, bool) -> Value>;
+        },
+        budget,
+        &brief_md,
+    )?;
     let session = load_session(pool, &scope.session_id).await?;
     let _ = session;
     Ok(json!({
@@ -1290,63 +1312,91 @@ pub async fn session_status(
         .and_then(Value::as_str)
         .map(ToString::to_string);
 
-    // Estimated context tokens: messages after the last compaction's
-    // to_event_id plus its post_tokens; otherwise all session messages.
+    // Estimated context tokens: post_tokens of the last compaction plus
+    // messages strictly after its to_event_id; without compaction, all
+    // session messages. A missing boundary never falls back to summing the
+    // whole (compacted) chat; token_count=0 falls back only for messages
+    // after the boundary.
     let last_comp = compactions.last();
     let mut estimated_context_tokens: i64 = 0;
-    let mut after_boundary: Option<(i64, String)> = None;
+    let estimator = HeuristicTokenEstimator::new();
     if let Some(comp) = last_comp {
-        if let Some(to_id) = comp.get("to_event_id").and_then(Value::as_str) {
-            let ts_sql = format!(
-                "SELECT origin_server_ts FROM messages WHERE event_id = {}",
-                ph(dialect, 1)
-            );
-            let ts_row: Option<(i64,)> = fetch_optional_tup!(pool, &ts_sql, (i64,), [to_id]);
-            if let Some((ts,)) = ts_row {
-                after_boundary = Some((ts, to_id.to_string()));
-            }
-        }
         let post = comp
             .get("post_tokens")
             .and_then(Value::as_i64)
             .unwrap_or(0)
             .max(0);
         estimated_context_tokens = post;
-    }
-    let token_sum: i64 = if let Some((ts, id)) = &after_boundary {
-        let sql = format!(
-            "SELECT COALESCE(SUM(COALESCE(token_count,0)),0) FROM messages WHERE chat_id = {} AND NOT is_deleted AND (origin_server_ts > {} OR (origin_server_ts = {} AND event_id > {}))",
-            ph(dialect, 1),
-            ph(dialect, 2),
-            ph(dialect, 3),
-            ph(dialect, 4)
-        );
-        fetch_scalar_tup!(pool, &sql, i64, [&session.chat_id, ts, ts, id.as_str()])
+        if let Some(to_id) = comp
+            .get("to_event_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            let ts_sql = format!(
+                "SELECT origin_server_ts FROM messages WHERE event_id = {}",
+                ph(dialect, 1)
+            );
+            let ts_row: Option<(i64,)> = fetch_optional_tup!(pool, &ts_sql, (i64,), [to_id]);
+            if let Some((ts,)) = ts_row {
+                let sum_sql = format!(
+                    "SELECT COALESCE(SUM(COALESCE(token_count,0)),0) FROM messages WHERE chat_id = {} AND NOT is_deleted AND (origin_server_ts > {} OR (origin_server_ts = {} AND event_id > {}))",
+                    ph(dialect, 1),
+                    ph(dialect, 2),
+                    ph(dialect, 3),
+                    ph(dialect, 4)
+                );
+                let token_sum: i64 =
+                    fetch_scalar_tup!(pool, &sum_sql, i64, [&session.chat_id, ts, ts, to_id]);
+                if token_sum > 0 {
+                    estimated_context_tokens += token_sum;
+                } else {
+                    let body_sql = format!(
+                        "SELECT COALESCE(NULLIF(normalized_body,''), text_body) FROM messages WHERE chat_id = {} AND NOT is_deleted AND (origin_server_ts > {} OR (origin_server_ts = {} AND event_id > {})) ORDER BY origin_server_ts, event_id",
+                        ph(dialect, 1),
+                        ph(dialect, 2),
+                        ph(dialect, 3),
+                        ph(dialect, 4)
+                    );
+                    let bodies: Vec<(Option<String>,)> = fetch_all_tup!(
+                        pool,
+                        &body_sql,
+                        (Option<String>,),
+                        [&session.chat_id, ts, ts, to_id]
+                    );
+                    let sum: usize = bodies
+                        .iter()
+                        .filter_map(|(body,)| body.as_deref())
+                        .map(|body| estimator.estimate(body))
+                        .sum();
+                    estimated_context_tokens += sum as i64;
+                }
+            }
+            // Boundary not found: keep only post_tokens (do not double-count
+            // pre-compaction messages).
+        }
     } else {
-        let sql = format!(
+        let sum_sql = format!(
             "SELECT COALESCE(SUM(COALESCE(token_count,0)),0) FROM messages WHERE chat_id = {} AND NOT is_deleted",
             ph(dialect, 1)
         );
-        fetch_scalar_tup!(pool, &sql, i64, [&session.chat_id])
-    };
-    if token_sum > 0 {
-        estimated_context_tokens += token_sum;
-    } else if indexed_messages > 0 {
-        // Fallback for direct inserts without derived token_count: estimate
-        // from bounded message bodies.
-        let sql = format!(
-            "SELECT COALESCE(NULLIF(normalized_body,''), text_body) FROM messages WHERE chat_id = {} AND NOT is_deleted ORDER BY origin_server_ts, event_id",
-            ph(dialect, 1)
-        );
-        let bodies: Vec<(Option<String>,)> =
-            fetch_all_tup!(pool, &sql, (Option<String>,), [&session.chat_id]);
-        let estimator = HeuristicTokenEstimator::new();
-        let sum: usize = bodies
-            .iter()
-            .filter_map(|(body,)| body.as_deref())
-            .map(|body| estimator.estimate(body))
-            .sum();
-        estimated_context_tokens += sum as i64;
+        let token_sum: i64 = fetch_scalar_tup!(pool, &sum_sql, i64, [&session.chat_id]);
+        if token_sum > 0 {
+            estimated_context_tokens = token_sum;
+        } else if indexed_messages > 0 {
+            let body_sql = format!(
+                "SELECT COALESCE(NULLIF(normalized_body,''), text_body) FROM messages WHERE chat_id = {} AND NOT is_deleted ORDER BY origin_server_ts, event_id",
+                ph(dialect, 1)
+            );
+            let bodies: Vec<(Option<String>,)> =
+                fetch_all_tup!(pool, &body_sql, (Option<String>,), [&session.chat_id]);
+            let sum: usize = bodies
+                .iter()
+                .filter_map(|(body,)| body.as_deref())
+                .map(|body| estimator.estimate(body))
+                .sum();
+            estimated_context_tokens = sum as i64;
+        }
     }
 
     let mut gaps: Vec<Value> = Vec::new();
@@ -1369,16 +1419,30 @@ pub async fn session_status(
             "reason": "compaction_without_precompact_summary",
         }));
     }
-    // Checkpoint coverage gap: latest compaction has no pre_compact checkpoint
-    // covering the same to_event_id.
+    // Checkpoint coverage gap: the latest compaction must have a
+    // pre_compact checkpoint covering its own to_event_id (an older
+    // compaction with PreCompact does not mask a newer one without it).
     if let Some(comp) = last_comp {
-        let comp_to = comp.get("to_event_id").and_then(Value::as_str);
-        let cp_sql = format!(
-            "SELECT COUNT(*) FROM session_checkpoints WHERE session_id = {} AND trigger_kind = 'pre_compact'",
-            ph(dialect, 1)
-        );
-        let pre_count: i64 = fetch_scalar_tup!(pool, &cp_sql, i64, [&scope.session_id]);
-        if pre_count == 0 && indexed_messages > 0 {
+        let comp_to = comp
+            .get("to_event_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let covered: i64 = if let Some(to_id) = comp_to {
+            let cp_sql = format!(
+                "SELECT COUNT(*) FROM session_checkpoints WHERE session_id = {} AND trigger_kind = 'pre_compact' AND covered_to_event_id = {}",
+                ph(dialect, 1),
+                ph(dialect, 2)
+            );
+            fetch_scalar_tup!(pool, &cp_sql, i64, [&scope.session_id, to_id])
+        } else {
+            let cp_sql = format!(
+                "SELECT COUNT(*) FROM session_checkpoints WHERE session_id = {} AND trigger_kind = 'pre_compact' AND covered_to_event_id IS NOT NULL",
+                ph(dialect, 1)
+            );
+            fetch_scalar_tup!(pool, &cp_sql, i64, [&scope.session_id])
+        };
+        if covered == 0 && indexed_messages > 0 {
             let already = gaps.iter().any(|gap| {
                 gap.get("compaction_id").and_then(Value::as_str)
                     == comp.get("compaction_id").and_then(Value::as_str)
@@ -1394,19 +1458,10 @@ pub async fn session_status(
             }
         }
     }
-    // Cursor coverage gap: session transcript has messages but no persisted
-    // tailer cursor for the session harness (e.g. data written without tailer).
-    let cursor_sql = format!(
-        "SELECT COUNT(*) FROM core_file_cursors WHERE source_id = {}",
-        ph(dialect, 1)
-    );
-    let cursor_count: i64 = fetch_scalar_tup!(
-        pool,
-        &cursor_sql,
-        i64,
-        [format!("sessions:{}", session.harness)]
-    );
-    if cursor_count == 0 && indexed_messages > 0 {
+    // Cursor coverage gap: only when this specific session has tailer-ingested
+    // events but no cursor file matching this session's external id. A cursor
+    // for another session of the same harness must not mask the gap.
+    if indexed_messages > 0 {
         let tailer_sql = format!(
             "SELECT COUNT(*) FROM events WHERE chat_id = {} AND provenance = {}",
             ph(dialect, 1),
@@ -1415,11 +1470,29 @@ pub async fn session_status(
         let tailer_events: i64 =
             fetch_scalar_tup!(pool, &tailer_sql, i64, [&session.chat_id, "tailer"]);
         if tailer_events > 0 {
-            gaps.push(json!({
-                "kind": "tailer_cursor",
-                "reason": "missing_file_cursor_for_tailer_ingested_session",
-                "harness": session.harness,
-            }));
+            let cursor_sql = format!(
+                "SELECT path FROM core_file_cursors WHERE source_id = {}",
+                ph(dialect, 1)
+            );
+            let paths: Vec<(String,)> = fetch_all_tup!(
+                pool,
+                &cursor_sql,
+                (String,),
+                [format!("sessions:{}", session.harness)]
+            );
+            let external = session.external_session_id.as_str();
+            let suffix = external.rsplit(':').next().unwrap_or(external);
+            let matched = paths.iter().any(|(path,)| {
+                path.contains(external) || (!suffix.is_empty() && path.contains(suffix))
+            });
+            if !matched {
+                gaps.push(json!({
+                    "kind": "tailer_cursor",
+                    "reason": "missing_file_cursor_for_session",
+                    "harness": session.harness,
+                    "external_session_id": session.external_session_id,
+                }));
+            }
         }
     }
 
@@ -1571,27 +1644,30 @@ async fn resolve_target(
                 .collect();
             let mut allowed: HashSet<String> = HashSet::new();
             allowed.insert(scope.session_id.clone());
-            // Ancestors (allowed parent context for subagents; no-op for mains).
-            let mut current = scope.session_id.clone();
-            let mut guard = 0;
-            while guard < 64 {
-                guard += 1;
-                let Some((_, parent, _)) = by_id.get(current.as_str()) else {
-                    break;
-                };
-                let Some(parent) = parent else { break };
-                if !allowed.insert((*parent).to_string()) {
-                    break;
-                }
-                current = (*parent).to_string();
-            }
-            // Descendants.
-            let mut queue: VecDeque<String> = allowed.iter().cloned().collect();
+            // Own descendants only (never siblings/other branches of ancestors).
+            let mut queue: VecDeque<String> = VecDeque::from([scope.session_id.clone()]);
             while let Some(parent) = queue.pop_front() {
                 for (id, par, _) in &sessions {
                     if par.as_deref() == Some(parent.as_str()) && allowed.insert(id.clone()) {
                         queue.push_back(id.clone());
                     }
+                }
+            }
+            // Subagents additionally see the ancestor chain (allowed parent
+            // context) without pulling in siblings or their descendants.
+            if scope.agent_kind == "subagent" {
+                let mut current = scope.session_id.clone();
+                let mut guard = 0;
+                while guard < 64 {
+                    guard += 1;
+                    let Some((_, parent, _)) = by_id.get(current.as_str()) else {
+                        break;
+                    };
+                    let Some(parent) = parent else { break };
+                    if !allowed.insert((*parent).to_string()) {
+                        break;
+                    }
+                    current = (*parent).to_string();
                 }
             }
             let chats: HashSet<String> = sessions
@@ -2139,7 +2215,12 @@ async fn rank_scope(
         let age_ms = reference_ts.saturating_sub(row.ts).max(0) as f64;
         let half_life_ms = 7.0 * 24.0 * 3600.0 * 1000.0;
         let recency_decay = (0.5_f64.powf(age_ms / half_life_ms)).max(0.05);
-        let salience = row.salience.unwrap_or(0.0).clamp(0.0, 1.0);
+        let raw_salience = row.salience.unwrap_or(0.0);
+        let salience = if raw_salience.is_finite() {
+            raw_salience.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let salience_weight = 0.5 + salience;
         let pinned_boost = if is_pinned_event {
             4.0
@@ -2350,30 +2431,34 @@ async fn pack_recall_response(
     budget: u32,
     extras: &Map<String, Value>,
     overview: Option<Vec<Value>>,
-) -> Value {
-    let estimator = HeuristicTokenEstimator::new();
+) -> Result<Value, SessionMcpError> {
+    let budget_usize = budget as usize;
+    let minimal = build_recall_value(scope_label, budget, budget as u64, &[], true, extras, None);
+    let min_est = estimate_json_tokens(&minimal);
+    if min_est > budget_usize {
+        return Err(SessionMcpError::invalid(format!(
+            "budget_tokens {budget} is too small for the recall response envelope (minimum {min_est})"
+        )));
+    }
     let mut packed: Vec<RankedItem> = Vec::new();
     let mut used_overview: Vec<Value> = Vec::new();
-    let budget_usize = budget as usize;
 
-    // Reserve overview first (only passed when budget is large).
+    // Reserve overview first (only passed when budget is large). Fit checks
+    // use `used_tokens = budget` to be conservative about JSON digit width.
     if let Some(nodes) = overview {
         for node in nodes {
             let mut candidate = used_overview.clone();
             candidate.push(node.clone());
-            let items: Vec<RankedItem> = packed.clone();
-            let more = packed.len() < ranked.items.len() || !candidate.is_empty();
             let value = build_recall_value(
                 scope_label,
                 budget,
-                0,
-                &items,
-                more,
+                budget as u64,
+                &packed,
+                true,
                 extras,
                 Some(&candidate),
             );
-            let est = estimator.estimate(&serde_json::to_string(&value).unwrap_or_default());
-            if est <= budget_usize {
+            if estimate_json_tokens(&value) <= budget_usize {
                 used_overview.push(node);
             } else {
                 break;
@@ -2393,14 +2478,13 @@ async fn pack_recall_response(
         let value = build_recall_value(
             scope_label,
             budget,
-            0,
+            budget as u64,
             &candidate,
             more || truncated,
             extras,
             overview_slice,
         );
-        let est = estimator.estimate(&serde_json::to_string(&value).unwrap_or_default());
-        if est <= budget_usize {
+        if estimate_json_tokens(&value) <= budget_usize {
             packed.push(item.clone());
         } else {
             truncated = true;
@@ -2411,7 +2495,7 @@ async fn pack_recall_response(
         truncated = true;
     }
     let mut used = 0u64;
-    for _ in 0..6 {
+    for _ in 0..8 {
         let value = build_recall_value(
             scope_label,
             budget,
@@ -2421,7 +2505,7 @@ async fn pack_recall_response(
             extras,
             overview_slice,
         );
-        let est = estimator.estimate(&serde_json::to_string(&value).unwrap_or_default()) as u64;
+        let est = estimate_json_tokens(&value) as u64;
         if est <= budget as u64 {
             if est == used {
                 break;
@@ -2431,13 +2515,12 @@ async fn pack_recall_response(
             packed.pop();
             truncated = true;
         } else {
-            // Envelope alone exceeds an unusually tiny effective budget; keep
-            // actual estimate (budget validation enforces >= MIN_BUDGET_TOKENS).
-            used = est;
-            break;
+            return Err(SessionMcpError::invalid(format!(
+                "budget_tokens {budget} is too small for the recall response envelope"
+            )));
         }
     }
-    build_recall_value(
+    let final_value = build_recall_value(
         scope_label,
         budget,
         used,
@@ -2445,7 +2528,14 @@ async fn pack_recall_response(
         truncated,
         extras,
         overview_slice,
-    )
+    );
+    let final_est = estimate_json_tokens(&final_value) as u64;
+    if final_est > budget as u64 {
+        return Err(SessionMcpError::invalid(format!(
+            "budget_tokens {budget} is too small for the recall response envelope"
+        )));
+    }
+    Ok(final_value)
 }
 
 pub async fn session_recall(
@@ -2499,14 +2589,22 @@ pub async fn session_recall(
                     "suggestion".into(),
                     json!("few session hits; project fallback applied"),
                 );
-                return Ok(pack_recall_response(
+                let overview = if budget >= 10_000 {
+                    let nodes = overview_nodes(pool, scope, &ptarget)
+                        .await
+                        .unwrap_or_default();
+                    (!nodes.is_empty()).then_some(nodes)
+                } else {
+                    None
+                };
+                return pack_recall_response(
                     &project_rank,
                     "project",
                     budget,
                     &extras_local,
-                    None,
+                    overview,
                 )
-                .await);
+                .await;
             }
             extras.insert("fallback".into(), json!(session_rank.fallback));
             extras.insert("scope_extended".into(), json!(false));
@@ -2524,7 +2622,7 @@ pub async fn session_recall(
             let ranking =
                 rank_scope(pool, &target, &req, cfg, cfg.max_snippet_chars as usize).await?;
             extras.insert("fallback".into(), json!(ranking.fallback));
-            if kind == ScopeKind::Project {
+            if matches!(kind, ScopeKind::Project | ScopeKind::Global) {
                 extras.insert("scope_extended".into(), json!(true));
                 extras.insert("outside_session_scope".into(), json!(true));
             } else {
@@ -2564,7 +2662,7 @@ pub async fn session_recall(
     }
     let _ = &mut scope_label;
     let _ = &mut scope_extended;
-    Ok(pack_recall_response(&ranking, &scope_label, budget, &extras, overview).await)
+    pack_recall_response(&ranking, &scope_label, budget, &extras, overview).await
 }
 
 pub async fn project_recall(
@@ -2659,7 +2757,7 @@ pub async fn project_recall(
             overview = Some(nodes);
         }
     }
-    Ok(pack_recall_response(&ranking, "project", budget, &extras, overview).await)
+    pack_recall_response(&ranking, "project", budget, &extras, overview).await
 }
 
 async fn project_overview_nodes(
@@ -2821,7 +2919,6 @@ pub async fn session_timeline(
         .take(limit as usize)
         .map(msg_from_tuple)
         .collect();
-    let estimator = HeuristicTokenEstimator::new();
     let budget_usize = budget as usize;
     let make_value =
         |items: &[RankedItem], used: u64, truncated: bool, next_cursor: Option<String>| {
@@ -2839,6 +2936,13 @@ pub async fn session_timeline(
             }
             Value::Object(map)
         };
+    let minimal = make_value(&[], budget as u64, true, Some("0:0".to_string()));
+    let min_est = estimate_json_tokens(&minimal);
+    if min_est > budget_usize {
+        return Err(SessionMcpError::invalid(format!(
+            "budget_tokens {budget} is too small for the timeline response envelope (minimum {min_est})"
+        )));
+    }
     let mut items: Vec<RankedItem> = Vec::new();
     let mut truncated = has_more_rows;
     for row in rows {
@@ -2856,9 +2960,8 @@ pub async fn session_timeline(
             .last()
             .map(|last| format!("{}:{}", last.ts, last.event_id));
         let more_after = has_more_rows || candidate.len() < limit as usize;
-        let value = make_value(&candidate, 0, more_after, next_cursor);
-        let est = estimator.estimate(&serde_json::to_string(&value).unwrap_or_default());
-        if est <= budget_usize {
+        let value = make_value(&candidate, budget as u64, more_after, next_cursor);
+        if estimate_json_tokens(&value) <= budget_usize {
             items.push(item);
         } else {
             truncated = true;
@@ -2868,7 +2971,7 @@ pub async fn session_timeline(
     if has_more_rows {
         truncated = true;
     }
-    let next_cursor = if truncated && !items.is_empty() {
+    let mut next_cursor = if truncated && !items.is_empty() {
         items
             .last()
             .map(|last| format!("{}:{}", last.ts, last.event_id))
@@ -2876,9 +2979,9 @@ pub async fn session_timeline(
         None
     };
     let mut used = 0u64;
-    for _ in 0..6 {
+    for _ in 0..8 {
         let value = make_value(&items, used, truncated, next_cursor.clone());
-        let est = estimator.estimate(&serde_json::to_string(&value).unwrap_or_default()) as u64;
+        let est = estimate_json_tokens(&value) as u64;
         if est <= budget as u64 {
             if est == used {
                 break;
@@ -2887,12 +2990,19 @@ pub async fn session_timeline(
         } else if !items.is_empty() {
             items.pop();
             truncated = true;
-            if items.is_empty() {
-                break;
-            }
+            next_cursor = if truncated && !items.is_empty() {
+                items
+                    .last()
+                    .map(|last| format!("{}:{}", last.ts, last.event_id))
+            } else {
+                None
+            };
+        } else if next_cursor.is_some() {
+            next_cursor = None;
         } else {
-            used = est;
-            break;
+            return Err(SessionMcpError::invalid(format!(
+                "budget_tokens {budget} is too small for the timeline response envelope"
+            )));
         }
     }
     let final_cursor = if truncated && !items.is_empty() {
@@ -2902,7 +3012,13 @@ pub async fn session_timeline(
     } else {
         None
     };
-    Ok(make_value(&items, used, truncated, final_cursor))
+    let value = make_value(&items, used, truncated, final_cursor);
+    if estimate_json_tokens(&value) > budget_usize {
+        return Err(SessionMcpError::invalid(format!(
+            "budget_tokens {budget} is too small for the timeline response envelope"
+        )));
+    }
+    Ok(value)
 }
 
 pub struct ExpandRequest {
@@ -3024,7 +3140,6 @@ pub async fn session_expand(
 
     // Pick by proximity (anchor first, then alternating nearest neighbours),
     // then emit chosen items chronologically.
-    let estimator = HeuristicTokenEstimator::new();
     let budget_usize = budget as usize;
     let make_value = |items: &[RankedItem], used: u64, truncated: bool| {
         json!({
@@ -3036,12 +3151,19 @@ pub async fn session_expand(
             "truncated": truncated,
         })
     };
+    let minimal = make_value(&[], budget as u64, true);
+    let min_est = estimate_json_tokens(&minimal);
+    if min_est > budget_usize {
+        return Err(SessionMcpError::invalid(format!(
+            "budget_tokens {budget} is too small for the expand response envelope (minimum {min_est})"
+        )));
+    }
     let mut chosen: Vec<(usize, RankedItem)> = Vec::new(); // (chronological order key, item)
     let anchor_key = before_items.len();
     let mut truncated = false;
     let candidate_anchor = vec![anchor_item.clone()];
-    let value = make_value(&candidate_anchor, 0, total > 1);
-    if estimator.estimate(&serde_json::to_string(&value).unwrap_or_default()) <= budget_usize {
+    let value = make_value(&candidate_anchor, budget as u64, total > 1);
+    if estimate_json_tokens(&value) <= budget_usize {
         chosen.push((anchor_key, anchor_item.clone()));
     }
     let mut distance = 0usize;
@@ -3056,10 +3178,8 @@ pub async fn session_expand(
             trial.sort_by_key(|(key, _)| *key);
             let items: Vec<RankedItem> = trial.iter().map(|(_, item)| item.clone()).collect();
             let more = total > trial.len();
-            let value = make_value(&items, 0, more || truncated);
-            if estimator.estimate(&serde_json::to_string(&value).unwrap_or_default())
-                <= budget_usize
-            {
+            let value = make_value(&items, budget as u64, more || truncated);
+            if estimate_json_tokens(&value) <= budget_usize {
                 chosen.push((key, item));
                 added = true;
             } else {
@@ -3075,10 +3195,8 @@ pub async fn session_expand(
             trial.sort_by_key(|(key, _)| *key);
             let items: Vec<RankedItem> = trial.iter().map(|(_, item)| item.clone()).collect();
             let more = total > trial.len();
-            let value = make_value(&items, 0, more || truncated);
-            if estimator.estimate(&serde_json::to_string(&value).unwrap_or_default())
-                <= budget_usize
-            {
+            let value = make_value(&items, budget as u64, more || truncated);
+            if estimate_json_tokens(&value) <= budget_usize {
                 chosen.push((key, item));
                 added = true;
             } else {
@@ -3096,9 +3214,9 @@ pub async fn session_expand(
         truncated = true;
     }
     let mut used = 0u64;
-    for _ in 0..6 {
+    for _ in 0..8 {
         let value = make_value(&items, used, truncated);
-        let est = estimator.estimate(&serde_json::to_string(&value).unwrap_or_default()) as u64;
+        let est = estimate_json_tokens(&value) as u64;
         if est <= budget as u64 {
             if est == used {
                 break;
@@ -3108,11 +3226,18 @@ pub async fn session_expand(
             items.pop();
             truncated = true;
         } else {
-            used = est;
-            break;
+            return Err(SessionMcpError::invalid(format!(
+                "budget_tokens {budget} is too small for the expand response envelope"
+            )));
         }
     }
-    Ok(make_value(&items, used, truncated))
+    let value = make_value(&items, used, truncated);
+    if estimate_json_tokens(&value) > budget_usize {
+        return Err(SessionMcpError::invalid(format!(
+            "budget_tokens {budget} is too small for the expand response envelope"
+        )));
+    }
+    Ok(value)
 }
 
 // ---------------------------------------------------------------------------
@@ -3353,13 +3478,8 @@ pub async fn project_brief(
     }
     references.sort();
     references.dedup();
-    let refs_line = references
-        .iter()
-        .take(20)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
-    let make_md = |trim_sections: bool| {
+    let budget_usize = budget as usize;
+    let make_md = |refs: &[String], trim_sections: bool| {
         let mut md = format!("# Project brief: {name}\n");
         for (title, lines) in [
             ("Цель проекта", &goal_lines),
@@ -3378,57 +3498,62 @@ pub async fn project_brief(
         if trim_sections {
             md.push_str("…[truncated to budget]\n");
         } else {
+            let refs_line = refs.iter().take(20).cloned().collect::<Vec<_>>().join(", ");
             md.push_str(&format!("- {refs_line}\n"));
         }
         md
     };
-    let estimator = HeuristicTokenEstimator::new();
-    let mut brief_md = make_md(false);
-    let mut trimmed = false;
-    if estimator.estimate(&brief_md) > budget as usize {
-        // Trim lines greedily from markdown.
-        let mut kept_lines: Vec<String> = Vec::new();
-        for line in brief_md.lines() {
-            let candidate = format!("{}\n", kept_lines.join("\n"));
-            let probe = format!("{candidate}{line}\n");
-            if estimator.estimate(&probe) + 25 <= budget as usize {
-                kept_lines.push(line.to_string());
-            } else {
-                trimmed = true;
-            }
-        }
-        brief_md = kept_lines.join("\n");
-        brief_md.push_str("\n…[truncated to budget]\n");
+    let project_id_for_make = project_id.clone();
+    let make_value = |text: &str, refs: &[String], used: u64, truncated: bool| {
+        json!({
+            "project_id": project_id_for_make,
+            "scope": "project",
+            "budget_tokens": budget,
+            "used_tokens": used,
+            "brief_md": text,
+            "references": refs,
+            "truncated": truncated,
+            "outside_session_scope": outside_session_scope,
+        })
+    };
+    let minimal = make_value("", &[], budget as u64, true);
+    let min_est = estimate_json_tokens(&minimal);
+    if min_est > budget_usize {
+        return Err(SessionMcpError::invalid(format!(
+            "budget_tokens {budget} is too small for the project_brief response envelope (minimum {min_est})"
+        )));
     }
-    let project_id_clone = project_id.clone();
-    let references_clone = references.clone();
-    let (text, used, truncated) = text_response_fit(
-        move |text, used, truncated| {
-            json!({
-                "project_id": project_id_clone,
-                "scope": "project",
-                "budget_tokens": budget,
-                "used_tokens": used,
-                "brief_md": text,
-                "references": references_clone,
-                "truncated": truncated,
-                "outside_session_scope": outside_session_scope,
-            })
-        },
+    // Account references in the budget: pack them greedily alongside the
+    // envelope, leaving the remainder for brief_md.
+    let mut packed_references: Vec<String> = Vec::new();
+    let mut references_truncated = false;
+    for reference in &references {
+        let mut candidate = packed_references.clone();
+        candidate.push(reference.clone());
+        let value = make_value("", &candidate, budget as u64, true);
+        if estimate_json_tokens(&value) <= budget_usize {
+            packed_references.push(reference.clone());
+        } else {
+            references_truncated = true;
+            break;
+        }
+    }
+    let initial_md = make_md(&packed_references, references_truncated);
+    let refs_for_fit = packed_references.clone();
+    let (text, used, text_truncated) = text_response_fit(
+        |text, used, truncated| make_value(text, &refs_for_fit, used, truncated),
         budget,
-        &brief_md,
-    );
-    let truncated = trimmed || truncated || estimator.estimate(&text) > budget as usize;
-    Ok(json!({
-        "project_id": project_id,
-        "scope": "project",
-        "budget_tokens": budget,
-        "used_tokens": used.min(budget as u64),
-        "brief_md": text,
-        "references": references,
-        "truncated": truncated,
-        "outside_session_scope": outside_session_scope,
-    }))
+        &initial_md,
+    )?;
+    let truncated = references_truncated || text_truncated;
+    let value = make_value(&text, &packed_references, used, truncated);
+    let final_est = estimate_json_tokens(&value) as u64;
+    if final_est > budget as u64 {
+        return Err(SessionMcpError::invalid(format!(
+            "budget_tokens {budget} is too small for the project_brief response envelope"
+        )));
+    }
+    Ok(value)
 }
 
 // ---------------------------------------------------------------------------
@@ -3506,33 +3631,73 @@ struct SummaryInsert<'a> {
     created_at: &'a str,
 }
 
-/// Deterministic hierarchical summary builder (`model = NULL`): window nodes
-/// (30-50 messages; configurable), a session node, and a project node for the
-/// session's project. Derived only: raw `events`/`messages` are never replaced
-/// or modified. Idempotent upserts with provenance (`from/to_event_id`,
-/// `prompt_hash`).
-pub async fn rebuild_summary_nodes(
+/// Optional AI queue context passed through the lifecycle (compaction,
+/// checkpoint, tailer fallback). Compiled without the `ai` feature as an
+/// empty marker so callers do not need cfg-gated signatures; `trigger_*`
+/// falls back to the deterministic builder when no ready queue is present.
+#[derive(Clone)]
+pub struct SummaryAiContext {
+    #[cfg(feature = "ai")]
+    pub queue: std::sync::Arc<crate::ai_queue::AiQueue>,
+    pub plugins_dir: std::path::PathBuf,
+}
+
+impl SummaryAiContext {
+    #[cfg(feature = "ai")]
+    pub fn new(
+        queue: std::sync::Arc<crate::ai_queue::AiQueue>,
+        plugins_dir: impl Into<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            queue,
+            plugins_dir: plugins_dir.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SummaryTrigger {
+    AiEnqueued(usize),
+    Deterministic(usize),
+}
+
+#[derive(Debug, Clone)]
+pub struct SummaryTarget {
+    pub summary_id: String,
+    pub scope_type: String,
+    pub scope_id: String,
+    pub level: i64,
+    pub from_event_id: Option<String>,
+    pub to_event_id: Option<String>,
+    pub deterministic_body: String,
+    pub prompt_hash: String,
+    pub events: Vec<Value>,
+}
+
+fn summary_event_json(row: &MessageRow, max_chars: usize) -> Value {
+    json!({
+        "event_id": row.event_id,
+        "origin_server_ts": row.ts,
+        "ts": row.ts,
+        "role": row.role,
+        "kind": row.kind,
+        "text": row.snippet(None, max_chars),
+    })
+}
+
+async fn collect_summary_targets(
     pool: &DbPool,
-    session_id: &str,
+    session: &AgentSession,
     cfg: &SessionToolsConfig,
-) -> Result<usize, SessionMcpError> {
-    let session = load_session(pool, session_id).await?;
+) -> Result<Vec<SummaryTarget>, SessionMcpError> {
     let dialect = pool.dialect();
     let estimator = HeuristicTokenEstimator::new();
     let window_size = cfg.summary_window_messages.max(2) as i64;
-    let now = now_iso();
-
-    // Clear derived nodes for this session scope before deterministic rebuild.
-    let del_sql = format!(
-        "DELETE FROM summary_nodes WHERE scope_type = 'session' AND scope_id = {}",
-        ph(dialect, 1)
-    );
-    execute_tup!(pool, &del_sql, [session_id]);
-
-    let mut inserted = 0usize;
+    let mut targets: Vec<SummaryTarget> = Vec::new();
     let mut first_event_id: Option<String> = None;
     let mut last_event_id: Option<String> = None;
     let mut window_bodies: Vec<String> = Vec::new();
+    let mut all_window_events: Vec<Value> = Vec::new();
     let mut offset = 0i64;
     loop {
         let sql = format!(
@@ -3565,7 +3730,7 @@ pub async fn rebuild_summary_nodes(
             (priority, row.ts, row.event_id.clone())
         });
         let mut body = String::new();
-        for row in meaningful.into_iter().take(5) {
+        for row in meaningful.iter().take(5) {
             let snippet = row.snippet(None, 220);
             if snippet.is_empty() {
                 continue;
@@ -3584,28 +3749,39 @@ pub async fn rebuild_summary_nodes(
         }
         let from_ref = from_id.as_deref().unwrap_or("");
         let to_ref = to_id.as_deref().unwrap_or("");
-        let id = summary_id("snw", &[session_id, from_ref, to_ref, &offset.to_string()]);
+        let id = summary_id(
+            "snw",
+            &[&session.session_id, from_ref, to_ref, &offset.to_string()],
+        );
         let hash = prompt_hash_for(&body, &event_ids);
-        let token_count = estimator.estimate(&body) as i64;
-        upsert_summary_node(
-            pool,
-            &SummaryInsert {
-                summary_id: &id,
-                scope_type: "session",
-                scope_id: session_id,
-                level: 1,
-                from_event_id: from_id.as_deref(),
-                to_event_id: to_id.as_deref(),
-                body: &body,
-                token_count,
-                model: None,
-                prompt_hash: &hash,
-                created_at: &now,
-            },
-        )
-        .await?;
-        inserted += 1;
-        window_bodies.push(body);
+        let mut events: Vec<Value> = rows
+            .iter()
+            .filter(|row| !row.body.trim().is_empty())
+            .take(20)
+            .map(|row| summary_event_json(row, 500))
+            .collect();
+        if events.is_empty() {
+            events.push(json!({
+                "event_id": from_id.clone().unwrap_or_else(|| id.clone()),
+                "origin_server_ts": rows.first().map(|row| row.ts).unwrap_or(0),
+                "role": "system",
+                "kind": "window",
+                "text": body.trim(),
+            }));
+        }
+        all_window_events.extend(events.iter().take(6).cloned());
+        window_bodies.push(body.clone());
+        targets.push(SummaryTarget {
+            summary_id: id,
+            scope_type: "session".to_string(),
+            scope_id: session.session_id.clone(),
+            level: 1,
+            from_event_id: from_id.clone(),
+            to_event_id: to_id.clone(),
+            deterministic_body: body,
+            prompt_hash: hash,
+            events,
+        });
         offset += page_len;
         if page_len < window_size {
             break;
@@ -3613,30 +3789,48 @@ pub async fn rebuild_summary_nodes(
     }
 
     // session node (level 2)
-    let notes = active_notes(pool, session_id).await?;
+    let notes = active_notes(pool, &session.session_id).await?;
     let mut session_body = String::new();
+    let mut session_events: Vec<Value> = Vec::new();
     let task_sql = format!(
         "SELECT current_task FROM session_state WHERE session_id = {}",
         ph(dialect, 1)
     );
     let task: Option<(Option<String>,)> =
-        fetch_optional_tup!(pool, &task_sql, (Option<String>,), [session_id]);
+        fetch_optional_tup!(pool, &task_sql, (Option<String>,), [&session.session_id]);
     if let Some(task) = task
         .and_then(|row| row.0)
         .map(|value| clean_line(&value))
         .filter(|value| !value.is_empty())
     {
-        session_body.push_str(&format!("- task: {task} [session_state:{session_id}]\n"));
+        session_body.push_str(&format!(
+            "- task: {task} [session_state:{}]\n",
+            session.session_id
+        ));
+        session_events.push(json!({
+            "event_id": format!("state:task:{}", session.session_id),
+            "origin_server_ts": 0,
+            "role": "system",
+            "kind": "task",
+            "text": task,
+        }));
     }
     for note in notes.iter().take(12) {
         session_body.push_str(&format!("{}\n", note_line(note)));
+        session_events.push(json!({
+            "event_id": format!("note:{}", note.note_id),
+            "origin_server_ts": 0,
+            "role": "system",
+            "kind": note.kind,
+            "text": note.body,
+        }));
     }
     let comp_sql = format!(
         "SELECT compaction_id, summary_text FROM compaction_events WHERE session_id = {} ORDER BY created_at DESC, compaction_id DESC LIMIT 1",
         ph(dialect, 1)
     );
     let comp_row: Option<(String, String)> =
-        fetch_optional_tup!(pool, &comp_sql, (String, String), [session_id]);
+        fetch_optional_tup!(pool, &comp_sql, (String, String), [&session.session_id]);
     if let Some((comp_id, summary)) = comp_row
         && !summary.trim().is_empty()
     {
@@ -3644,6 +3838,13 @@ pub async fn rebuild_summary_nodes(
             "- compaction: {} [compaction:{comp_id}]\n",
             truncate_chars(&clean_line(&summary), 500)
         ));
+        session_events.push(json!({
+            "event_id": format!("compaction:{comp_id}"),
+            "origin_server_ts": 0,
+            "role": "system",
+            "kind": "compaction",
+            "text": truncate_chars(&clean_line(&summary), 1000),
+        }));
     }
     for window in window_bodies.iter().take(3) {
         for line in window.lines().take(2) {
@@ -3653,37 +3854,55 @@ pub async fn rebuild_summary_nodes(
     if session_body.trim().is_empty() {
         session_body = "- (no session content yet)\n".to_string();
     }
+    for event in all_window_events.into_iter().take(15) {
+        session_events.push(event);
+    }
+    if session_events.is_empty() {
+        session_events.push(json!({
+            "event_id": format!("session:{}", session.session_id),
+            "origin_server_ts": 0,
+            "role": "system",
+            "kind": "session",
+            "text": session_body.trim(),
+        }));
+    }
     let session_id_ref = first_event_id.as_deref().unwrap_or("");
     let session_to_ref = last_event_id.as_deref().unwrap_or("");
-    let session_summary_id = summary_id("sns", &[session_id, session_id_ref, session_to_ref]);
+    let session_summary_id = summary_id(
+        "sns",
+        &[&session.session_id, session_id_ref, session_to_ref],
+    );
     let session_hash = prompt_hash_for(&session_body, &[]);
-    let session_tokens = estimator.estimate(&session_body) as i64;
-    upsert_summary_node(
-        pool,
-        &SummaryInsert {
-            summary_id: &session_summary_id,
-            scope_type: "session",
-            scope_id: session_id,
-            level: 2,
-            from_event_id: first_event_id.as_deref(),
-            to_event_id: last_event_id.as_deref(),
-            body: &session_body,
-            token_count: session_tokens,
-            model: None,
-            prompt_hash: &session_hash,
-            created_at: &now,
-        },
-    )
-    .await?;
-    inserted += 1;
+    targets.push(SummaryTarget {
+        summary_id: session_summary_id,
+        scope_type: "session".to_string(),
+        scope_id: session.session_id.clone(),
+        level: 2,
+        from_event_id: first_event_id.clone(),
+        to_event_id: last_event_id.clone(),
+        deterministic_body: session_body,
+        prompt_hash: session_hash,
+        events: session_events,
+    });
 
     // project node (level 3)
     if let Some(project_id) = session.project_id.as_deref() {
         let sessions = project_sessions(pool, project_id).await?;
         let notes = active_notes_for_sessions(pool, &sessions).await?;
         let mut project_body = String::new();
-        for (session_id, note) in notes.iter().filter(|(_, n)| n.pinned).take(8) {
-            project_body.push_str(&format!("- [session:{session_id}] {}\n", note_line(note)));
+        let mut project_events: Vec<Value> = Vec::new();
+        for (note_session_id, note) in notes.iter().filter(|(_, n)| n.pinned).take(8) {
+            project_body.push_str(&format!(
+                "- [session:{note_session_id}] {}\n",
+                note_line(note)
+            ));
+            project_events.push(json!({
+                "event_id": format!("note:{}", note.note_id),
+                "origin_server_ts": 0,
+                "role": "system",
+                "kind": note.kind,
+                "text": note.body,
+            }));
         }
         if !sessions.is_empty() {
             let placeholders = phs(dialect, sessions.len());
@@ -3720,33 +3939,90 @@ pub async fn rebuild_summary_nodes(
                         "- [session:{scope_id_value}] {} [summary:{summary_id_value}]\n",
                         truncate_chars(first_line.trim_start_matches("- "), 300)
                     ));
+                    project_events.push(json!({
+                        "event_id": format!("summary:{summary_id_value}"),
+                        "origin_server_ts": 0,
+                        "role": "system",
+                        "kind": "session_summary",
+                        "text": truncate_chars(&clean_line(&body), 800),
+                    }));
                 }
             }
         }
         if project_body.trim().is_empty() {
             project_body = format!("- project {project_id}: no session summaries yet\n");
         }
+        if project_events.is_empty() {
+            project_events.push(json!({
+                "event_id": format!("project:{project_id}"),
+                "origin_server_ts": 0,
+                "role": "system",
+                "kind": "project",
+                "text": project_body.trim(),
+            }));
+        }
         let project_summary_id = summary_id("snp", &[project_id]);
         let hash = prompt_hash_for(&project_body, &[]);
-        let tokens = estimator.estimate(&project_body) as i64;
-        let del_sql = format!(
+        targets.push(SummaryTarget {
+            summary_id: project_summary_id,
+            scope_type: "project".to_string(),
+            scope_id: project_id.to_string(),
+            level: 3,
+            from_event_id: None,
+            to_event_id: None,
+            deterministic_body: project_body,
+            prompt_hash: hash,
+            events: project_events,
+        });
+    }
+    let _ = estimator;
+    Ok(targets)
+}
+
+/// Deterministic hierarchical summary builder (`model = NULL`): window nodes
+/// (30-50 messages; configurable), a session node, and a project node for the
+/// session's project. Derived only: raw `events`/`messages` are never replaced
+/// or modified. Idempotent upserts with provenance (`from/to_event_id`,
+/// `prompt_hash`).
+pub async fn rebuild_summary_nodes(
+    pool: &DbPool,
+    session_id: &str,
+    cfg: &SessionToolsConfig,
+) -> Result<usize, SessionMcpError> {
+    let session = load_session(pool, session_id).await?;
+    let dialect = pool.dialect();
+    let estimator = HeuristicTokenEstimator::new();
+    let now = now_iso();
+    let targets = collect_summary_targets(pool, &session, cfg).await?;
+
+    let del_sql = format!(
+        "DELETE FROM summary_nodes WHERE scope_type = 'session' AND scope_id = {}",
+        ph(dialect, 1)
+    );
+    execute_tup!(pool, &del_sql, [session_id]);
+    if let Some(project_id) = session.project_id.as_deref() {
+        let del_project = format!(
             "DELETE FROM summary_nodes WHERE scope_type = 'project' AND scope_id = {} AND level = 3",
             ph(dialect, 1)
         );
-        execute_tup!(pool, &del_sql, [project_id]);
+        execute_tup!(pool, &del_project, [project_id]);
+    }
+    let mut inserted = 0usize;
+    for target in &targets {
+        let token_count = estimator.estimate(&target.deterministic_body) as i64;
         upsert_summary_node(
             pool,
             &SummaryInsert {
-                summary_id: &project_summary_id,
-                scope_type: "project",
-                scope_id: project_id,
-                level: 3,
-                from_event_id: None,
-                to_event_id: None,
-                body: &project_body,
-                token_count: tokens,
+                summary_id: &target.summary_id,
+                scope_type: &target.scope_type,
+                scope_id: &target.scope_id,
+                level: target.level,
+                from_event_id: target.from_event_id.as_deref(),
+                to_event_id: target.to_event_id.as_deref(),
+                body: &target.deterministic_body,
+                token_count,
                 model: None,
-                prompt_hash: &hash,
+                prompt_hash: &target.prompt_hash,
                 created_at: &now,
             },
         )
@@ -3756,11 +4032,151 @@ pub async fn rebuild_summary_nodes(
     Ok(inserted)
 }
 
-/// Spawn a deterministic background brief + summary rebuild (used after
-/// compaction markers, including tailer fallback compactions).
-pub fn spawn_background_rebuild(pool: DbPool, session_id: String) {
+#[cfg(feature = "ai")]
+fn ai_summary_payload(session: &AgentSession, target: &SummaryTarget) -> Value {
+    let first_ts = target
+        .events
+        .first()
+        .and_then(|event| event.get("origin_server_ts"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let mut items = Vec::with_capacity(target.events.len() + 1);
+    items.push(json!({
+        "event_id": target
+            .from_event_id
+            .clone()
+            .unwrap_or_else(|| target.summary_id.clone()),
+        "origin_server_ts": first_ts,
+        "ts": first_ts,
+        "role": "system",
+        "kind": "summary_target",
+        "text": format!(
+            "Summarize these session events into one concise summary node (scope={} level={}).",
+            target.scope_type, target.level
+        ),
+        "summary_target": {
+            "summary_id": target.summary_id,
+            "scope_type": target.scope_type,
+            "scope_id": target.scope_id,
+            "level": target.level,
+            "from_event_id": target.from_event_id,
+            "to_event_id": target.to_event_id,
+            "session_id": session.session_id,
+        },
+        "chat": {
+            "chat_id": session.chat_id,
+            "type": "session",
+        },
+        "project": session.project_id,
+    }));
+    for event in &target.events {
+        let mut item = event.clone();
+        if let Value::Object(map) = &mut item {
+            map.insert(
+                "chat".to_string(),
+                json!({"chat_id": session.chat_id, "type": "session"}),
+            );
+            map.insert("project".to_string(), json!(session.project_id));
+        }
+        items.push(item);
+    }
+    Value::Array(items)
+}
+
+/// Validate a model summary response. Invalid JSON/shape returns an error so
+/// the AI queue retries and eventually fails the task without touching any
+/// existing summary node.
+pub fn validate_ai_summary_response(response: &Value) -> Result<String, String> {
+    let Some(object) = response.as_object() else {
+        return Err("summary response must be a JSON object".to_string());
+    };
+    let Some(summary) = object.get("summary").and_then(Value::as_str) else {
+        return Err("summary response requires a string field 'summary'".to_string());
+    };
+    let summary = summary.trim();
+    if summary.is_empty() {
+        return Err("summary response 'summary' must not be empty".to_string());
+    }
+    if summary.chars().count() > 16_000 {
+        return Err("summary response 'summary' exceeds 16000 characters".to_string());
+    }
+    Ok(summary.to_string())
+}
+
+/// Trigger summary_nodes rebuild: AI queue when AI is enabled/ready (feature
+/// `ai`, client configured, ai.enabled=true), otherwise deterministic
+/// (`model=NULL`). Enqueue errors fall back to deterministic with a warning.
+pub async fn trigger_summary_rebuild(
+    pool: &DbPool,
+    session_id: &str,
+    cfg: &SessionToolsConfig,
+    ai: Option<&SummaryAiContext>,
+) -> Result<SummaryTrigger, SessionMcpError> {
+    #[cfg(feature = "ai")]
+    if let Some(context) = ai
+        && context.queue.is_ready()
+    {
+        match enqueue_ai_summaries_for_session(pool, session_id, cfg, context).await {
+            Ok(count) if count > 0 => return Ok(SummaryTrigger::AiEnqueued(count)),
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(
+                    plugin = "core",
+                    module = "session_mcp",
+                    session_id = %session_id,
+                    error = %error,
+                    "AI summary enqueue failed; falling back to deterministic summary_nodes"
+                );
+            }
+        }
+    }
+    let _ = ai;
+    let count = rebuild_summary_nodes(pool, session_id, cfg).await?;
+    Ok(SummaryTrigger::Deterministic(count))
+}
+
+#[cfg(feature = "ai")]
+async fn enqueue_ai_summaries_for_session(
+    pool: &DbPool,
+    session_id: &str,
+    cfg: &SessionToolsConfig,
+    context: &SummaryAiContext,
+) -> Result<usize, SessionMcpError> {
+    let session = load_session(pool, session_id).await?;
+    let targets = collect_summary_targets(pool, &session, cfg).await?;
+    if targets.is_empty() {
+        return Ok(0);
+    }
+    let plugin_root = context.plugins_dir.join("ai_summarizer");
+    let descriptor = crate::plugins::load_manifest(&plugin_root).map_err(|error| {
+        SessionMcpError::invalid(format!(
+            "failed to load ai_summarizer manifest for AI summary: {error}"
+        ))
+    })?;
+    let mut enqueued = 0usize;
+    for target in &targets {
+        let payload = ai_summary_payload(&session, target);
+        let outcome =
+            enqueue_ai_summary(&context.queue, &descriptor, "summarize", &session, payload)
+                .await
+                .map_err(|error| {
+                    SessionMcpError::invalid(format!("AI summary enqueue failed: {error}"))
+                })?;
+        let _ = outcome;
+        enqueued += 1;
+    }
+    Ok(enqueued)
+}
+
+/// Spawn a background brief + summary rebuild (used after compaction markers,
+/// including tailer fallback compactions) with explicit config/AI context.
+pub fn spawn_background_rebuild_with_context(
+    pool: DbPool,
+    session_id: String,
+    cfg: SessionToolsConfig,
+    ai: Option<SummaryAiContext>,
+) {
     tokio::spawn(async move {
-        let cfg = SessionToolsConfig::default();
         if let Err(error) = rebuild_brief_with_summary(&pool, &session_id, None, &cfg).await {
             tracing::warn!(
                 plugin = "core",
@@ -3770,7 +4186,7 @@ pub fn spawn_background_rebuild(pool: DbPool, session_id: String) {
                 "background brief rebuild failed"
             );
         }
-        if let Err(error) = rebuild_summary_nodes(&pool, &session_id, &cfg).await {
+        if let Err(error) = trigger_summary_rebuild(&pool, &session_id, &cfg, ai.as_ref()).await {
             tracing::warn!(
                 plugin = "core",
                 module = "session_mcp",
@@ -3782,9 +4198,15 @@ pub fn spawn_background_rebuild(pool: DbPool, session_id: String) {
     });
 }
 
-/// AI queue enqueue helper for summary nodes (task 13). The deterministic
-/// builder remains the guaranteed fallback; when AI is enabled a task can be
-/// enqueued for the configured summarizer plugin/preprocessor.
+/// Spawn a deterministic background brief + summary rebuild with defaults.
+pub fn spawn_background_rebuild(pool: DbPool, session_id: String) {
+    spawn_background_rebuild_with_context(pool, session_id, SessionToolsConfig::default(), None);
+}
+
+/// AI queue enqueue helper for summary nodes (task 13). Uses the `summarize`
+/// preprocessor in batch mode (`prepared_batch` for a full event batch array)
+/// with an immediately-due single batch task and a per-target hook carrying
+/// the trusted summary target.
 #[cfg(feature = "ai")]
 pub async fn enqueue_ai_summary(
     queue: &crate::ai_queue::AiQueue,
@@ -3793,13 +4215,30 @@ pub async fn enqueue_ai_summary(
     session: &AgentSession,
     payload: Value,
 ) -> Result<crate::ai_queue::EnqueueOutcome, crate::ai_queue::AiQueueError> {
+    let prepared = payload.is_array();
+    let summary_id = payload
+        .as_array()
+        .and_then(|items| items.iter().find_map(|item| item.get("summary_target")))
+        .or_else(|| payload.get("summary_target"))
+        .and_then(|target| target.get("summary_id"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let hook = match summary_id {
+        Some(id) => format!("session.summary:{id}"),
+        None => "session.summary".to_string(),
+    };
     let opts = crate::plugin_api::EnqueueOpts {
         priority: Some(20),
         model: None,
         chat_id: Some(session.chat_id.clone()),
         project_id: session.project_id.clone(),
-        extra: Some(json!({"mode": "per_message", "session_id": session.session_id})),
-        hook: Some("session.summary".to_string()),
+        extra: Some(json!({
+            "mode": "batch",
+            "prepared_batch": prepared,
+            "batch": {"max_messages": 1, "max_window_seconds": 0},
+            "session_id": session.session_id,
+        })),
+        hook: Some(hook),
         schema: None,
     };
     queue

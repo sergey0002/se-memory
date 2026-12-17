@@ -8,7 +8,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, to_bytes};
+use axum::extract::State;
 use axum::http::{Request, StatusCode};
+use axum::response::Response;
+use axum::routing::post;
+use axum::{Json as AxumJson, Router as AxumRouter};
 use se_memory_core::config::{AppConfig, NormalizationConfig, SessionToolsConfig};
 use se_memory_core::db::{self, DbPool};
 use se_memory_core::mcp::http::router;
@@ -17,6 +21,7 @@ use se_memory_core::repo::{Event, Message, Repository};
 use se_memory_core::session_mcp::{
     self, ExpandRequest, MIN_BUDGET_TOKENS, NoteInput, RecallRequest, TimelineRequest,
 };
+use se_memory_core::session_protocol;
 use se_memory_core::sessions::{CreateBinding, RegisterSession, SessionRegistry, SessionScope};
 use se_memory_core::tokens::{HeuristicTokenEstimator, TokenEstimator};
 use se_memory_core::tool_noise::normalize_message;
@@ -473,8 +478,21 @@ async fn compaction_brief_and_recall_recover_pre_compact_decision() {
             .await
             .unwrap();
     assert_eq!(checkpoint.covered_to_event_id.as_deref(), Some("ev-late"));
-    tokio::time::sleep(Duration::from_millis(5)).await;
-    let compaction_at = chrono::Utc::now().to_rfc3339();
+    let state_updated_at: String = {
+        let DbPool::Sqlite(sqlite) = &pool else {
+            panic!("expected sqlite")
+        };
+        sqlx::query_scalar("SELECT updated_at FROM session_state WHERE session_id = ?")
+            .bind(&session.session_id)
+            .fetch_one(sqlite)
+            .await
+            .unwrap()
+    };
+    let compaction_at = (chrono::DateTime::parse_from_rfc3339(&state_updated_at)
+        .expect("state updated_at rfc3339")
+        .with_timezone(&chrono::Utc)
+        + chrono::Duration::nanoseconds(1))
+    .to_rfc3339();
     insert_compaction(
         &pool,
         &session.session_id,
@@ -770,6 +788,14 @@ async fn scope_isolation_tokens_auto_global_project_and_briefs() {
         Some("subagent"),
     )
     .await;
+    let (child_sibling, token_sibling) = register_session(
+        &pool,
+        "sess-child-sibling",
+        Some("proj-shared"),
+        Some(&session_a.session_id),
+        Some("subagent"),
+    )
+    .await;
     let (_session_other, _token_other) =
         register_session(&pool, "sess-other", Some("proj-other"), None, None).await;
 
@@ -806,6 +832,18 @@ async fn scope_isolation_tokens_auto_global_project_and_briefs() {
             "user",
             "message",
             "SECRET_CHILD_ONLY child task zebra",
+        ),
+    )
+    .await;
+    insert_msg(
+        &pool,
+        MsgSpec::new(
+            "ev-sib-1",
+            &child_sibling.chat_id,
+            1_700_000_002_500,
+            "user",
+            "message",
+            "SECRET_SIBLING_ONLY sibling task zebra",
         ),
     )
     .await;
@@ -899,11 +937,26 @@ async fn scope_isolation_tokens_auto_global_project_and_briefs() {
     assert!(subtree_child.to_string().contains("SECRET_ALPHA_ONLY"));
     assert!(subtree_child.to_string().contains("SECRET_CHILD_ONLY"));
     assert!(!subtree_child.to_string().contains("SECRET_BETA_ONLY"));
-    // Default scope for a subagent is subtree (parent allowed).
+    assert!(
+        !subtree_child.to_string().contains("SECRET_SIBLING_ONLY"),
+        "subagent subtree leaked sibling: {subtree_child}"
+    );
+    // Default scope for a subagent is subtree (parent allowed, sibling hidden).
     let default_child =
         call_tool_value(&pool, &token_c, "session_recall", json!({"query": "zebra"})).await;
     assert_eq!(default_child["scope"], "subtree");
     assert!(default_child.to_string().contains("SECRET_ALPHA_ONLY"));
+    assert!(!default_child.to_string().contains("SECRET_SIBLING_ONLY"));
+    let sibling_view = call_tool_value(
+        &pool,
+        &token_sibling,
+        "session_recall",
+        json!({"query": "zebra"}),
+    )
+    .await;
+    assert!(sibling_view.to_string().contains("SECRET_SIBLING_ONLY"));
+    assert!(!sibling_view.to_string().contains("SECRET_CHILD_ONLY"));
+    assert!(sibling_view.to_string().contains("SECRET_ALPHA_ONLY"));
     let subtree_main = session_mcp::session_recall(
         &pool,
         &scope_a,
@@ -917,6 +970,7 @@ async fn scope_isolation_tokens_auto_global_project_and_briefs() {
     .await
     .unwrap();
     assert!(subtree_main.to_string().contains("SECRET_CHILD_ONLY"));
+    assert!(subtree_main.to_string().contains("SECRET_SIBLING_ONLY"));
     assert!(!subtree_main.to_string().contains("SECRET_BETA_ONLY"));
 
     // scope=auto with few hits falls back to project and flags extension.
@@ -976,6 +1030,8 @@ async fn scope_isolation_tokens_auto_global_project_and_briefs() {
     )
     .await;
     assert_eq!(global["scope"], "global");
+    assert_eq!(global["scope_extended"], true);
+    assert_eq!(global["outside_session_scope"], true);
     assert!(global.to_string().contains("SECRET_BETA_ONLY"));
     assert!(global.to_string().contains("SECRET_ALPHA_ONLY"));
 
@@ -1022,6 +1078,50 @@ async fn scope_isolation_tokens_auto_global_project_and_briefs() {
     )
     .await;
     assert_eq!(no_scope_recall["scope"], "project");
+
+    // Cross-session leakage for note/checkpoint/status/resume.
+    let note_a = call_tool_value(
+        &pool,
+        &token_a,
+        "session_note",
+        json!({"text": "SCOPED_NOTE_ALPHA", "kind": "decision"}),
+    )
+    .await;
+    let note_a_id = note_a["note_id"].as_str().unwrap().to_string();
+    let cross_supersede = call_tool_value(
+        &pool,
+        &token_b,
+        "session_note",
+        json!({"text": "try to supersede foreign note", "kind": "decision", "supersedes": note_a_id}),
+    )
+    .await;
+    assert!(cross_supersede.get("__error").is_some());
+    let checkpoint_a = call_tool_value(
+        &pool,
+        &token_a,
+        "session_checkpoint",
+        json!({"state": {"task": "CHECKPOINT_TASK_ALPHA"}}),
+    )
+    .await;
+    let checkpoint_a_id = checkpoint_a["checkpoint_id"].as_str().unwrap().to_string();
+    let foreign_resume = call_tool_value(
+        &pool,
+        &token_b,
+        "session_resume",
+        json!({"checkpoint_id": checkpoint_a_id}),
+    )
+    .await;
+    assert!(foreign_resume.get("__error").is_some());
+    let resume_b = call_tool_value(&pool, &token_b, "session_resume", json!({})).await;
+    assert!(resume_b.get("__error").is_some());
+    let status_a = call_tool_value(&pool, &token_a, "session_status", json!({})).await;
+    let status_b = call_tool_value(&pool, &token_b, "session_status", json!({})).await;
+    assert_eq!(status_a["session_id"], session_a.session_id);
+    assert_eq!(status_b["session_id"], session_b.session_id);
+    assert_ne!(status_a, status_b);
+    assert!(!status_b.to_string().contains("SCOPED_NOTE_ALPHA"));
+    let brief_b = call_tool_value(&pool, &token_b, "session_brief", json!({})).await;
+    assert!(!brief_b.to_string().contains("SCOPED_NOTE_ALPHA"));
 
     pool.close().await;
     let _ = std::fs::remove_dir_all(&dir);
@@ -1956,86 +2056,528 @@ async fn summary_nodes_deterministic_levels_overview_and_idempotency() {
 }
 
 #[cfg(feature = "ai")]
-#[tokio::test]
-async fn summary_ai_path_enqueues_via_ai_queue_and_disabled_ai_errors() {
+mod summary_ai {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
     use se_memory_core::ai::AiClient;
     use se_memory_core::ai_queue::AiQueue;
-    use se_memory_core::plugins::load_manifest;
+    use se_memory_core::config::{AiBackoffConfig, AiQueueConfig};
 
-    let dir = temp_dir("summary-ai");
-    let pool = fresh_pool(&dir).await;
-    let (session, _token) = register_session(&pool, "sess-sum-ai", None, None, None).await;
-    let mut config = AppConfig::default();
-    config.db.driver = "sqlite".into();
-    config.db.sqlite.path = dir.join("test.db").to_string_lossy().into_owned();
-    let key_env = "SE_MEMORY_TEST_SESSION_MCP_AI_KEY";
-    config.ai.api_key_env = Some(key_env.to_string());
-    let client = AiClient::from_config(&config.ai, &|name| {
-        (name == key_env).then(|| "sk-test-session-mcp".to_string())
-    })
-    .unwrap();
-    assert!(client.is_enabled());
-    let queue = AiQueue::from_config(pool.clone(), &config, Some(client), None);
-    let plugin_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("plugins")
-        .join("ai_summarizer");
-    let descriptor = load_manifest(&plugin_root).unwrap();
-    let outcome = session_mcp::enqueue_ai_summary(
-        &queue,
-        &descriptor,
-        "summarize",
-        &se_memory_core::sessions::SessionRegistry::new(&pool)
+    #[derive(Clone)]
+    struct MockState {
+        responses: Arc<Mutex<VecDeque<String>>>,
+        requests: Arc<Mutex<Vec<Value>>>,
+    }
+
+    struct MockSummaryServer {
+        base_url: String,
+        requests: Arc<Mutex<Vec<Value>>>,
+    }
+
+    async fn mock_handler(
+        State(state): State<MockState>,
+        AxumJson(body): AxumJson<Value>,
+    ) -> Response {
+        state.requests.lock().unwrap().push(body);
+        let content = state
+            .responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| {
+                r#"{"summary":"fallback mock summary","message_count":1,"topics":["mock"]}"#
+                    .to_string()
+            });
+        let raw = json!({
+            "id": "mock-summary",
+            "object": "chat.completion",
+            "model": "mock-summary-model",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": "stop"
+            }]
+        })
+        .to_string();
+        Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(Body::from(raw))
+            .unwrap()
+    }
+
+    async fn spawn_mock(responses: Vec<String>) -> MockSummaryServer {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock summary AI server");
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let state = MockState {
+            responses: Arc::new(Mutex::new(VecDeque::from(responses))),
+            requests: requests.clone(),
+        };
+        let app = AxumRouter::new()
+            .route("/v1/chat/completions", post(mock_handler))
+            .with_state(state);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        MockSummaryServer {
+            base_url: format!("http://{addr}/v1"),
+            requests,
+        }
+    }
+
+    fn ai_config(base_url: &str, key_env: &str, max_attempts: u32, enabled: bool) -> AppConfig {
+        let mut config = AppConfig::default();
+        config.db.driver = "sqlite".into();
+        config.ai.enabled = enabled;
+        config.ai.base_url = base_url.to_string();
+        config.ai.api_key_env = Some(key_env.to_string());
+        config.ai.model = "mock-summary-model".to_string();
+        config.ai.request_timeout_s = 5;
+        config.ai.queue = AiQueueConfig {
+            workers: 1,
+            sqlite_workers: 1,
+            rate_limit_rpm: 600,
+            max_attempts,
+            backoff: AiBackoffConfig {
+                base_s: 0,
+                max_s: 0,
+            },
+            claim_timeout_s: 60,
+            poll_interval_ms: 10,
+            batch: Default::default(),
+        };
+        config.plugins_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("plugins")
+            .to_string_lossy()
+            .into_owned();
+        config
+    }
+
+    fn make_queue(pool: &DbPool, config: &AppConfig, key_env: &str) -> Arc<AiQueue> {
+        let client = AiClient::from_config(&config.ai, &|name| {
+            (name == key_env).then(|| "sk-test-session-mcp".to_string())
+        })
+        .unwrap();
+        Arc::new(AiQueue::from_config(
+            pool.clone(),
+            config,
+            Some(client),
+            None,
+        ))
+    }
+
+    async fn drain(queue: &AiQueue) {
+        for _ in 0..20 {
+            if !queue.run_once().await.unwrap() {
+                break;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ai_summary_lifecycle_worker_persists_nodes_validates_dedup_and_overview() {
+        let dir = temp_dir("summary-ai-lifecycle");
+        let pool = fresh_pool(&dir).await;
+        let (session, token) = register_session(&pool, "sess-sum-ai", None, None, None).await;
+        let scope = scope_for_token(&pool, &token).await;
+        insert_msg(
+            &pool,
+            MsgSpec::new(
+                "ev-ai-1",
+                &session.chat_id,
+                1_700_000_000_000,
+                "user",
+                "message",
+                "Implement AI summary lifecycle",
+            ),
+        )
+        .await;
+        insert_msg(
+            &pool,
+            MsgSpec::new(
+                "ev-ai-2",
+                &session.chat_id,
+                1_700_000_001_000,
+                "assistant",
+                "decision",
+                "Decision: persist model and prompt_hash into summary_nodes",
+            ),
+        )
+        .await;
+
+        let mock = spawn_mock(vec![
+            r#"{"summary":"AI_SUMMARY_WINDOW valid summary body","message_count":2,"topics":["summary"]}"#.to_string(),
+            r#"{"summary":"AI_SUMMARY_SESSION valid session summary","message_count":2,"topics":["summary"]}"#.to_string(),
+        ])
+        .await;
+        let config = ai_config(&mock.base_url, "SE_MEMORY_TEST_SUM_AI_KEY", 2, true);
+        let queue = make_queue(&pool, &config, "SE_MEMORY_TEST_SUM_AI_KEY");
+        assert!(queue.is_ready());
+        let ctx = session_mcp::SummaryAiContext::new(queue.clone(), &config.plugins_dir);
+
+        session_protocol::rebuild_session_state_with_context(
+            &pool,
+            &session.session_id,
+            Some("compaction summary"),
+            &cfg(),
+            Some(&ctx),
+        )
+        .await
+        .unwrap();
+
+        let DbPool::Sqlite(sqlite) = &pool else {
+            panic!("expected sqlite")
+        };
+        let (task_count, batch_modes): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*), SUM(CASE WHEN mode = 'batch' THEN 1 ELSE 0 END) FROM core_ai_tasks WHERE hook LIKE 'session.summary%'",
+        )
+        .fetch_one(sqlite)
+        .await
+        .unwrap();
+        assert_eq!(task_count, 2, "window + session tasks expected");
+        assert_eq!(batch_modes, task_count, "summary tasks must use batch mode");
+        let (plugin, preprocessor): (String, String) = sqlx::query_as(
+            "SELECT plugin, preprocessor FROM core_ai_tasks WHERE hook LIKE 'session.summary%' ORDER BY created_at LIMIT 1",
+        )
+        .fetch_one(sqlite)
+        .await
+        .unwrap();
+        assert_eq!(plugin, "ai_summarizer");
+        assert_eq!(preprocessor, "summarize");
+        let node_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM summary_nodes WHERE scope_type = 'session'")
+                .fetch_one(sqlite)
+                .await
+                .unwrap();
+        assert_eq!(node_count, 0, "AI path must wait for the worker result");
+
+        // Trigger again while tasks are active: active dedup must not create
+        // duplicate tasks.
+        session_protocol::rebuild_session_state_with_context(
+            &pool,
+            &session.session_id,
+            Some("compaction summary"),
+            &cfg(),
+            Some(&ctx),
+        )
+        .await
+        .unwrap();
+        let task_count_again: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM core_ai_tasks WHERE hook LIKE 'session.summary%'",
+        )
+        .fetch_one(sqlite)
+        .await
+        .unwrap();
+        assert_eq!(task_count_again, task_count);
+
+        drain(&queue).await;
+        let failed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM core_ai_tasks WHERE hook LIKE 'session.summary%' AND status <> 'done'",
+        )
+        .fetch_one(sqlite)
+        .await
+        .unwrap();
+        if failed > 0 {
+            let errs: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+                "SELECT status, error, payload FROM core_ai_tasks WHERE hook LIKE 'session.summary%'",
+            )
+            .fetch_all(sqlite)
+            .await
+            .unwrap();
+            panic!("queued summary tasks must complete: {errs:?}");
+        }
+        type SummaryRow = (
+            String,
+            i64,
+            String,
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+            Option<String>,
+            i64,
+        );
+        let rows: Vec<SummaryRow> = sqlx::query_as(
+            "SELECT summary_id, level, scope_id, body, model, prompt_hash, from_event_id, to_event_id, token_count FROM summary_nodes WHERE scope_type = 'session' ORDER BY level",
+        )
+        .fetch_all(sqlite)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 2, "window + session AI nodes");
+        for (summary_id, level, scope_id, body, model, prompt_hash, from, to, tokens) in &rows {
+            assert!(!summary_id.is_empty());
+            assert_eq!(scope_id, &session.session_id);
+            assert!(body.contains("AI_SUMMARY_"));
+            assert_eq!(model.as_deref(), Some("mock-summary-model"));
+            assert_eq!(prompt_hash.len(), 64);
+            assert!(*level == 1 || *level == 2);
+            assert!(*tokens > 0);
+            if *level == 1 {
+                assert_eq!(from.as_deref(), Some("ev-ai-1"));
+                assert_eq!(to.as_deref(), Some("ev-ai-2"));
+            } else {
+                assert!(from.is_some() && to.is_some());
+            }
+        }
+        assert!(
+            rows.iter()
+                .any(|row| row.1 == 1 && row.3.contains("AI_SUMMARY_WINDOW")),
+            "window AI summary missing: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.1 == 2 && row.3.contains("AI_SUMMARY_SESSION")),
+            "session AI summary missing: {rows:?}"
+        );
+        assert!(!mock.requests.lock().unwrap().is_empty());
+
+        // Retrieval overview works with AI nodes and non-null model.
+        let recall = session_mcp::session_recall(
+            &pool,
+            &scope,
+            RecallRequest {
+                query: "summary".into(),
+                budget_tokens: Some(12_000),
+                ..Default::default()
+            },
+            &cfg(),
+        )
+        .await
+        .unwrap();
+        let overview = recall["overview"].as_array().expect("overview present");
+        assert!(overview.iter().any(|node| {
+            node["model"] == "mock-summary-model"
+                && node["body"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("AI_SUMMARY_SESSION")
+        }));
+        assert!(recall["used_tokens"].as_u64().unwrap() <= 12_000);
+
+        // Re-running after completion upserts the same deterministic node ids
+        // (no duplicate summary_nodes) and drains cleanly.
+        session_mcp::trigger_summary_rebuild(&pool, &session.session_id, &cfg(), Some(&ctx))
+            .await
+            .unwrap();
+        let tasks_after_rerun: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM core_ai_tasks WHERE hook LIKE 'session.summary%'",
+        )
+        .fetch_one(sqlite)
+        .await
+        .unwrap();
+        assert_eq!(
+            tasks_after_rerun, 4,
+            "rerun enqueues tasks idempotently at node level"
+        );
+        drain(&queue).await;
+        let rerun_nodes: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM summary_nodes WHERE scope_type = 'session' AND scope_id = ?",
+        )
+        .bind(&session.session_id)
+        .fetch_one(sqlite)
+        .await
+        .unwrap();
+        assert_eq!(rerun_nodes, 2, "rerun must upsert, not duplicate nodes");
+
+        // Checkpoint lifecycle trigger also goes through the AI queue.
+        let session_row = SessionRegistry::new(&pool)
             .get_session(&session.session_id)
             .await
             .unwrap()
-            .unwrap(),
-        json!({
-            "batch": [{"event_id": "ev-1", "text": "summarize this"}],
-            "message": {"event_id": "ev-1", "text": "summarize this"},
-            "chat": {"chat_id": session.chat_id},
-            "project": null
-        }),
-    )
-    .await
-    .unwrap();
-    assert!(!outcome.task_id.is_empty());
-    let DbPool::Sqlite(sqlite) = &pool else {
-        panic!("expected sqlite")
-    };
-    let (plugin, preprocessor, status): (String, String, String) =
-        sqlx::query_as("SELECT plugin, preprocessor, status FROM core_ai_tasks WHERE task_id = ?")
-            .bind(&outcome.task_id)
+            .unwrap();
+        let checkpoint_tasks_before: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM core_ai_tasks WHERE hook LIKE 'session.summary%'",
+        )
+        .fetch_one(sqlite)
+        .await
+        .unwrap();
+        session_protocol::create_agent_checkpoint_with_context(
+            &pool,
+            &session_row,
+            "manual",
+            Some("ai-checkpoint"),
+            Some(&json!({"task": "AI checkpoint task"})),
+            &cfg(),
+            Some(&ctx),
+        )
+        .await
+        .unwrap();
+        let checkpoint_tasks_after: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM core_ai_tasks WHERE hook LIKE 'session.summary%'",
+        )
+        .fetch_one(sqlite)
+        .await
+        .unwrap();
+        assert!(
+            checkpoint_tasks_after > checkpoint_tasks_before,
+            "checkpoint must enqueue AI summary tasks"
+        );
+        drain(&queue).await;
+        let checkpoint_nodes: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM summary_nodes WHERE scope_type = 'session' AND scope_id = ?",
+        )
+        .bind(&session.session_id)
+        .fetch_one(sqlite)
+        .await
+        .unwrap();
+        assert_eq!(checkpoint_nodes, 2);
+
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ai_summary_invalid_json_retries_then_fails_without_corrupting_nodes() {
+        let dir = temp_dir("summary-ai-invalid");
+        let pool = fresh_pool(&dir).await;
+        let (session, _token) = register_session(&pool, "sess-sum-ai-bad", None, None, None).await;
+        insert_msg(
+            &pool,
+            MsgSpec::new(
+                "ev-ai-bad-1",
+                &session.chat_id,
+                1_700_000_000_000,
+                "user",
+                "message",
+                "bad AI response case",
+            ),
+        )
+        .await;
+        // Sentinel existing node must not be touched by a failing AI task.
+        {
+            let DbPool::Sqlite(sqlite) = &pool else {
+                panic!("expected sqlite")
+            };
+            sqlx::query(
+                "INSERT INTO summary_nodes (summary_id, scope_type, scope_id, level, from_event_id, to_event_id, body, token_count, model, prompt_hash, created_at) VALUES ('sentinel', 'project', 'sentinel-proj', 3, NULL, NULL, 'sentinel body', 3, NULL, 'hash', ?)",
+            )
+            .bind(NOW)
+            .execute(sqlite)
+            .await
+            .unwrap();
+        }
+        let mock = spawn_mock(vec![
+            "not valid json".to_string(),
+            r#"{"summary":""}"#.to_string(),
+            "not valid json".to_string(),
+            r#"{"summary":""}"#.to_string(),
+        ])
+        .await;
+        let config = ai_config(&mock.base_url, "SE_MEMORY_TEST_SUM_AI_BAD_KEY", 2, true);
+        let queue = make_queue(&pool, &config, "SE_MEMORY_TEST_SUM_AI_BAD_KEY");
+        let ctx = session_mcp::SummaryAiContext::new(queue.clone(), &config.plugins_dir);
+        let trigger =
+            session_mcp::trigger_summary_rebuild(&pool, &session.session_id, &cfg(), Some(&ctx))
+                .await
+                .unwrap();
+        assert!(matches!(trigger, session_mcp::SummaryTrigger::AiEnqueued(n) if n == 2));
+        // Each of the two targets retries once (backoff=0, max_attempts=2)
+        // and ends failed; invalid responses never write summary nodes.
+        let DbPool::Sqlite(sqlite) = &pool else {
+            panic!("expected sqlite")
+        };
+        for _ in 0..10 {
+            if !queue.run_once().await.unwrap() {
+                break;
+            }
+        }
+        let tasks: Vec<(String, i64, Option<String>)> = sqlx::query_as(
+            "SELECT status, attempts, error FROM core_ai_tasks WHERE hook LIKE 'session.summary%' ORDER BY created_at",
+        )
+        .fetch_all(sqlite)
+        .await
+        .unwrap();
+        assert_eq!(tasks.len(), 2);
+        for (status, attempts, error) in &tasks {
+            assert_eq!(status, "failed", "tasks={tasks:?}");
+            assert_eq!(*attempts, 2);
+            assert!(
+                error.as_deref().is_some_and(|value| {
+                    value.contains("invalid JSON")
+                        || value.contains("INVALID_JSON")
+                        || value.contains("summary")
+                }),
+                "unexpected error: {error:?}"
+            );
+        }
+        let nodes: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT summary_id, body, model FROM summary_nodes WHERE scope_type = 'session' OR summary_id = 'sentinel' ORDER BY summary_id",
+        )
+        .fetch_all(sqlite)
+        .await
+        .unwrap();
+        assert_eq!(
+            nodes.len(),
+            1,
+            "invalid AI response must not create nodes: {nodes:?}"
+        );
+        assert_eq!(nodes[0].0, "sentinel");
+        assert_eq!(nodes[0].1, "sentinel body");
+        assert!(nodes[0].2.is_none());
+
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ai_disabled_falls_back_to_deterministic_summary_nodes() {
+        let dir = temp_dir("summary-ai-disabled");
+        let pool = fresh_pool(&dir).await;
+        let (session, _token) = register_session(&pool, "sess-sum-ai-off", None, None, None).await;
+        insert_msg(
+            &pool,
+            MsgSpec::new(
+                "ev-ai-off-1",
+                &session.chat_id,
+                1_700_000_000_000,
+                "user",
+                "message",
+                "deterministic fallback content",
+            ),
+        )
+        .await;
+        let config = ai_config(
+            "http://127.0.0.1:1/v1",
+            "SE_MEMORY_TEST_SUM_AI_OFF_KEY",
+            1,
+            false,
+        );
+        let queue = make_queue(&pool, &config, "SE_MEMORY_TEST_SUM_AI_OFF_KEY");
+        assert!(!queue.is_ready());
+        let ctx = session_mcp::SummaryAiContext::new(queue.clone(), &config.plugins_dir);
+        let trigger =
+            session_mcp::trigger_summary_rebuild(&pool, &session.session_id, &cfg(), Some(&ctx))
+                .await
+                .unwrap();
+        assert!(matches!(trigger, session_mcp::SummaryTrigger::Deterministic(n) if n == 2));
+        let DbPool::Sqlite(sqlite) = &pool else {
+            panic!("expected sqlite")
+        };
+        let tasks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM core_ai_tasks")
             .fetch_one(sqlite)
             .await
             .unwrap();
-    assert_eq!(plugin, "ai_summarizer");
-    assert_eq!(preprocessor, "summarize");
-    assert_eq!(status, "pending");
+        assert_eq!(tasks, 0, "disabled AI must not enqueue tasks");
+        let models: Vec<Option<String>> = sqlx::query_scalar(
+            "SELECT model FROM summary_nodes WHERE scope_type = 'session' AND scope_id = ?",
+        )
+        .bind(&session.session_id)
+        .fetch_all(sqlite)
+        .await
+        .unwrap();
+        assert_eq!(models.len(), 2);
+        assert!(models.iter().all(Option::is_none));
 
-    // Disabled AI queue refuses enqueue gracefully (deterministic path remains).
-    let mut disabled_config = config.clone();
-    disabled_config.ai.enabled = false;
-    let disabled_client = AiClient::from_config(&disabled_config.ai, &|_| None).unwrap();
-    let disabled_queue =
-        AiQueue::from_config(pool.clone(), &disabled_config, Some(disabled_client), None);
-    let disabled = session_mcp::enqueue_ai_summary(
-        &disabled_queue,
-        &descriptor,
-        "summarize",
-        &se_memory_core::sessions::SessionRegistry::new(&pool)
-            .get_session(&session.session_id)
-            .await
-            .unwrap()
-            .unwrap(),
-        json!({"batch": [{"event_id": "ev-1"}]}),
-    )
-    .await;
-    assert!(disabled.is_err());
-
-    pool.close().await;
-    let _ = std::fs::remove_dir_all(&dir);
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[tokio::test]
@@ -2221,64 +2763,104 @@ async fn compaction_recovery_rate_is_at_least_ninety_percent() {
         let (session, token) =
             register_session(&pool, &format!("sess-recover-{case}"), None, None, None).await;
         let scope = scope_for_token(&pool, &token).await;
-        let task = format!("Task{case}: recover the session recall budget invariant");
-        let decision = format!("Decision{case}: keep snippets short and expand explicitly");
-        let task_id = format!("ev-r-{case}-task");
-        let decision_id = format!("ev-r-{case}-decision");
+        let task = format!(
+            "Task{case}: recover invariant RECOVERY_KEY_{case} after compaction despite noise"
+        );
+        let old_wrong = format!("OLD_WRONG_{case}: superseded approach");
+        let expected =
+            format!("ExpectedAnswer{case}: keep deterministic brief plus budgeted recall");
+        // Noisy history before compaction.
+        for noise in 0..6 {
+            let noise_id = format!("ev-r-{case}-noise-{noise}");
+            insert_msg(
+                &pool,
+                MsgSpec::new(
+                    &noise_id,
+                    &session.chat_id,
+                    1_699_000_000_000 + noise * 100,
+                    "tool",
+                    "tool_result",
+                    &format!("historical tool noise {case}-{noise} repeated dump"),
+                ),
+            )
+            .await;
+        }
         insert_msg(
             &pool,
             MsgSpec::new(
-                &task_id,
+                &format!("ev-r-{case}-decision"),
                 &session.chat_id,
-                1_700_000_000_000,
-                "user",
-                "message",
-                &task,
-            ),
-        )
-        .await;
-        insert_msg(
-            &pool,
-            MsgSpec::new(
-                &decision_id,
-                &session.chat_id,
-                1_700_000_001_000,
+                1_699_100_000_000,
                 "assistant",
                 "decision",
-                &decision,
+                &expected,
             ),
         )
         .await;
-        // Pre-compact state stored as a pinned note (deterministic source).
-        session_mcp::session_note(
+        // Unpinned pinned=false note supersedes an older wrong note; both are
+        // unpinned so recovery cannot rely on a single pinned magic note.
+        let old_note = session_mcp::session_note(
             &pool,
             &scope,
             NoteInput {
-                text: decision.clone(),
+                text: old_wrong.clone(),
                 kind: "decision".into(),
-                evidence_event_ids: Some(vec![decision_id.clone()]),
+                evidence_event_ids: None,
                 supersedes: None,
-                pinned: Some(true),
+                pinned: Some(false),
                 created_by: None,
             },
             &cfg(),
         )
         .await
         .unwrap();
-        // Simulate compaction and deterministic rebuild.
+        session_mcp::session_note(
+            &pool,
+            &scope,
+            NoteInput {
+                text: expected.clone(),
+                kind: "decision".into(),
+                evidence_event_ids: Some(vec![format!("ev-r-{case}-decision")]),
+                supersedes: old_note["note_id"].as_str().map(ToString::to_string),
+                pinned: Some(false),
+                created_by: None,
+            },
+            &cfg(),
+        )
+        .await
+        .unwrap();
+        let task_id = format!("ev-r-{case}-task");
+        insert_msg(
+            &pool,
+            MsgSpec::new(
+                &task_id,
+                &session.chat_id,
+                1_699_200_000_000,
+                "user",
+                "message",
+                &task,
+            ),
+        )
+        .await;
         insert_compaction(
             &pool,
             &session.session_id,
             &new_ulid(),
-            Some(&decision_id),
-            Some(&decision_id),
-            &format!("compacted summary {case}"),
+            Some(&task_id),
+            Some(&task_id),
+            &format!("compacted noisy summary {case} RECOVERY_KEY_{case}"),
             "2026-12-18T01:00:00Z",
         )
         .await;
-        se_memory_core::session_protocol::rebuild_session_state(&pool, &session.session_id, None)
-            .await
-            .unwrap();
+        session_protocol::rebuild_session_state_with_context(
+            &pool,
+            &session.session_id,
+            None,
+            &cfg(),
+            None,
+        )
+        .await
+        .unwrap();
         let brief = session_mcp::session_brief(&pool, &scope, Some(1500), &cfg())
             .await
             .unwrap();
@@ -2287,7 +2869,7 @@ async fn compaction_recovery_rate_is_at_least_ninety_percent() {
             &pool,
             &scope,
             RecallRequest {
-                query: task.clone(),
+                query: format!("RECOVERY_KEY_{case} ExpectedAnswer{case}"),
                 budget_tokens: Some(1500),
                 ..Default::default()
             },
@@ -2296,19 +2878,788 @@ async fn compaction_recovery_rate_is_at_least_ninety_percent() {
         .await
         .unwrap();
         let recall_text = recall.to_string();
-        let task_recovered = brief_text.contains(&format!("Task{case}"))
-            || recall_text.contains(&format!("Task{case}"));
-        let decision_recovered = brief_text.contains(&decision)
-            || recall_text.contains(&decision)
-            || recall_text.contains(&decision_id);
+        let task_recovered = brief_text.contains(&format!("RECOVERY_KEY_{case}"))
+            || recall_text.contains(&format!("RECOVERY_KEY_{case}"));
+        let decision_recovered = brief_text.contains(&expected) && !brief_text.contains(&old_wrong)
+            || recall_text.contains(&expected);
         if task_recovered && decision_recovered {
             recovered += 1;
+        } else {
+            eprintln!(
+                "case {case} not recovered: task={task_recovered} decision={decision_recovered}"
+            );
         }
     }
     assert!(
         recovered * 100 / CASES >= 90,
         "recovery {recovered}/{CASES} below 90%"
     );
+    pool.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn status_estimated_tokens_compaction_boundaries_and_gaps() {
+    let dir = temp_dir("status-edges");
+    let pool = fresh_pool(&dir).await;
+
+    // Case A: compaction with no messages after boundary -> only post_tokens.
+    let (sess_a, _) = register_session(&pool, "sess-edge-a", None, None, None).await;
+    insert_msg(
+        &pool,
+        MsgSpec {
+            event_id: "ev-a-1",
+            chat_id: &sess_a.chat_id,
+            ts: 1_700_000_000_000,
+            role: "user",
+            kind: "message",
+            text: "pre compaction message a",
+            normalized: None,
+            salience: Some(0.8),
+            token_count: Some(1000),
+            duplicate_of: None,
+        },
+    )
+    .await;
+    insert_compaction(
+        &pool,
+        &sess_a.session_id,
+        &new_ulid(),
+        None,
+        Some("ev-a-1"),
+        "summary a",
+        "2026-12-18T01:00:00Z",
+    )
+    .await;
+    let token_a = token_for_session(&pool, &sess_a).await;
+    let scope_a = scope_for_token(&pool, &token_a).await;
+    let status_a = session_mcp::session_status(&pool, &scope_a, &cfg())
+        .await
+        .unwrap();
+    assert_eq!(
+        status_a["estimated_context_tokens"], 100,
+        "post_tokens only"
+    );
+
+    // Case B: token_count=0 after boundary falls back to heuristic on post-boundary messages only.
+    let (sess_b, token_b) = register_session(&pool, "sess-edge-b", None, None, None).await;
+    insert_msg(
+        &pool,
+        MsgSpec {
+            event_id: "ev-b-1",
+            chat_id: &sess_b.chat_id,
+            ts: 1_700_000_000_000,
+            role: "user",
+            kind: "message",
+            text: "pre compact huge body ".repeat(50).as_str(),
+            normalized: None,
+            salience: Some(0.8),
+            token_count: Some(900),
+            duplicate_of: None,
+        },
+    )
+    .await;
+    insert_compaction(
+        &pool,
+        &sess_b.session_id,
+        &new_ulid(),
+        None,
+        Some("ev-b-1"),
+        "summary b",
+        "2026-12-18T01:00:00Z",
+    )
+    .await;
+    let post_text = "post boundary heuristic body only";
+    insert_msg(
+        &pool,
+        MsgSpec {
+            event_id: "ev-b-2",
+            chat_id: &sess_b.chat_id,
+            ts: 1_700_000_001_000,
+            role: "user",
+            kind: "message",
+            text: post_text,
+            normalized: None,
+            salience: Some(0.8),
+            token_count: Some(0),
+            duplicate_of: None,
+        },
+    )
+    .await;
+    let post_est = HeuristicTokenEstimator::new().estimate(post_text) as i64;
+    let scope_b = scope_for_token(&pool, &token_b).await;
+    let status_b = session_mcp::session_status(&pool, &scope_b, &cfg())
+        .await
+        .unwrap();
+    assert_eq!(
+        status_b["estimated_context_tokens"],
+        100 + post_est,
+        "must include post_tokens + post-boundary heuristic only"
+    );
+    assert_ne!(status_b["estimated_context_tokens"], 100 + 900 + post_est);
+
+    // Case C: boundary event not found -> only post_tokens, never all messages.
+    let (sess_c, token_c) = register_session(&pool, "sess-edge-c", None, None, None).await;
+    insert_msg(
+        &pool,
+        MsgSpec {
+            event_id: "ev-c-1",
+            chat_id: &sess_c.chat_id,
+            ts: 1_700_000_000_000,
+            role: "user",
+            kind: "message",
+            text: "pre compact boundary missing",
+            normalized: None,
+            salience: Some(0.8),
+            token_count: Some(700),
+            duplicate_of: None,
+        },
+    )
+    .await;
+    insert_compaction(
+        &pool,
+        &sess_c.session_id,
+        &new_ulid(),
+        None,
+        Some("ev-missing-boundary"),
+        "summary c",
+        "2026-12-18T01:00:00Z",
+    )
+    .await;
+    let scope_c = scope_for_token(&pool, &token_c).await;
+    let status_c = session_mcp::session_status(&pool, &scope_c, &cfg())
+        .await
+        .unwrap();
+    assert_eq!(status_c["estimated_context_tokens"], 100);
+
+    // Case D: no compaction -> all messages (token_count sum, or heuristic fallback).
+    let (sess_d, token_d) = register_session(&pool, "sess-edge-d", None, None, None).await;
+    insert_msg(
+        &pool,
+        MsgSpec {
+            event_id: "ev-d-1",
+            chat_id: &sess_d.chat_id,
+            ts: 1_700_000_000_000,
+            role: "user",
+            kind: "message",
+            text: "all messages counted without compaction",
+            normalized: None,
+            salience: Some(0.8),
+            token_count: Some(123),
+            duplicate_of: None,
+        },
+    )
+    .await;
+    insert_msg(
+        &pool,
+        MsgSpec {
+            event_id: "ev-d-2",
+            chat_id: &sess_d.chat_id,
+            ts: 1_700_000_001_000,
+            role: "user",
+            kind: "message",
+            text: "zero token count fallback",
+            normalized: None,
+            salience: Some(0.8),
+            token_count: Some(0),
+            duplicate_of: None,
+        },
+    )
+    .await;
+    let scope_d = scope_for_token(&pool, &token_d).await;
+    let status_d = session_mcp::session_status(&pool, &scope_d, &cfg())
+        .await
+        .unwrap();
+    // token_sum > 0 => uses sum (123 + 0).
+    assert_eq!(status_d["estimated_context_tokens"], 123);
+
+    // Gaps: old compaction covered by pre_compact checkpoint must not mask a
+    // newer compaction without its own PreCompact checkpoint.
+    let (sess_g, token_g) = register_session(&pool, "sess-gaps", None, None, None).await;
+    for index in 0..3 {
+        insert_msg(
+            &pool,
+            MsgSpec::new(
+                &format!("ev-g-{index}"),
+                &sess_g.chat_id,
+                1_700_000_000_000 + index * 1000,
+                "user",
+                "message",
+                &format!("gap message {index}"),
+            ),
+        )
+        .await;
+    }
+    let scope_g = scope_for_token(&pool, &token_g).await;
+    {
+        let DbPool::Sqlite(sqlite) = &pool else {
+            panic!("expected sqlite")
+        };
+        sqlx::query(
+            "INSERT INTO session_checkpoints (checkpoint_id, session_id, parent_checkpoint_id, trigger_kind, covered_to_event_id, state_json, token_estimate, created_at) VALUES ('cp-old', ?, NULL, 'pre_compact', 'ev-g-0', '{}', 1, '2026-12-18T00:00:00Z')",
+        )
+        .bind(&sess_g.session_id)
+        .execute(sqlite)
+        .await
+        .unwrap();
+    }
+    insert_compaction(
+        &pool,
+        &sess_g.session_id,
+        &new_ulid(),
+        None,
+        Some("ev-g-0"),
+        "old compaction summary",
+        "2026-12-18T00:00:00Z",
+    )
+    .await;
+    let status_old = session_mcp::session_status(&pool, &scope_g, &cfg())
+        .await
+        .unwrap();
+    let gaps_old: Vec<&str> = status_old["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|gap| gap["reason"].as_str())
+        .collect();
+    assert!(
+        !gaps_old.contains(&"no_precompact_checkpoint"),
+        "old compaction covered by pre_compact checkpoint should not gap: {gaps_old:?}"
+    );
+    insert_compaction(
+        &pool,
+        &sess_g.session_id,
+        &new_ulid(),
+        Some("ev-g-0"),
+        Some("ev-g-2"),
+        "new compaction without precompact",
+        "2026-12-18T00:05:00Z",
+    )
+    .await;
+    let status_new = session_mcp::session_status(&pool, &scope_g, &cfg())
+        .await
+        .unwrap();
+    let new_comp_id = status_new["last_compaction"].as_str().unwrap();
+    assert!(
+        status_new["gaps"].as_array().unwrap().iter().any(|gap| {
+            gap["reason"] == "no_precompact_checkpoint" && gap["compaction_id"] == new_comp_id
+        }),
+        "new compaction without own pre_compact checkpoint must gap: {}",
+        status_new["gaps"]
+    );
+
+    pool.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn token_for_session(
+    pool: &DbPool,
+    session: &se_memory_core::sessions::AgentSession,
+) -> String {
+    let binding = SessionRegistry::new(pool)
+        .create_binding(CreateBinding::new(&session.session_id, "http"))
+        .await
+        .unwrap();
+    binding.token
+}
+
+#[tokio::test]
+async fn tailer_cursor_gap_is_session_specific() {
+    let dir = temp_dir("cursor-gap");
+    let pool = fresh_pool(&dir).await;
+    let (session, token) = register_session(&pool, "sess-cursor-a", None, None, None).await;
+    let scope = scope_for_token(&pool, &token).await;
+    insert_msg(
+        &pool,
+        MsgSpec::new(
+            "ev-cur-1",
+            &session.chat_id,
+            1_700_000_000_000,
+            "user",
+            "message",
+            "tailer ingested content",
+        ),
+    )
+    .await;
+    {
+        let DbPool::Sqlite(sqlite) = &pool else {
+            panic!("expected sqlite")
+        };
+        sqlx::query("UPDATE events SET provenance = 'tailer' WHERE chat_id = ?")
+            .bind(&session.chat_id)
+            .execute(sqlite)
+            .await
+            .unwrap();
+    }
+    let has_cursor_gap = |status: &Value| {
+        status["gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|gap| gap["kind"] == "tailer_cursor")
+    };
+    let status = session_mcp::session_status(&pool, &scope, &cfg())
+        .await
+        .unwrap();
+    assert!(
+        has_cursor_gap(&status),
+        "missing cursor gap expected: {status}"
+    );
+
+    let insert_cursor = |path: &str| {
+        let pool = pool.clone();
+        let path = path.to_string();
+        async move {
+            let DbPool::Sqlite(sqlite) = &pool else {
+                panic!("expected sqlite")
+            };
+            sqlx::query(
+                "INSERT INTO core_file_cursors (source_id, path, device, inode, byte_offset, last_uuid, updated_at) VALUES ('sessions:claude_code', ?, 1, 1, 10, 'u1', ?)",
+            )
+            .bind(&path)
+            .bind(NOW)
+            .execute(sqlite)
+            .await
+            .unwrap();
+        }
+    };
+    // Another session's cursor for the same harness must NOT mask this session.
+    insert_cursor("/tmp/projects/other/sess-cursor-other.jsonl").await;
+    let status = session_mcp::session_status(&pool, &scope, &cfg())
+        .await
+        .unwrap();
+    assert!(
+        has_cursor_gap(&status),
+        "foreign session cursor must not mask gap: {status}"
+    );
+    // Cursor path matching this session external id clears the gap.
+    insert_cursor("/tmp/projects/p/sess-cursor-a.jsonl").await;
+    let status = session_mcp::session_status(&pool, &scope, &cfg())
+        .await
+        .unwrap();
+    assert!(
+        !has_cursor_gap(&status),
+        "own cursor should clear gap: {status}"
+    );
+    pool.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn brief_artifact_section_and_strict_small_budget() {
+    let dir = temp_dir("brief-edges");
+    let pool = fresh_pool(&dir).await;
+    let (session, token) = register_session(&pool, "sess-brief-edge", None, None, None).await;
+    let scope = scope_for_token(&pool, &token).await;
+    insert_msg(
+        &pool,
+        MsgSpec::new(
+            "ev-be-1",
+            &session.chat_id,
+            1_700_000_000_000,
+            "user",
+            "message",
+            "brief edge task",
+        ),
+    )
+    .await;
+    session_mcp::session_note(
+        &pool,
+        &scope,
+        NoteInput {
+            text: "ARTIFACT_PATH_FOR_BRIEF /tmp/out.bin".into(),
+            kind: "artifact".into(),
+            evidence_event_ids: None,
+            supersedes: None,
+            pinned: Some(false),
+            created_by: None,
+        },
+        &cfg(),
+    )
+    .await
+    .unwrap();
+    for index in 0..8 {
+        session_mcp::session_note(
+            &pool,
+            &scope,
+            NoteInput {
+                text: format!("decision number {index} with enough words to fill the brief budget"),
+                kind: "decision".into(),
+                evidence_event_ids: None,
+                supersedes: None,
+                pinned: Some(true),
+                created_by: None,
+            },
+            &cfg(),
+        )
+        .await
+        .unwrap();
+    }
+    let brief = session_mcp::session_brief(&pool, &scope, Some(1500), &cfg())
+        .await
+        .unwrap();
+    let md = brief["brief_md"].as_str().unwrap();
+    let open_start = md.find("## Открытые вопросы").expect("open section");
+    let files_start = md.find("## Файлы/модули в работе").expect("files section");
+    assert!(open_start < files_start);
+    let open_section = &md[open_start..files_start];
+    assert!(
+        !open_section.contains("ARTIFACT_PATH_FOR_BRIEF"),
+        "artifact leaked into open questions: {md}"
+    );
+    let files_section =
+        &md[files_start..md.find("## Последние важные события").unwrap_or(md.len())];
+    assert!(
+        files_section.contains("ARTIFACT_PATH_FOR_BRIEF"),
+        "artifact missing from files section: {md}"
+    );
+
+    // Small max_brief_tokens must be strictly respected with a marker.
+    for limit in [60u32, 90, 120, 200] {
+        let mut small_cfg = cfg();
+        small_cfg.max_brief_tokens = limit;
+        let rebuilt = session_mcp::rebuild_brief(&pool, &session.session_id, &small_cfg)
+            .await
+            .unwrap();
+        let est = HeuristicTokenEstimator::new().estimate(&rebuilt.brief_md);
+        assert!(
+            est <= limit as usize,
+            "brief est {est} > limit {limit}: {}",
+            rebuilt.brief_md
+        );
+    }
+    // session_brief with tiny tool budget returns either explicit error or response <= budget.
+    let tiny = session_mcp::session_brief(&pool, &scope, Some(32), &cfg()).await;
+    match tiny {
+        Ok(value) => {
+            assert!(value["used_tokens"].as_u64().unwrap() <= 32);
+            assert!(
+                HeuristicTokenEstimator::new().estimate(&serde_json::to_string(&value).unwrap())
+                    <= 32
+            );
+        }
+        Err(error) => assert!(
+            error.to_string().contains("too small") || error.to_string().contains("at least"),
+            "unexpected tiny-budget error: {error}"
+        ),
+    }
+    pool.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn checkpoint_state_validation_limits_and_rejected_notes_field() {
+    let dir = temp_dir("checkpoint-limits");
+    let pool = fresh_pool(&dir).await;
+    let (message_session, _token) =
+        register_session(&pool, "sess-cp-limits", None, None, None).await;
+    insert_msg(
+        &pool,
+        MsgSpec::new(
+            "ev-cpl-1",
+            &message_session.chat_id,
+            1_700_000_000_000,
+            "user",
+            "message",
+            "checkpoint limits message",
+        ),
+    )
+    .await;
+    let session = SessionRegistry::new(&pool)
+        .get_session(&message_session.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    // `notes` is server-managed and must be rejected as agent input.
+    assert!(
+        session_protocol::create_agent_checkpoint_with_context(
+            &pool,
+            &session,
+            "manual",
+            None,
+            Some(&json!({"notes": []})),
+            &cfg(),
+            None
+        )
+        .await
+        .is_err()
+    );
+    // Overlong string, too many entries, oversized JSON.
+    let long_task = "x".repeat(4_001);
+    assert!(
+        session_protocol::create_agent_checkpoint_with_context(
+            &pool,
+            &session,
+            "manual",
+            None,
+            Some(&json!({"task": long_task})),
+            &cfg(),
+            None
+        )
+        .await
+        .is_err()
+    );
+    let many: Vec<String> = (0..201).map(|i| format!("item{i}")).collect();
+    assert!(
+        session_protocol::create_agent_checkpoint_with_context(
+            &pool,
+            &session,
+            "manual",
+            None,
+            Some(&json!({"plan": many})),
+            &cfg(),
+            None
+        )
+        .await
+        .is_err()
+    );
+    let big_entries: Vec<String> = (0..20).map(|_| "y".repeat(3_500)).collect();
+    assert!(
+        session_protocol::create_agent_checkpoint_with_context(
+            &pool,
+            &session,
+            "manual",
+            None,
+            Some(&json!({"decisions": big_entries})),
+            &cfg(),
+            None
+        )
+        .await
+        .is_err()
+    );
+    let huge_state = json!({
+        "decisions": (0..100).map(|i| format!("{i}-{}", "z".repeat(900))).collect::<Vec<_>>()
+    });
+    assert!(
+        session_protocol::create_agent_checkpoint_with_context(
+            &pool,
+            &session,
+            "manual",
+            None,
+            Some(&huge_state),
+            &cfg(),
+            None
+        )
+        .await
+        .is_err()
+    );
+    // Valid state still works and plan is merged/present with source=agent.
+    let outcome = session_protocol::create_agent_checkpoint_with_context(
+        &pool,
+        &session,
+        "manual",
+        Some("limits-ok"),
+        Some(&json!({"task": "valid task", "plan": ["step one"]})),
+        &cfg(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.state_json["plan"], json!(["step one"]));
+    assert_eq!(outcome.state_json["sources"]["plan"], "agent");
+    pool.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn budget_lower_boundary_and_project_brief_accounts_references() {
+    let dir = temp_dir("budget-edges");
+    let pool = fresh_pool(&dir).await;
+    insert_project(&pool, "proj-budget", "Budget Project").await;
+    let (session, token) =
+        register_session(&pool, "sess-budget-edge", Some("proj-budget"), None, None).await;
+    let scope = scope_for_token(&pool, &token).await;
+    for index in 0..6 {
+        insert_msg(
+            &pool,
+            MsgSpec::new(
+                &format!("ev-be-budget-{index}"),
+                &session.chat_id,
+                1_700_000_000_000 + index * 1000,
+                "user",
+                "message",
+                &format!("boundary budget message {index} with words"),
+            ),
+        )
+        .await;
+    }
+    for index in 0..15 {
+        session_mcp::session_note(
+            &pool,
+            &scope,
+            NoteInput {
+                text: format!("budget note {index} for project references"),
+                kind: "decision".into(),
+                evidence_event_ids: None,
+                supersedes: None,
+                pinned: Some(true),
+                created_by: None,
+            },
+            &cfg(),
+        )
+        .await
+        .unwrap();
+    }
+    let estimator = HeuristicTokenEstimator::new();
+    let check_ok_or_error =
+        |result: Result<Value, session_mcp::SessionMcpError>, budget: u32| match result {
+            Ok(value) => {
+                let est =
+                    estimator.estimate(&serde_json::to_string(&value).unwrap_or_default()) as u64;
+                assert!(est <= budget as u64, "est {est} > budget {budget}: {value}");
+                let used = value["used_tokens"].as_u64().unwrap();
+                assert_eq!(
+                    used, est,
+                    "used_tokens must be the actual response estimate"
+                );
+                assert!(used <= budget as u64);
+            }
+            Err(error) => {
+                let message = error.to_string();
+                assert!(
+                    message.contains("too small") || message.contains("at least"),
+                    "unexpected budget error for {budget}: {message}"
+                );
+            }
+        };
+    for budget in [32u32, 48, 64, 96, 128] {
+        check_ok_or_error(
+            session_mcp::session_recall(
+                &pool,
+                &scope,
+                RecallRequest {
+                    query: "boundary budget".into(),
+                    budget_tokens: Some(budget),
+                    ..Default::default()
+                },
+                &cfg(),
+            )
+            .await,
+            budget,
+        );
+        check_ok_or_error(
+            session_mcp::session_timeline(
+                &pool,
+                &scope,
+                TimelineRequest {
+                    budget_tokens: Some(budget),
+                    ..Default::default()
+                },
+                &cfg(),
+            )
+            .await,
+            budget,
+        );
+        check_ok_or_error(
+            session_mcp::session_expand(
+                &pool,
+                &scope,
+                ExpandRequest {
+                    event_id: "ev-be-budget-0".into(),
+                    before: Some(1),
+                    after: Some(1),
+                    budget_tokens: Some(budget),
+                },
+                &cfg(),
+            )
+            .await,
+            budget,
+        );
+        check_ok_or_error(
+            session_mcp::project_brief(&pool, Some(&scope), None, Some(budget), &cfg()).await,
+            budget,
+        );
+        check_ok_or_error(
+            session_mcp::session_brief(&pool, &scope, Some(budget), &cfg()).await,
+            budget,
+        );
+    }
+    let pb = session_mcp::project_brief(&pool, Some(&scope), None, Some(160), &cfg())
+        .await
+        .unwrap();
+    let est = estimator.estimate(&serde_json::to_string(&pb).unwrap()) as u64;
+    assert_eq!(pb["used_tokens"], est);
+    assert!(est <= 160);
+    assert!(est <= 160, "references must be counted in budget");
+    pool.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn ranking_salience_negative_positive_and_finite_handling() {
+    let dir = temp_dir("ranking-salience");
+    let pool = fresh_pool(&dir).await;
+    let (session, token) = register_session(&pool, "sess-salience", None, None, None).await;
+    let scope = scope_for_token(&pool, &token).await;
+    let base = 1_700_000_000_000i64;
+    for (event_id, role, kind, text, salience) in [
+        ("ev-low", "tool", "tool_result", "salience_target low", -5.0),
+        (
+            "ev-high",
+            "tool",
+            "tool_result",
+            "salience_target high",
+            5.0,
+        ),
+        (
+            "ev-null",
+            "tool",
+            "tool_result",
+            "salience_target null",
+            0.0,
+        ),
+        (
+            "ev-decision",
+            "assistant",
+            "decision",
+            "salience_target decision",
+            0.95,
+        ),
+    ] {
+        insert_msg(
+            &pool,
+            MsgSpec {
+                event_id,
+                chat_id: &session.chat_id,
+                ts: base + 1000,
+                role,
+                kind,
+                text,
+                normalized: None,
+                salience: Some(salience),
+                token_count: Some(10),
+                duplicate_of: None,
+            },
+        )
+        .await;
+    }
+    let recall = session_mcp::session_recall(
+        &pool,
+        &scope,
+        RecallRequest {
+            query: "salience_target".into(),
+            budget_tokens: Some(2000),
+            ..Default::default()
+        },
+        &cfg(),
+    )
+    .await
+    .unwrap();
+    let ids: Vec<String> = recall["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["event_id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        ids.first().map(String::as_str),
+        Some("ev-decision"),
+        "ids={ids:?}"
+    );
+    let high_pos = ids.iter().position(|id| id == "ev-high").unwrap();
+    let low_pos = ids.iter().position(|id| id == "ev-low").unwrap();
+    assert!(high_pos < low_pos, "salience ordering wrong: {ids:?}");
+    assert!(ids.iter().all(|id| !id.is_empty()));
     pool.close().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

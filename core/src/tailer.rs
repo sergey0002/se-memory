@@ -27,7 +27,7 @@ use chrono::Utc;
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
-use crate::config::TailerConfig;
+use crate::config::{SessionToolsConfig, TailerConfig};
 use crate::db::{DbError, DbPool, Dialect};
 use crate::ingest::{IngestError, Ingestor};
 use crate::sessions::{AgentSession, RegisterSession, SessionError, SessionRegistry};
@@ -130,6 +130,8 @@ pub struct Tailer {
     pool: DbPool,
     config: TailerConfig,
     estimator: HeuristicTokenEstimator,
+    session_tools: SessionToolsConfig,
+    ai_summary: Option<crate::session_mcp::SummaryAiContext>,
 }
 
 struct BlockingFileOutcome {
@@ -400,7 +402,21 @@ impl Tailer {
             pool,
             config,
             estimator: HeuristicTokenEstimator::new(),
+            session_tools: SessionToolsConfig::default(),
+            ai_summary: None,
         }
+    }
+
+    /// Attach runtime session-tool config and optional AI summary context so
+    /// fallback compaction rebuilds use the real config and AI lifecycle.
+    pub fn with_session_context(
+        mut self,
+        session_tools: SessionToolsConfig,
+        ai_summary: Option<crate::session_mcp::SummaryAiContext>,
+    ) -> Self {
+        self.session_tools = session_tools;
+        self.ai_summary = ai_summary;
+        self
     }
 
     pub fn pool(&self) -> &DbPool {
@@ -1024,9 +1040,11 @@ impl Tailer {
             ]
         );
         if affected > 0 {
-            crate::session_mcp::spawn_background_rebuild(
+            crate::session_mcp::spawn_background_rebuild_with_context(
                 self.pool.clone(),
                 session.session_id.clone(),
+                self.session_tools.clone(),
+                self.ai_summary.clone(),
             );
         }
         Ok(affected > 0)

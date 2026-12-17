@@ -168,6 +168,13 @@ impl AiQueue {
         self.operational().is_ok()
     }
 
+    /// True only when AI is enabled by config and a usable client (API key
+    /// resolved) is attached. Used by lifecycle triggers (task 20 summaries)
+    /// to choose between the AI queue path and the deterministic fallback.
+    pub fn is_ready(&self) -> bool {
+        self.is_operational()
+    }
+
     fn heartbeat_interval(&self) -> Duration {
         let millis = self.queue_config.claim_timeout_s.saturating_mul(1000) / 3;
         Duration::from_millis(millis.clamp(50, 60_000))
@@ -387,7 +394,140 @@ impl AiQueue {
             mode,
             batch,
             cron_key,
+            prepared_batch: extra
+                .and_then(|e| e.get("prepared_batch"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn enqueue_prepared_batch(
+        &self,
+        descriptor: &PluginDescriptor,
+        plugin: &str,
+        preprocessor: &str,
+        payload: Value,
+        plan: &EnqueuePlan,
+        chat_id: Option<String>,
+        project_id: Option<String>,
+    ) -> Result<EnqueueOutcome, AiQueueError> {
+        if !payload.is_array() {
+            return Err(AiQueueError::InvalidParams(
+                "prepared batch payload must be a JSON array".into(),
+            ));
+        }
+        let config = effective_plugin_config(
+            descriptor,
+            payload_source_id(&payload).as_deref(),
+            chat_id.as_deref(),
+            project_id.as_deref(),
+        );
+        let request = self.build_request(
+            descriptor,
+            preprocessor,
+            &payload,
+            plan,
+            plan.model_override.as_deref(),
+            &config,
+        )?;
+        let prompt_hash = request.prompt_hash();
+        let model = request.model.clone();
+        const MAX_TX_RETRIES: usize = 5;
+        for attempt in 0..MAX_TX_RETRIES {
+            let now = Utc::now();
+            let now_str = format_ts(now);
+            let mut tx = begin_tx(&self.pool).await?;
+            let prompt_hash_clone = prompt_hash.clone();
+            let model_clone = model.clone();
+            let tx_result: Result<PerMessageTxResult, AiQueueError> = async {
+                if let Some(existing_id) = tx
+                    .fetch_optional_string(
+                        "SELECT task_id FROM core_ai_active_dedup WHERE prompt_hash = ?",
+                        &[Bind::Text(prompt_hash_clone.clone())],
+                    )
+                    .await?
+                {
+                    return Ok(PerMessageTxResult::Deduplicated(existing_id));
+                }
+                let task_id = crate::new_ulid();
+                let window_start =
+                    payload_window_start(&payload).unwrap_or_else(|| now.timestamp());
+                let new_task = NewTask {
+                    task_id: task_id.clone(),
+                    plugin: plugin.to_string(),
+                    preprocessor: preprocessor.to_string(),
+                    hook: plan.hook.clone(),
+                    chat_id: chat_id.clone(),
+                    project_id: project_id.clone(),
+                    payload: payload.to_string(),
+                    prompt_hash: prompt_hash_clone.clone(),
+                    priority: plan.priority,
+                    created_at: now_str.clone(),
+                    next_attempt_at: now_str.clone(),
+                    batch_key: None,
+                    active_batch_key: None,
+                    cron_key: None,
+                    model: Some(model_clone),
+                    result_schema: plan.schema.clone(),
+                    mode: Some("batch".to_string()),
+                    window_start: Some(window_start),
+                };
+                insert_task_tx(&mut tx, &new_task).await?;
+                if !tx.insert_dedup(&prompt_hash_clone, &task_id).await? {
+                    return Ok(PerMessageTxResult::DedupConflict);
+                }
+                Ok(PerMessageTxResult::Created(task_id))
+            }
+            .await;
+            match tx_result {
+                Ok(PerMessageTxResult::Deduplicated(task_id)) => {
+                    commit_tx(tx).await?;
+                    return Ok(EnqueueOutcome {
+                        task_id,
+                        cached: false,
+                        deduplicated: true,
+                    });
+                }
+                Ok(PerMessageTxResult::Created(task_id)) => {
+                    commit_tx(tx).await?;
+                    return Ok(EnqueueOutcome {
+                        task_id,
+                        cached: false,
+                        deduplicated: false,
+                    });
+                }
+                Ok(PerMessageTxResult::CacheHit(_)) => unreachable!("prepared batch skips cache"),
+                Ok(PerMessageTxResult::DedupConflict) => {
+                    rollback_tx(tx).await;
+                    if let Some(existing_id) = self.lookup_active_dedup_task(&prompt_hash).await? {
+                        return Ok(EnqueueOutcome {
+                            task_id: existing_id,
+                            cached: false,
+                            deduplicated: true,
+                        });
+                    }
+                    if attempt + 1 < MAX_TX_RETRIES {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
+                    return Err(AiQueueError::InvalidParams(
+                        "prepared batch active dedup conflict without winning task".into(),
+                    ));
+                }
+                Err(error) => {
+                    rollback_tx(tx).await;
+                    if error_is_unique_violation(&error) && attempt + 1 < MAX_TX_RETRIES {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Err(AiQueueError::InvalidParams(
+            "prepared batch enqueue retry budget exhausted".into(),
+        ))
     }
 
     async fn enqueue_internal(
@@ -408,6 +548,19 @@ impl AiQueue {
             project_id.as_deref(),
         );
         const MAX_TX_RETRIES: usize = 5;
+        if plan.mode == "batch" && plan.prepared_batch {
+            return self
+                .enqueue_prepared_batch(
+                    descriptor,
+                    &plugin,
+                    preprocessor,
+                    payload,
+                    &plan,
+                    chat_id,
+                    project_id,
+                )
+                .await;
+        }
         if plan.mode == "batch" {
             let batch_key = stable_key(
                 "batch",
@@ -1395,6 +1548,7 @@ impl AiQueue {
                     max_window_seconds: self.queue_config.batch.max_window_seconds,
                 },
                 cron_key: None,
+                prepared_batch: false,
             };
             let source_id = payload_source_id(&payload);
             let plugin_config = effective_plugin_config(
@@ -1480,8 +1634,16 @@ impl AiQueue {
                 .map(|d| d.timestamp())
                 .unwrap_or_else(|_| Utc::now().timestamp())
         });
-        let mapper_target = resolve_mapper_target(&plugin_api, task.result_schema.as_deref())
-            .map_err(|error| QueueTaskError::Queue(AiQueueError::Api(error)))?;
+        let is_session_summary = task
+            .hook
+            .as_deref()
+            .is_some_and(|hook| hook.starts_with("session.summary"));
+        let mapper_target = if is_session_summary {
+            None
+        } else {
+            resolve_mapper_target(&plugin_api, task.result_schema.as_deref())
+                .map_err(|error| QueueTaskError::Queue(AiQueueError::Api(error)))?
+        };
         let context = mapper_context(
             task.chat_id.as_deref(),
             task.project_id.as_deref(),
@@ -1509,6 +1671,15 @@ impl AiQueue {
                 .map_err(|error| QueueTaskError::Queue(error.into()))?
             {
                 return Err(QueueTaskError::ClaimLost);
+            }
+            if is_session_summary {
+                let target = parse_ai_summary_target(payload)
+                    .map_err(|error| QueueTaskError::Queue(AiQueueError::InvalidParams(error)))?;
+                let summary = crate::session_mcp::validate_ai_summary_response(&response.json)
+                    .map_err(|error| QueueTaskError::Ai(AiError::InvalidJson(error)))?;
+                tx.store_ai_summary(&target, &summary, response, &now)
+                    .await
+                    .map_err(|error| QueueTaskError::Queue(AiQueueError::Db(error)))?;
             }
             if let Some((schema_name, table)) = &mapper_target {
                 tx.insert_mapped_in_tx(&api, schema_name, table, &response.json)
@@ -2264,6 +2435,7 @@ struct EnqueuePlan {
     mode: String,
     batch: BatchSpec,
     cron_key: Option<String>,
+    prepared_batch: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2881,6 +3053,75 @@ macro_rules! task_from_row {
     }};
 }
 
+struct AiSummaryTargetMeta {
+    summary_id: String,
+    scope_type: String,
+    scope_id: String,
+    level: i64,
+    from_event_id: Option<String>,
+    to_event_id: Option<String>,
+}
+
+fn parse_ai_summary_target(payload: &Value) -> Result<AiSummaryTargetMeta, String> {
+    let target = payload
+        .as_array()
+        .and_then(|items| items.iter().find_map(|item| item.get("summary_target")))
+        .or_else(|| payload.get("summary_target"))
+        .ok_or_else(|| "AI summary payload is missing summary_target metadata".to_string())?;
+    let target = target
+        .as_object()
+        .ok_or_else(|| "AI summary summary_target must be an object".to_string())?;
+    let summary_id = target
+        .get("summary_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "AI summary summary_target.summary_id is required".to_string())?
+        .to_string();
+    let scope_type = target
+        .get("scope_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "AI summary summary_target.scope_type is required".to_string())?
+        .to_string();
+    if !matches!(scope_type.as_str(), "session" | "project" | "chat") {
+        return Err(
+            "AI summary summary_target.scope_type must be session|project|chat".to_string(),
+        );
+    }
+    let scope_id = target
+        .get("scope_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "AI summary summary_target.scope_id is required".to_string())?
+        .to_string();
+    let level = target
+        .get("level")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "AI summary summary_target.level must be an integer".to_string())?;
+    if !(0..=10).contains(&level) {
+        return Err("AI summary summary_target.level is out of range".to_string());
+    }
+    let opt_string = |key: &str| -> Option<String> {
+        target
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToString::to_string)
+    };
+    Ok(AiSummaryTargetMeta {
+        summary_id,
+        scope_type,
+        scope_id,
+        level,
+        from_event_id: opt_string("from_event_id"),
+        to_event_id: opt_string("to_event_id"),
+    })
+}
+
 enum Tx {
     Sqlite(sqlx::Transaction<'static, Sqlite>),
     Postgres(sqlx::Transaction<'static, Postgres>),
@@ -3102,6 +3343,46 @@ impl Tx {
             )
             .await?
             .is_some())
+    }
+
+    async fn store_ai_summary(
+        &mut self,
+        target: &AiSummaryTargetMeta,
+        body: &str,
+        response: &AiResponse,
+        now: &str,
+    ) -> Result<(), sqlx::Error> {
+        let conflict = match self.dialect() {
+            Dialect::MySql => {
+                "ON DUPLICATE KEY UPDATE from_event_id = VALUES(from_event_id), to_event_id = VALUES(to_event_id), body = VALUES(body), token_count = VALUES(token_count), model = VALUES(model), prompt_hash = VALUES(prompt_hash), created_at = VALUES(created_at)"
+            }
+            _ => {
+                "ON CONFLICT (summary_id) DO UPDATE SET from_event_id = excluded.from_event_id, to_event_id = excluded.to_event_id, body = excluded.body, token_count = excluded.token_count, model = excluded.model, prompt_hash = excluded.prompt_hash, created_at = excluded.created_at"
+            }
+        };
+        let sql = format!(
+            "INSERT INTO summary_nodes (summary_id, scope_type, scope_id, level, from_event_id, to_event_id, body, token_count, model, prompt_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) {conflict}"
+        );
+        let estimator = crate::tokens::HeuristicTokenEstimator::new();
+        let token_count = crate::tokens::TokenEstimator::estimate(&estimator, body) as i64;
+        self.execute(
+            &sql,
+            &[
+                Bind::Text(target.summary_id.clone()),
+                Bind::Text(target.scope_type.clone()),
+                Bind::Text(target.scope_id.clone()),
+                Bind::OptInt64(Some(target.level)),
+                Bind::OptText(target.from_event_id.clone()),
+                Bind::OptText(target.to_event_id.clone()),
+                Bind::Text(body.to_string()),
+                Bind::OptInt64(Some(token_count)),
+                Bind::Text(response.model.clone()),
+                Bind::Text(response.prompt_hash.clone()),
+                Bind::Text(now.to_string()),
+            ],
+        )
+        .await?;
+        Ok(())
     }
 
     async fn insert_mapped_in_tx(

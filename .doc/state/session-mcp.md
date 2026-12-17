@@ -1,6 +1,6 @@
 # Session MCP tools, brief и recall (задача 20, M4.5)
 
-**Обновлено:** 2026-12-18, ветка `feat/20-session-mcp` (от main `653915e`).
+**Обновлено:** 2026-12-18 (review fixes + merge main `e92ca57`, включая задачу 23 kv/vectorizer), ветка `feat/20-session-mcp`.
 Фактическое состояние кода; контракт —
 `.doc/plan/se-memory/tasks/20-session-mcp-tools-recall.md`, источник —
 `.doc/Бесконечные сессии.txt` §3.3–§3.6/§5 и
@@ -28,7 +28,11 @@ MySQL); фактически тесты и бенчи прогонялись н�
   checkpoint → последний `user` message с явной пометкой
   `fallback=last_user_message` (эвристика не выдаётся за agent-поле).
   Файлы: `files_touched` + artifact-заметки + пути из
-  `messages.metadata.files`/`content.transcript.files` с event provenance.
+  `messages.metadata.files`/`content.transcript.files` с event provenance
+  (artifact-заметки больше не попадают в «Открытые вопросы»). Жёсткое
+  соблюдение `max_brief_tokens`: если секции/маркер не помещаются, итоговый
+  markdown усекается по границе символов с маркером
+  `…[brief truncated to budget]` (проверено на лимитах 60/90/120/200).
   События: последние compaction summaries (пустой fallback — с пометкой
   `coverage gap`) + важные сообщения (`decision`/`user`/salience ≥ 0.55).
   `version` инкрементируется при каждой пересборке (serialize через
@@ -55,8 +59,12 @@ MySQL); фактически тесты и бенчи прогонялись н�
 - **Checkpoints** (`session_protocol::create_agent_checkpoint`,
   `session_checkpoint`, `session_resume`): `state?` валидируется по ключам
   (`task/plan/active_files|files/artifacts/decisions/constraints/
-  rejected_hypotheses/pending_actions/open_questions/notes`, неизвестный ключ
-  или неверный тип → ошибка). Сервер собирает детерминированную часть
+  rejected_hypotheses/pending_actions/open_questions`; `notes` —
+  только серверное поле и отклоняется как agent-input; неизвестный ключ или
+  неверный тип → ошибка). Лимиты agent state: сериализованный JSON ≤ 65536
+  символов, строка `task` ≤ 4000, элементы массивов ≤ 2000 символов, массив
+  ≤ 200 элементов; `plan` объединяется union как остальные массивы;
+  `sources.plan=agent` при непустом agent-plan. Сервер собирает детерминированную часть
   (`collect_state_parts`: task/notes/файлы из `metadata.files`,
   `covered_to_event_id` — последний message, provenance/sources) и
   объединяет с agent-полями (union массивов, `sources.* = agent` где агент
@@ -73,23 +81,33 @@ MySQL); фактически тесты и бенчи прогонялись н�
   estimated_context_tokens, compact_threshold_tokens, gaps[], brief_version}`.
   `last_compaction` — id последнего compaction-события или null;
   `estimated_context_tokens` = `post_tokens` последнего compaction + сумма
-  `token_count` сообщений после его `to_event_id` (без compaction — сумма
-  всех; если `token_count=0` у сообщений — heuristic-оценка по телам);
+  `token_count` сообщений строго после его `to_event_id`; без compaction —
+  все сообщения; если `token_count=0` после границы — heuristic-оценка
+  **только post-boundary сообщений**; если boundary event не найден —
+  только `post_tokens` (сжатый префикс никогда не суммируется повторно).
   `gaps`: compaction-строки с `gap=true` (`tc_`/пустой summary) как
-  `kind=compaction, reason=compaction_without_precompact_summary`, отсутствие
-  `pre_compact` checkpoint при наличии сообщений (`no_precompact_checkpoint`),
-  а также `tailer_cursor` gap, если у чата есть events с provenance `tailer`,
-  но нет ни одного `core_file_cursors` для harness. Пустые значения
-  корректны (`null`/`[]`/0).
+  `kind=compaction, reason=compaction_without_precompact_summary`;
+  `no_precompact_checkpoint` проверяется для **последнего** compaction по
+  `session_checkpoints.trigger_kind='pre_compact' AND covered_to_event_id =
+  compaction.to_event_id` (старый PreCompact не маскирует новый compaction);
+  `tailer_cursor` gap появляется, только если у сессии есть events с
+  provenance `tailer` и нет `core_file_cursors` с путём, содержащим
+  `external_session_id` (или его суффикс после `:` для subagent), т.е. курсор
+  другой сессии того же harness не маскирует gap. Пустые значения корректны
+  (`null`/`[]`/0).
 
 - **Recall** (`session_recall`, `project_recall`, `RecallRequest`):
   `scope=session|subtree|project|global|auto`; default — `session` для main и
-  `subtree` для `agent_kind=subagent` (своя сессия + разрешённый
-  родительский контекст: предки + потомки по `parent_session_id`);
+  `subtree` для `agent_kind=subagent` (своя сессия + только собственные
+  потомки; для subagent дополнительно цепочка предков — без
+  субагентов-сиблингов и их веток);
   `auto` при `< auto_project_fallback_min_hits` (3) хитах в сессии и
-  наличии project-binding применяет project fallback и помечает
-  `scope="project"`, `scope_extended=true`, `requested_scope="auto"`,
-  `suggestion`; `global` — только явным `scope=global` (scope priority 0.4).
+  наличии project-binding применяет project fallback (с overview при
+  бюджете ≥10000) и помечает `scope="project"`, `scope_extended=true`,
+  `requested_scope="auto"`, `suggestion`; `global` — только явным
+  `scope=global` (scope priority 0.4) и помечается `scope_extended=true`,
+  `outside_session_scope=true`; `project` — также `scope_extended=true`,
+  `outside_session_scope=true`.
   `project_recall` — обёртка тем же движком с project scope (project_chats,
   не отдельный поиск), всегда `scope="project"`, `scope_extended=true`,
   `outside_session_scope=true`, `explicit_project_scope=true`,
@@ -122,7 +140,14 @@ MySQL); фактически тесты и бенчи прогонялись н�
   `min(requested, harness_mcp_output_cap=25000)`; default recall 6000,
   timeline/expand 4000, brief 1500, project_brief 2000; `budget_tokens == 0`
   или `< MIN_BUDGET_TOKENS=32` → ошибка валидации, значения выше cap
-  клампятся. `used_tokens` считается `HeuristicTokenEstimator` (`heuristic_v1`,
+  клампятся. Если `budget_tokens` мал для минимального JSON-envelope
+  (оценка `heuristic_v1`), возвращается явная ошибка `budget_tokens ... is
+  too small for ... envelope (minimum N)` — over-budget ответы не отдаются;
+  все fit-проверки используют `used_tokens=budget` как консервативную оценку
+  ширины поля, финальный `used_tokens` — фактическая оценка ответа и
+  гарантированно ≤ бюджета. `project_brief` пакует `references` в тот же
+  бюджет (жадно вместе с envelope) и не подменяет `used_tokens` через
+  `min(budget)`; при малом бюджете `brief_md` усекается с маркером. `used_tokens` считается `HeuristicTokenEstimator` (`heuristic_v1`,
   задача 19) по фактическому сериализованному ответу; жадная упаковка по
   рангу/странице до бюджета, нарезка только по границам items (сниппет не
   режется посередине item), `truncated=true` при выбросе кандидатов;
@@ -153,24 +178,42 @@ MySQL); фактически тесты и бенчи прогонялись н�
   truncated, outside_session_scope}`. Session token — только свой project
   (чужой → Forbidden), global bearer — обязателен `project_id`.
 
-- **Hierarchical `summary_nodes`** (`rebuild_summary_nodes`): уровни
-  window (30–50, конфиг `summary_window_messages=40`; `level=1`,
+- **Hierarchical `summary_nodes`** (`collect_summary_targets`,
+  `rebuild_summary_nodes`, `trigger_summary_rebuild`, `enqueue_ai_summary`):
+  уровни window (30–50, конфиг `summary_window_messages=40`; `level=1`,
   `scope_type=session`), session (`level=2`), project (`level=3`,
-  `scope_type=project`); message-уровень = исходные `events`/`messages`,
-  не дублируется. Детерминированная сборка (`model=NULL`, первые
-  содержательные фрагменты, provenance `from_event_id/to_event_id`,
-  `prompt_hash=sha256(body|event_ids)`, `token_count`, детерминированные
-  `summary_id`, upsert идемпотентен, старые derived-узлы scope удаляются).
-  Сырой архив `events`/`messages` не изменяется. Триггеры: compaction
-  rebuild (endpoint/flush), tailer fallback compaction (фон), лениво в
-  recall при большом бюджете; AI-путь — `enqueue_ai_summary`
-  (`#[cfg(feature="ai")]`, `AiQueue::enqueue_for_plugin` с
-  `ai_summarizer`/`summarize`), проверен тестом постановки pending-задачи и
-  отказом при disabled AI; **автоматическое преобразование AI-результата
-  обратно в `summary_nodes` не подключено** — гарантированный путь всегда
-  детерминированный. Retrieval: при `budget_tokens >= 10000` recall/
-  project_recall добавляет `overview` из project/session summary nodes
-  (level ≥ 2) с учётом бюджета, drill-down — явный `session_expand`.
+  `scope_type=project`); message-уровень = исходные `events`/`messages`, не
+  дублируется. `collect_summary_targets` строит детерминированные цели с
+  `summary_id`, `scope_type/id`, `level`, `from/to_event_id`, телом и
+  набором событий окна; сырой архив не изменяется.
+  **AI lifecycle подключён по-настоящему:** `trigger_summary_rebuild(pool,
+  session_id, cfg, ai: Option<&SummaryAiContext>)` при feature `ai` +
+  `AiQueue::is_ready()` (`ai.enabled=true` и резолвнутый API-ключ) загружает
+  манифест `plugins/ai_summarizer`, для каждой цели вызывает
+  `enqueue_ai_summary` через `AiQueue::enqueue_for_plugin` с
+  `preprocessor=summarize`, `mode=batch`, `prepared_batch=true` (payload —
+  готовый массив `[summary_target header, events...]`), `batch
+  {max_messages:1,max_window_seconds:0}`, `hook=session.summary:<summary_id>`,
+  `priority=20`, trusted `session_id/scope/from/to` в payload и
+  `prompt_hash` по `(prompt,payload,model)`; активный дедуп очереди не плодит
+  одинаковые pending-задачи. `AiQueue::execute_claimed_task` →
+  `apply_and_finish` для hook-префикса `session.summary` валидирует
+  JSON-ответ (`summary` — непустая строка ≤16000) и в **той же TX** делает
+  upsert в `summary_nodes` (`summary_id/scope_type/scope_id/level/from/to/
+  body/token_count/model/prompt_hash/created_at`), не используя plugin
+  mapper/whitelist; невалидный JSON (`not json` / `summary=""`) →
+  `AiError::InvalidJson` → retry по `max_attempts` → `failed`, узлы не
+  пишутся/не портятся. При выключенном AI/неготовой очереди/ошибке
+  enqueue — детерминированная сборка (`model=NULL`, `prompt_hash`, upsert
+  идемпотентен). Триггеры: compaction endpoint/flush, checkpoint
+  (`create_agent_checkpoint_with_context`), tailer fallback compaction (через
+  `Tailer::with_session_context` и `router_with_context`); CLI `serve`
+  передаёт `SummaryAiContext {queue: ai_queue, plugins_dir}` в HTTP MCP,
+  session-protocol и tailer.
+  Retrieval: при `budget_tokens >= 10000` recall/project_recall добавляет
+  `overview` из project/session summary nodes (level ≥ 2) с учётом бюджета
+  (AI-узлы с `model != null` видны в overview), drill-down — явный
+  `session_expand`.
 
 ## MCP-регистрация и конфиг
 
@@ -207,53 +250,77 @@ MySQL); фактически тесты и бенчи прогонялись н�
 
 ## Тесты и замеры (`core/tests/session_mcp.rs`, target `session_mcp`)
 
-13 обычных тестов + 2 ignored-бенча (SQLite, temp-файлы):
-compaction → `session_brief` (stale до rebuild, версия/секции/provenance,
-summary) + `session_recall` находит pre-compact решение; 1MB/100KB дампы и
-5 дублей → recall/timeline ≤ budget, snippet ≤ cap, `expand`, diversity
-collapse, lossless timeline paging (27/27); два HTTP-токена разных сессий,
-подмена `session_id`, subtree subagent/main, auto→project флаг, global только
-явно, `project_recall`/`project_brief` границы и пометки, без scope → tool
-error; notes append-only/supersedes/pinned/evidence/created_by/brief
-version; checkpoint/resume/hook hint + валидация state; точная схема
-`session_status` + fallback gap (`tc_`/пустой summary) + post-compaction
-estimated tokens + пустая сессия; ranking (pinned > decision > recent > old,
-salience/kind filter, LIKE fallback, diversity); expand окно/clamp/бюджет/
-якорь/чужой event; summary_nodes уровни/`model=NULL`/provenance/
-идемпотентность/overview/drill-down; AI enqueue (`ai_summarizer/summarize`
-pending task + disabled AI error); ошибки/валидация/кламп 25000/LIKE/повторный
-ingest без дубля; recovery 10/10 (100% ≥ 90%); latency smoke + budget 100%
-на 400 сообщениях.
+21 обычный тест (включая 3 AI-lifecycle теста под `#[cfg(feature="ai")]`) +
+2 ignored-бенча (SQLite, temp-файлы):
+compaction → `session_brief` (stale до rebuild без `sleep` — метка
+`updated_at+1ns`, версия/секции/provenance, summary) + `session_recall`
+находит pre-compact решение; 1MB/100KB дампы и 5 дублей → recall/timeline
+≤ budget, snippet ≤ cap, `expand`, diversity collapse, lossless timeline
+paging (27/27); два HTTP-токена разных сессий, подмена `session_id`, subtree
+subagent/main + сиблинги не видны субагенту, auto→project флаг,
+global/project флаги, `project_recall`/`project_brief` границы и пометки,
+без scope → tool error, cross-session leakage=0 для notes/checkpoint/status/
+resume/brief/timeline/expand; notes append-only/supersedes/pinned/evidence/
+created_by/brief version; checkpoint/resume/hook hint + лимиты state
+(`notes` отклоняется, >4000 строка, >200 массив, >65536 JSON); точная схема
+`session_status` + границы compaction (`post_tokens` only, token_count=0
+только post-boundary, missing boundary → post only, без compaction — все) +
+fallback gap (`tc_`/пустой summary) + per-compaction `no_precompact_checkpoint`
+(старый PreCompact не маскирует новый) + session-specific `tailer_cursor`
+gap (курсор другой сессии не маскирует); ranking (pinned > decision > recent
+> old, salience -5/+5 finite clamp, kind filter, LIKE fallback, diversity);
+expand окно/clamp/бюджет/якорь/чужой event; brief artifact вне Open
+Questions + строгий маленький лимит (60/90/120/200) + мини-бюджет 32;
+нижняя граница бюджета 32..128 для recall/timeline/expand/project_brief/
+brief (Ok→used==estimate≤budget, иначе явная ошибка) + references учтены в
+бюджете; summary_nodes уровни/`model=NULL`/provenance/идемпотентность/
+overview/drill-down; AI lifecycle с mock-endpoint и воркером (`run_once`):
+pending batch-задачи `ai_summarizer/summarize` (hook `session.summary:<id>`),
+повторный trigger дедуплицируется, worker сохраняет `summary_nodes` с
+model/prompt_hash/from/to, overview видит AI-узлы, повторный запуск
+upsert-ит без дублей, checkpoint-триггер ставит задачи; невалидный JSON
+(`not json`, пустой summary) → retry 2 → `failed`, sentinel-узел не изменён;
+AI disabled → детерминированные `model=NULL`, задач нет; ошибки/валидация/
+кламп 25000/LIKE/повторный ingest без дубля; recovery 10/10 (100% ≥ 90%,
+10 сессий с шумом, unpinned-заметками, supersede old-wrong и FTS-recall);
+latency smoke + budget 100% на 400 сообщениях; config unit-тесты
+`validate_session_tools` (нули/>max/кэпы/`summary_window_messages`).
 
 Фактические прогоны (общий `CARGO_TARGET_DIR=…/tmp/shared-target`,
 `--offline --locked`, dev/test profile `debug=0/incremental=false`, SQLite):
-- `cargo test --offline --locked --test session_mcp` — 13 passed, 2 ignored;
+- `cargo test --offline --locked --test session_mcp` — 21 passed, 2 ignored;
 - ignored bench `latency_p95_under_150ms_bench` (3000 сообщений, 40 вызовов
   `session_recall`, budget 1000, query `bench_unique_target decision`,
-  после batch-fetch кандидатов): **p50 ≈ 29.3 ms, p95 ≈ 35.2 ms** на
-  dev-стенде (debug, без vector rerank) — `< 150 ms`;
+  после batch-fetch кандидатов): **p50 ≈ 24.6 ms, p95 ≈ 32.9 ms** на
+  dev-стенде (debug, SQLite, без vector rerank) — `< 150 ms`;
 - ignored bench `ten_k_messages_does_not_inflate_ram` (10k сообщений,
-  10 вызовов recall, `/proc/self/status VmRSS`): RSS `26.8 MB → 34.1 MB`,
-  **delta ≈ 7.3 MB** (< 128 MB порог теста); это процессный RSS теста, не
+  10 вызовов recall, `/proc/self/status VmRSS`): RSS `32.0 MB → 35.5 MB`,
+  **delta ≈ 3.5 MB** (< 128 MB порог теста); это процессный RSS теста, не
   отдельный профиль ядра;
 - `--test sessions_registry --test jsonl_tailer --test mcp_core --test
-  mcp_projects --test mcp_plugin_tools --test ai_queue` — все passed
-  (9/10/7/6/7/28); `--lib` (180 passed), `--test cli` (12 passed, stdio
-  `tools/list` = 22); `cargo fmt --all -- --check`, `cargo clippy --offline
-  --locked --all-targets -- -D warnings`, `cargo check --offline --locked
-  --no-default-features`, `cargo check --offline --locked
-  --no-default-features --features media`.
+  mcp_projects --test mcp_plugin_tools --test ai_queue --test cli --test
+  schema` — все passed (9/10/7/6/7/28/12/3); `--lib` (181 passed);
+  `--test modules_kv_vector --features kv,vectorizer` — 13 passed (после
+  мержа main `e92ca57`, задача 23); `cargo fmt --all -- --check`,
+  `cargo clippy --offline --locked --all-targets -- -D warnings`,
+  `cargo check --offline --locked --no-default-features`,
+  `cargo check --offline --locked --no-default-features --features media`,
+  `cargo check --offline --locked --features kv,vectorizer`.
 
 ## Отклонения / честные ограничения
 
 - **Leases (P2 stretch)** `session_lease_acquire/release` не реализованы
   (таблица `session_leases` из 18 остаётся без API); в критерий M4.5 не
   входили.
-- **AI summary path**: `enqueue_ai_summary` и тест постановки задачи в
-  очередь 13 есть; авто-вызов из compaction/MCP-сервера и обратное
-  сохранение AI-ответа в `summary_nodes` не подключены — фактически
-  summary-узлы всегда строятся детерминированно (`model=NULL`), плагин 27
-  сможет обогащать факты позже.
+- **AI summary path** подключён через существующую очередь 13
+  (`ai_summarizer/summarize`, mode batch/prepared_batch, hook
+  `session.summary:<id>`) и сохраняет ответ в `summary_nodes` без plugin
+  mapper/whitelist; при AI disabled/ошибке enqueue работает детерминированный
+  fallback. При AI-пути старые derived-узлы не удаляются до прихода
+  результата (обновление идёт upsert по тем же `summary_id`); при неудаче
+  AI-задачи остаётся прежнее состояние/узлы, полный проект-узел строится по
+  доступным session-узлам на момент сбора цели (AI-результат сессии может
+  прийти позже — следующий trigger/rebuild обновит project-node).
 - **Векторный член ranking** вырожден (`vector=0`, `RRF` от BM25/позиции);
   семантический/векторный поиск — задача 24.
 - **Токены — `heuristic_v1`** (оценка с запасом), не точный токенизатор;

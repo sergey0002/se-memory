@@ -39,6 +39,7 @@ pub struct ChatSinkMcp {
     plugin_tools: PluginToolRegistry,
     stdio_session: Option<StdioSessionEnv>,
     session_tools: SessionToolsConfig,
+    ai_summary: Option<crate::session_mcp::SummaryAiContext>,
 }
 
 impl ChatSinkMcp {
@@ -48,6 +49,7 @@ impl ChatSinkMcp {
             plugin_tools: PluginToolRegistry::new(),
             stdio_session: None,
             session_tools: SessionToolsConfig::default(),
+            ai_summary: None,
         }
     }
 
@@ -58,6 +60,7 @@ impl ChatSinkMcp {
             plugin_tools,
             stdio_session: None,
             session_tools: SessionToolsConfig::default(),
+            ai_summary: None,
         }
     }
 
@@ -73,12 +76,23 @@ impl ChatSinkMcp {
             plugin_tools,
             stdio_session,
             session_tools: SessionToolsConfig::default(),
+            ai_summary: None,
         }
     }
 
     /// Override session tool budgets/defaults/caps from `config.session_tools`.
     pub fn with_session_tools_config(mut self, cfg: SessionToolsConfig) -> Self {
         self.session_tools = cfg;
+        self
+    }
+
+    /// Attach optional AI summary context (queue + plugins dir) used when
+    /// checkpoints/compaction trigger summary_nodes regeneration.
+    pub fn with_ai_summary_context(
+        mut self,
+        ai_summary: Option<crate::session_mcp::SummaryAiContext>,
+    ) -> Self {
+        self.ai_summary = ai_summary;
         self
     }
 
@@ -274,12 +288,14 @@ impl ChatSinkMcp {
                     .await
                     .map_err(|error| error.to_string())?
                     .ok_or_else(|| format!("session not found: {}", scope.session_id))?;
-                let outcome = crate::session_protocol::create_agent_checkpoint(
+                let outcome = crate::session_protocol::create_agent_checkpoint_with_context(
                     &self.pool,
                     &session,
                     "manual",
                     params.label.as_deref(),
                     params.state.as_ref(),
+                    cfg,
+                    self.ai_summary.as_ref(),
                 )
                 .await
                 .map_err(|error| error.to_string())?;

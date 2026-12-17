@@ -26,7 +26,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::config::TailerConfig;
+use crate::config::{SessionToolsConfig, TailerConfig};
 use crate::db::{DbPool, Dialect};
 use crate::sessions::{AgentSession, SessionError, SessionRegistry};
 use crate::tailer::Tailer;
@@ -130,6 +130,8 @@ pub struct ProtocolState {
     pub pool: Arc<DbPool>,
     pub expected: Arc<str>,
     pub tailer: Arc<TailerConfig>,
+    pub session_tools: SessionToolsConfig,
+    pub ai_summary: Option<crate::session_mcp::SummaryAiContext>,
 }
 
 #[derive(Clone, Debug)]
@@ -513,6 +515,16 @@ pub async fn record_compaction(
     session: &AgentSession,
     input: CompactionInput,
 ) -> Result<CompactionOutcome, ProtocolError> {
+    record_compaction_with_context(pool, session, input, SessionToolsConfig::default(), None).await
+}
+
+pub async fn record_compaction_with_context(
+    pool: &DbPool,
+    session: &AgentSession,
+    input: CompactionInput,
+    session_tools: SessionToolsConfig,
+    ai_summary: Option<crate::session_mcp::SummaryAiContext>,
+) -> Result<CompactionOutcome, ProtocolError> {
     let dialect = pool.dialect();
     let last_sql = format!(
         "SELECT event_id FROM messages WHERE chat_id = {} ORDER BY origin_server_ts DESC, event_id DESC LIMIT 1",
@@ -585,8 +597,14 @@ pub async fn record_compaction(
     let session_id = session.session_id.clone();
     let summary_for_rebuild = (!summary_text.trim().is_empty()).then(|| summary_text.clone());
     tokio::spawn(async move {
-        if let Err(error) =
-            rebuild_session_state(&pool_clone, &session_id, summary_for_rebuild.as_deref()).await
+        if let Err(error) = rebuild_session_state_with_context(
+            &pool_clone,
+            &session_id,
+            summary_for_rebuild.as_deref(),
+            &session_tools,
+            ai_summary.as_ref(),
+        )
+        .await
         {
             tracing::warn!(
                 plugin = "core",
@@ -622,9 +640,32 @@ pub async fn rebuild_session_state(
     session_id: &str,
     summary: Option<&str>,
 ) -> Result<(), ProtocolError> {
-    let cfg = crate::config::SessionToolsConfig::default();
-    crate::session_mcp::rebuild_brief_with_summary(pool, session_id, summary, &cfg).await?;
-    crate::session_mcp::rebuild_summary_nodes(pool, session_id, &cfg).await?;
+    rebuild_session_state_with_context(
+        pool,
+        session_id,
+        summary,
+        &SessionToolsConfig::default(),
+        None,
+    )
+    .await
+}
+
+/// Rebuild deterministic brief + summary_nodes using explicit runtime config
+/// and optional AI queue context. When AI is enabled/ready the summary is
+/// enqueued through the AI queue (result stored in summary_nodes by the queue
+/// worker); otherwise deterministic `model=NULL` nodes are built.
+pub async fn rebuild_session_state_with_context(
+    pool: &DbPool,
+    session_id: &str,
+    summary: Option<&str>,
+    session_tools: &SessionToolsConfig,
+    ai_summary: Option<&crate::session_mcp::SummaryAiContext>,
+) -> Result<(), ProtocolError> {
+    crate::session_mcp::rebuild_brief_with_summary(pool, session_id, summary, session_tools)
+        .await?;
+    let _ =
+        crate::session_mcp::trigger_summary_rebuild(pool, session_id, session_tools, ai_summary)
+            .await?;
     Ok(())
 }
 
@@ -639,6 +680,28 @@ pub async fn create_agent_checkpoint(
     trigger_kind: &str,
     label: Option<&str>,
     agent_state: Option<&Value>,
+) -> Result<CheckpointOutcome, ProtocolError> {
+    create_agent_checkpoint_with_context(
+        pool,
+        session,
+        trigger_kind,
+        label,
+        agent_state,
+        &SessionToolsConfig::default(),
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn create_agent_checkpoint_with_context(
+    pool: &DbPool,
+    session: &AgentSession,
+    trigger_kind: &str,
+    label: Option<&str>,
+    agent_state: Option<&Value>,
+    session_tools: &SessionToolsConfig,
+    ai_summary: Option<&crate::session_mcp::SummaryAiContext>,
 ) -> Result<CheckpointOutcome, ProtocolError> {
     let label = label
         .map(str::trim)
@@ -699,8 +762,15 @@ pub async fn create_agent_checkpoint(
             &created_at
         ]
     );
-    let cfg = crate::config::SessionToolsConfig::default();
-    crate::session_mcp::rebuild_brief_with_summary(pool, &session.session_id, None, &cfg).await?;
+    crate::session_mcp::rebuild_brief_with_summary(pool, &session.session_id, None, session_tools)
+        .await?;
+    let _ = crate::session_mcp::trigger_summary_rebuild(
+        pool,
+        &session.session_id,
+        session_tools,
+        ai_summary,
+    )
+    .await?;
     Ok(CheckpointOutcome {
         checkpoint_id,
         parent_checkpoint_id,
@@ -729,7 +799,15 @@ struct AgentStateFields {
 fn parse_string_field(key: &str, value: &Value) -> Result<Option<String>, ProtocolError> {
     match value {
         Value::Null => Ok(None),
-        Value::String(text) => Ok(Some(text.trim().to_string())),
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.chars().count() > 4_000 {
+                return Err(ProtocolError::Json(format!(
+                    "checkpoint state.{key} exceeds 4000 characters"
+                )));
+            }
+            Ok(Some(trimmed.to_string()))
+        }
         _ => Err(ProtocolError::Json(format!(
             "checkpoint state.{key} must be a string or null"
         ))),
@@ -740,6 +818,11 @@ fn parse_string_array_field(key: &str, value: &Value) -> Result<Vec<String>, Pro
     match value {
         Value::Null => Ok(Vec::new()),
         Value::Array(items) => {
+            if items.len() > 200 {
+                return Err(ProtocolError::Json(format!(
+                    "checkpoint state.{key} exceeds 200 entries"
+                )));
+            }
             let mut out = Vec::new();
             for item in items {
                 let text = match item {
@@ -751,6 +834,11 @@ fn parse_string_array_field(key: &str, value: &Value) -> Result<Vec<String>, Pro
                     }
                 };
                 let trimmed = text.trim();
+                if trimmed.chars().count() > 2_000 {
+                    return Err(ProtocolError::Json(format!(
+                        "checkpoint state.{key} entry exceeds 2000 characters"
+                    )));
+                }
                 if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
                     out.push(trimmed.to_string());
                 }
@@ -796,8 +884,14 @@ fn parse_agent_state(value: Option<&Value>) -> Result<AgentStateFields, Protocol
         "rejected_hypotheses",
         "pending_actions",
         "open_questions",
-        "notes",
     ];
+    if let Ok(serialized) = serde_json::to_string(value)
+        && serialized.chars().count() > 65_536
+    {
+        return Err(ProtocolError::Json(
+            "checkpoint state exceeds 65536 characters".to_string(),
+        ));
+    }
     for key in map.keys() {
         if !allowed.contains(&key.as_str()) {
             return Err(ProtocolError::Json(format!(
@@ -895,14 +989,7 @@ fn apply_agent_state(state: &mut Value, fields: &AgentStateFields) {
             sources.insert("task".to_string(), json!("agent"));
         }
     }
-    if let Some(plan) = &fields.plan {
-        map.insert("plan".to_string(), json!(plan));
-        if let Some(Value::Object(sources)) = map.get_mut("sources")
-            && !plan.is_empty()
-        {
-            sources.insert("plan".to_string(), json!("agent"));
-        }
-    }
+    merge_arrays(map, "plan", &fields.plan, "plan");
     merge_arrays(map, "active_files", &fields.active_files, "active_files");
     merge_arrays(map, "files", &fields.active_files, "active_files");
     merge_arrays(map, "artifacts", &fields.artifacts, "artifacts");
@@ -1048,11 +1135,29 @@ fn authorize_session(auth: &AuthScope, session: &AgentSession) -> Result<(), Res
 /// Build the session compression protocol router. Mounted next to the
 /// backfill API router on `server.bind:api_port` (same bearer token env).
 pub fn router(pool: Arc<DbPool>, bearer_token: impl Into<String>, tailer: TailerConfig) -> Router {
+    router_with_context(
+        pool,
+        bearer_token,
+        tailer,
+        SessionToolsConfig::default(),
+        None,
+    )
+}
+
+pub fn router_with_context(
+    pool: Arc<DbPool>,
+    bearer_token: impl Into<String>,
+    tailer: TailerConfig,
+    session_tools: SessionToolsConfig,
+    ai_summary: Option<crate::session_mcp::SummaryAiContext>,
+) -> Router {
     let expected: Arc<str> = Arc::from(bearer_token.into().trim().to_string());
     let state = ProtocolState {
         pool,
         expected,
         tailer: Arc::new(tailer),
+        session_tools,
+        ai_summary,
     };
     let auth_state = state.clone();
     Router::new()
@@ -1071,7 +1176,8 @@ pub fn router(pool: Arc<DbPool>, bearer_token: impl Into<String>, tailer: Tailer
 /// scan itself runs bounded file reads in `spawn_blocking`; this timeout only
 /// prevents a stuck filesystem from holding the HTTP handler indefinitely.
 async fn sync_tailer_for_protocol(state: &ProtocolState) {
-    let tailer = Tailer::new((*state.pool).clone(), (*state.tailer).clone());
+    let tailer = Tailer::new((*state.pool).clone(), (*state.tailer).clone())
+        .with_session_context(state.session_tools.clone(), state.ai_summary.clone());
     match tokio::time::timeout(Duration::from_secs(30), tailer.scan_once()).await {
         Ok(Ok(report)) => {
             if report.errors > 0 {
@@ -1173,7 +1279,15 @@ async fn compaction_handler(
                 .into_response();
         }
     };
-    match record_compaction(&state.pool, &session, input).await {
+    match record_compaction_with_context(
+        &state.pool,
+        &session,
+        input,
+        state.session_tools.clone(),
+        state.ai_summary.clone(),
+    )
+    .await
+    {
         Ok(outcome) => {
             let response = json!({
                 "compaction_id": outcome.compaction_id,

@@ -166,6 +166,18 @@ pub fn router_with_registry_and_session_tools(
     registry: PluginToolRegistry,
     session_tools: SessionToolsConfig,
 ) -> Router {
+    router_with_registry_session_tools_and_ai(pool, bearer_token, registry, session_tools, None)
+}
+
+/// Full variant with session tools config and optional AI summary context
+/// (task 20 lifecycle wiring).
+pub fn router_with_registry_session_tools_and_ai(
+    pool: Arc<DbPool>,
+    bearer_token: impl Into<String>,
+    registry: PluginToolRegistry,
+    session_tools: SessionToolsConfig,
+    ai_summary: Option<crate::session_mcp::SummaryAiContext>,
+) -> Router {
     let expected: Arc<str> = Arc::from(bearer_token.into());
     let config = StreamableHttpServerConfig::default().with_json_response(true);
     let service_pool = pool.clone();
@@ -173,7 +185,8 @@ pub fn router_with_registry_and_session_tools(
         move || {
             Ok(
                 ChatSinkMcp::with_registry(service_pool.clone(), registry.clone())
-                    .with_session_tools_config(session_tools.clone()),
+                    .with_session_tools_config(session_tools.clone())
+                    .with_ai_summary_context(ai_summary.clone()),
             )
         },
         Arc::new(LocalSessionManager::default()),

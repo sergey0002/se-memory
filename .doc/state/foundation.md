@@ -392,22 +392,27 @@ cron). Проверено: `cargo test --offline --locked --test backfill_jobs`
 
 Подробности — в [session-mcp.md](session-mcp.md). Кратко:
 `core/src/session_mcp.rs` (детерминированный brief, notes, checkpoints,
-`session_status`/gaps, recall/ranking v1/RRF/diversity, budget packing,
-timeline/expand, project_recall/project_brief, deterministic `summary_nodes`,
-AI-enqueue helper `enqueue_ai_summary`), MCP-регистрация 10 новых tools в
-`mcp/server.rs` (итого 22 core tool, write tools с `readOnlyHint=false`),
-`AppConfig.session_tools` + валидация и корневой `config.yaml`;
-`session_protocol::{create_agent_checkpoint, rebuild_session_state}` и
-tailer fallback compaction пересобирают brief/summary_nodes; конфиг
-`session_tools` проброшен в stdio/HTTP. Проверено: `--test session_mcp`
-(13 passed + 2 ignored-бенча), ignored latency bench p95 ≈ 35.2 ms на 3000
-сообщениях (debug/SQLite, без vector rerank), 10k сообщений RSS delta ≈
-7.3 MB; `--test sessions_registry --test jsonl_tailer --test mcp_core --test
-mcp_projects --test mcp_plugin_tools --test ai_queue --test cli` и `--lib`
-(180) — зелёные; fmt/clippy/`--no-default-features`/`--features media`
-проверены. Живые PG/MySQL не запускались; leases P2 и автоматическое
-сохранение AI-результата summary_nodes не реализованы (честно в
-[session-mcp.md](session-mcp.md)).
+`session_status`/gaps, recall/ranking v1/RRF/diversity, strict budget packing,
+timeline/expand, project_recall/project_brief, `summary_nodes` с AI-lifecycle),
+MCP-регистрация 10 новых tools в `mcp/server.rs` (итого 22 core tool, write
+tools с `readOnlyHint=false`), `AppConfig.session_tools` + валидация и
+корневой `config.yaml`; `session_protocol::{create_agent_checkpoint_with_context,
+rebuild_session_state_with_context, router_with_context}` и tailer fallback
+compaction пересобирают brief/summary_nodes с реальным конфигом и
+`SummaryAiContext`; при `ai.enabled`+ключе задача `ai_summarizer/summarize`
+(mode batch/prepared_batch) сохраняет `summary_nodes` (`model`/`prompt_hash`/
+`from/to`), при disabled/ошибке — детерминированный `model=NULL`; конфиг
+`session_tools` проброшен в stdio/HTTP. Проверено после merge main `e92ca57`
+(задача 23): `--test session_mcp` (21 passed + 2 ignored-бенча, включая 3
+AI-lifecycle теста), ignored latency bench p95 ≈ 32.9 ms на 3000 сообщениях
+(debug/SQLite, без vector rerank), 10k сообщений RSS delta ≈ 3.5 MB;
+`--test sessions_registry --test jsonl_tailer --test mcp_core --test
+mcp_projects --test mcp_plugin_tools --test ai_queue --test cli --test schema`
+(9/10/7/6/7/28/12/3), `--lib` (181), `--test modules_kv_vector --features
+kv,vectorizer` (13) — зелёные; fmt/clippy/`--no-default-features`/
+`--no-default-features --features media`/`--features kv,vectorizer`
+проверены. Живые PG/MySQL не запускались; leases P2 не реализованы (честно
+в [session-mcp.md](session-mcp.md)).
 
 ## Сборка Cargo и обслуживание диска
 

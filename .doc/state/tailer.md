@@ -226,13 +226,16 @@ sha256 lookup) — только свою сессию (чужая сессия �
   rebuild_session_state`; HTTP не блокируется; LLM/AI-key не требуется,
   ответ честно помечает `state_rebuild:{scheduled:true, mode:
   "background_deterministic", ai_required:false}` — AI-очередь не задействована).
-  `rebuild_session_state` теперь делегирует каноническому детерминированному
-  билдеру задачи 20 (`session_mcp::rebuild_brief_with_summary`: секции
-  источника, pinned notes/superseded, provenance, бюджет `max_brief_tokens`,
-  инкремент `session_state.version`; `session_state.brief_md` больше не
-  режется по 8000 chars, а укладывается в токен-бюджет) и дополнительно
-  пересобирает `summary_nodes` (`rebuild_summary_nodes`); подробности —
-  [session-mcp.md](session-mcp.md). Ответ `200` с полями
+  `rebuild_session_state_with_context` делегирует каноническому
+  детерминированному билдеру brief задачи 20 (`rebuild_brief_with_summary`:
+  секции источника, pinned notes/superseded, provenance, строгий бюджет
+  `max_brief_tokens`, инкремент `session_state.version`) и вызывает
+  `session_mcp::trigger_summary_rebuild` с реальным `config.session_tools` и
+  `SummaryAiContext`: при feature `ai` + `ai.enabled` + готовом ключе/
+  очереди tasks `ai_summarizer/summarize` (mode batch) сохраняют
+  `summary_nodes` через воркер очереди 13, иначе строится детерминированный
+  `model=NULL`; подробности — [session-mcp.md](session-mcp.md). Ответ `200` с
+  полями
   записи + `external_session_id` + `state_rebuild`.
 - **Fallback без хука:** tailer, увидев compaction-маркер в JSONL, после ingest
   пишет `compaction_events` с детерминированным `compaction_id =
@@ -333,11 +336,13 @@ SQLite-прогоном.
   с `poll_interval_ms`.
 - **Токены — эвристика `heuristic_v1`** с флагом `token_estimated=true` и
   запасом; `tiktoken-rs`/токенизатор Claude не подключены.
-- **Пересборка `session_state` после compaction** — фоновая детерминированная
-  задача, не AI-очередь/LLM; ответ endpoint’а честно помечает
-  `mode=background_deterministic`, `ai_required=false`. Полные session MCP-tools
-  (`session_brief`/`session_recall`/`session_status`, gaps/leases/notes API) —
-  задача 20; `brief_md` здесь минимальный (task/notes/файлы/summary).
+- **Пересборка `session_state` после compaction** — фоновая задача: brief
+  всегда детерминированный; `summary_nodes` идут через AI-очередь 13 при
+  enabled/готовом AI-клиенте, иначе детерминированный `model=NULL`
+  (ответ endpoint’а по-прежнему помечает `mode=background_deterministic`,
+  что относится к brief; AI-ключ для brief не нужен). Полные session MCP-tools
+  (brief/recall/status/gaps/notes/checkpoints/summary) — задача 20
+  ([session-mcp.md](session-mcp.md)); leases P2 не реализованы.
 - **Claude/Codex живые хуки и реальные транскрипты** не запускались: проверка
   на фикстурах; точные поля Claude subagent/compact_boundary и Codex rollout
   могли меняться между версиями (парсер defensive, неизвестное

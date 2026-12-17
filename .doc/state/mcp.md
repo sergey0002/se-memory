@@ -277,18 +277,23 @@ tools поверх `resolve_scope` (bindings 18); write tools
 read-only. `SessionToolsConfig` (`config.session_tools`, defaults/caps:
 recall 6000, cap 25000, brief max 2000, snippet 500/expand 1200, окно
 summary 40 и т.д.) пробрасывается в `ChatSinkMcp` через stdio/HTTP
-(`router_with_registry_and_session_tools`, `run_stdio_with_registry_stdio_and_config`).
+(`router_with_registry_session_tools_and_ai`, `run_stdio_with_registry_stdio_and_config`),
+а `SummaryAiContext` (очередь 13 + plugins_dir) — в HTTP/stdio/session-protocol/tailer
+для AI-пути `summary_nodes` (при disabled AI — детерминированный `model=NULL`).
 `plugin_tools::CORE_TOOL_NAMES` расширен всеми новыми именами. `session_*`
 без session scope возвращают MCP tool error; `project_*` доступны
 session-bound в пределах своего project и global bearer с явным
-`project_id`. Тесты `core/tests/session_mcp.rs` (13 + 2 ignored-бенча)
-покрывают изоляцию, бюджет, ranking/diversity, expand, summary_nodes,
-status/gaps, notes/checkpoints, AI-enqueue helper, latency/RAM; детали
-замеров — [session-mcp.md](session-mcp.md).
+`project_id`. Тесты `core/tests/session_mcp.rs` (21 + 2 ignored-бенча, включая
+3 AI-lifecycle теста с mock-endpoint/воркером) покрывают изоляцию (включая
+notes/checkpoint/status/resume и сиблингов), строгий бюджет/нижнюю границу,
+ranking/diversity/salience, expand, summary_nodes (AI и deterministic,
+invalid JSON retry→failed, дедуп/upsert, overview), status/gaps
+(per-compaction precompact и session-specific cursor), notes/checkpoints,
+latency/RAM; детали замеров — [session-mcp.md](session-mcp.md).
 
 ## Что НЕ реализовано
 
-- Session-tools реализованы задачей 20 ([session-mcp.md](session-mcp.md)); leases P2 (`session_lease_*`) не реализованы, автоматическое сохранение AI-результата summary_nodes не подключено (детерминированный билдер всегда работает).
+- Session-tools реализованы задачей 20 ([session-mcp.md](session-mcp.md)); leases P2 (`session_lease_*`) не реализованы; AI-путь summary_nodes через очередь 13 подключён (результат сохраняется в `summary_nodes`), при disabled AI — детерминированный fallback.
 - `semantic_search`, graph tools — задача 24.
 - `normalized_body`-выборка для сниппетов сессионных сообщений — задача 19
   (до неё используется `text_body`).
