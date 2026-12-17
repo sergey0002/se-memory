@@ -11,6 +11,8 @@
 
 #[cfg(feature = "ai")]
 pub mod ai;
+#[cfg(feature = "ai")]
+pub mod ai_queue;
 pub mod backfill;
 pub mod bootstrap;
 pub mod builtin_plugins;
@@ -37,6 +39,8 @@ pub use ai::{
     load_preprocessor_prompt, parse_model_content, prepare_request, render_prompt,
     resolve_ai_settings, strip_json_fences,
 };
+#[cfg(feature = "ai")]
+pub use ai_queue::{AiQueue, AiQueueError, EnqueueOutcome, TaskRow, WorkerHandle};
 pub use backfill::{
     BackfillOrchestrator, BackfillRequest, ConnectorDriver, DriverMode, api_router,
 };

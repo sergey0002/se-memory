@@ -406,10 +406,12 @@ async fn sqlite_schema_repositories_fts_and_fallback() {
     let config = sqlite_config(&dir.join("schema.sqlite"));
     let pool = db::connect_with_env(&config, &|_| None).await.unwrap();
     let applied = db::migrate(&pool, &migration_dir()).await.unwrap();
-    assert_eq!(applied.len(), 3);
+    assert_eq!(applied.len(), 5);
     assert!(applied[0].starts_with("0001_common_"));
     assert!(applied[1].starts_with("0002_common_"));
-    assert!(applied[2].starts_with("00000001_sqlite_"));
+    assert!(applied[2].starts_with("0003_common_"));
+    assert!(applied[3].starts_with("0004_common_"));
+    assert!(applied[4].starts_with("00000001_sqlite_"));
     assert!(
         db::migrate(&pool, &migration_dir())
             .await

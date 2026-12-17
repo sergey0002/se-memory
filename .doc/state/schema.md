@@ -1,6 +1,6 @@
 # Core schema, repositories, and search (задача 03, M1)
 
-**Обновлено:** 2026-12-17, задачи 03–05 + 16 (проектные привязки/статистика) + 21 (backfill store), ветка `feat/21-backfill`.
+**Обновлено:** 2026-12-17, задачи 03–05 + 13 (поля/локи AI-очереди, миграции 0003–0004) + 16 (проектные привязки/статистика) + 21 (backfill store), ветка `main`.
 Фактическое состояние реализации; roadmap — `.doc/plan/se-memory/`.
 
 ## Миграции и таблицы
@@ -22,6 +22,20 @@ backend-фазы, с checksum-контролем в `_sememory_migrations`:
 - `postgres/00000001_postgres_messages_fts.sql` — generated `tsvector`
   (`russian` + `english`) и GIN.
 - `mysql/00000001_mysql_messages_fts.sql` — FULLTEXT индекс по `text_body`.
+- `common/0002_common_plugin_dependencies.sql` — зависимости плагинов (задача 09).
+- `common/0003_common_ai_queue_queue_fields.sql` (задача 13) — `ALTER TABLE
+  core_ai_tasks ADD COLUMN` для `updated_at`, `claimed_at`, `claim_token`,
+  `batch_key`, `model`, `result_schema`, `mode`, `window_start` (портативно
+  SQLite/PG/MySQL) и индекс `idx_ai_tasks_batch(batch_key, status)`.
+- `common/0004_common_ai_queue_locks.sql` (ревью задачи 13) —
+  `active_batch_key`/`cron_key` и UNIQUE-индексы
+  `idx_ai_tasks_active_batch(active_batch_key)`/
+  `idx_ai_tasks_cron_key(cron_key)` для портативных локов открытого
+  batch-окна и cron-окна (NULL допускается многократно).
+  Таблица `core_ai_tasks` остаётся персистентной очередью; `core_ai_active_dedup`
+  хранит только активные `prompt_hash`, `core_ai_cache` — JSON-ответы модели
+  (TTL по `created_at`). Очередь/воркеры/claim-стратегия/типы колонок по
+  диалектам описаны в [ai.md](ai.md).
 
 Первый интеграционный тест применяет миграции на новой SQLite-БД из временного
 каталога и проверяет повторный no-op. Env-gated тесты используют
@@ -44,7 +58,8 @@ stats` и `chats.backfill_cursor` без новой миграции: `core/src/
 
 FK объявлены табличными `FOREIGN KEY (...)` (26 ограничений) — это работает и в MySQL, где inline `REFERENCES` молча игнорируются; `messages.chat_id` имеет FK на `chats`; в
 `core_ai_tasks` нет `UNIQUE(prompt_hash,status)`, активные хэши хранятся в
-`core_ai_active_dedup(prompt_hash PK, task_id)`. `core_appservices` хранит
+`core_ai_active_dedup(prompt_hash PK, task_id)` (строка удаляется при переходе
+задачи в done/failed/cancelled; задача 13). `core_appservices` хранит
 только `token_hash` и содержит привязку к source; `core_media_map.sha256`
 ссылается на `files`. Поля `avatar_sha256` в `sources`, `chats` и
 `participants` также имеют FK на `files`. Env-gated smoke проверяет, что вставка события с несуществующим `chat_id` отклоняется FK на всех трёх СУБД.

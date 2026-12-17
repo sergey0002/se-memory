@@ -1172,7 +1172,8 @@ async fn plugin_api_scope_config_log_emit_enqueue_and_optional_stores() {
     assert_eq!(output.matches("plugin=notes").count(), 5, "{output}");
     assert!(output.contains("api info message"), "{output}");
 
-    // ai_enqueue is a typed stub and writes no fake task row.
+    // ai_enqueue without an attached AI queue is a typed configuration error
+    // and writes no fake task row.
     let err = api
         .ai_enqueue(
             "summarize",
@@ -1184,7 +1185,7 @@ async fn plugin_api_scope_config_log_emit_enqueue_and_optional_stores() {
         )
         .await
         .unwrap_err();
-    assert!(matches!(err, ApiError::NotImplemented(_)), "{err:?}");
+    assert!(matches!(err, ApiError::Config(_)), "{err:?}");
     assert!(matches!(
         api.ai_enqueue(" ", &json!({}), EnqueueOpts::default())
             .await,

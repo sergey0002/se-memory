@@ -337,14 +337,20 @@ fn serve(config_path: &std::path::Path) -> i32 {
     // AI with an explicit warning instead of failing startup; ai.enabled alone
     // never pretends the client is usable.
     #[cfg(feature = "ai")]
-    if let Err(error) = crate::ai::AiClient::from_config(&config.ai, &crate::config::env_lookup) {
-        tracing::warn!(
-            plugin = "core",
-            module = "ai",
-            error = %error,
-            "AI client unavailable; continuing without AI"
-        );
-    }
+    let ai_client = match crate::ai::AiClient::from_config(&config.ai, &crate::config::env_lookup) {
+        Ok(client) => Some(client),
+        Err(error) => {
+            tracing::warn!(
+                plugin = "core",
+                module = "ai",
+                error = %error,
+                "AI client unavailable; continuing without AI"
+            );
+            None
+        }
+    };
+    #[cfg(feature = "ai")]
+    let ai_ready = ai_client.as_ref().is_some_and(|client| client.is_enabled());
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -410,7 +416,18 @@ fn serve(config_path: &std::path::Path) -> i32 {
         }
     };
     let hooks = crate::hooks::HookEngine::new(pool.clone(), config.hooks.clone());
+    #[cfg(feature = "ai")]
+    let ai_queue = Arc::new(crate::ai_queue::AiQueue::from_config(
+        pool.clone(),
+        &config,
+        ai_client,
+        Some(hooks.clone()),
+    ));
     let mut plugin_loader = crate::plugins::PluginLoader::new(pool.clone(), Some(hooks.clone()));
+    #[cfg(feature = "ai")]
+    {
+        plugin_loader = plugin_loader.with_ai_queue(ai_queue.clone());
+    }
     crate::builtin_plugins::register_builtin_plugins(&mut plugin_loader);
     if let Err(error) = runtime
         .block_on(plugin_loader.load_enabled(std::path::Path::new(&config.plugins_dir), &config))
@@ -428,6 +445,27 @@ fn serve(config_path: &std::path::Path) -> i32 {
     if config.modules.media {
         crate::media::register_media_hook(&hooks, pool.clone(), PathBuf::from(&config.files_dir));
     }
+    #[cfg(feature = "ai")]
+    let ai_workers = {
+        if config.ai.enabled && ai_ready {
+            crate::ai_queue::register_declarative_hooks(
+                &hooks,
+                ai_queue.clone(),
+                std::path::Path::new(&config.plugins_dir),
+            );
+            let _enter = runtime.enter();
+            Some(ai_queue.start_workers())
+        } else {
+            tracing::info!(
+                plugin = "core",
+                module = "ai",
+                enabled = config.ai.enabled,
+                client_ready = ai_ready,
+                "AI queue workers and declarative hooks not started (AI disabled or client not configured)"
+            );
+            None
+        }
+    };
     #[cfg(feature = "mcp")]
     let mcp_listener = match mcp_bearer {
         Some(_) => match runtime.block_on(tokio::net::TcpListener::bind(SocketAddr::new(
@@ -520,6 +558,8 @@ fn serve(config_path: &std::path::Path) -> i32 {
         "se-memory (ChatSink) starting"
     );
 
+    #[cfg(feature = "ai")]
+    let mut ai_workers = ai_workers;
     let result = runtime.block_on(async {
         #[cfg(feature = "mcp")]
         let mcp_task = match (mcp_listener, mcp_app) {
@@ -576,6 +616,10 @@ fn serve(config_path: &std::path::Path) -> i32 {
         let _ = worker_task.await;
         if let Some(task) = cron_task {
             let _ = task.await;
+        }
+        #[cfg(feature = "ai")]
+        if let Some(handle) = ai_workers.take() {
+            handle.shutdown().await;
         }
         result
     });
