@@ -79,8 +79,25 @@ enum Command {
     },
     /// Run backfill orchestration (not implemented yet, task 21)
     Backfill,
-    /// Import an export into the store (not implemented yet, task 22)
-    Import,
+    /// Import a local export into the store (telegram-desktop, discord-chat-exporter, claude-jsonl)
+    Import {
+        /// Export kind: telegram-desktop | discord-chat-exporter | claude-jsonl
+        kind: String,
+        /// Path to the export file or directory
+        path: PathBuf,
+        /// Source identifier (defaults per kind; Claude sessions use sessions:claude_code)
+        #[arg(long)]
+        source_id: Option<String>,
+        /// Application config used for DB connectivity, files_dir and logging
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+        /// Optional project id assigned to imported chats/sessions
+        #[arg(long)]
+        project: Option<String>,
+        /// Optional chat/session filter (external id or internal chat id)
+        #[arg(long)]
+        chat: Option<String>,
+    },
 }
 
 /// Parse `args` (without argv[0]) and run the requested subcommand.
@@ -168,9 +185,141 @@ pub fn run_cli(args: Vec<String>) -> i32 {
             println!("backfill: not implemented");
             2
         }
-        Command::Import => {
-            println!("import: not implemented");
-            2
+        Command::Import {
+            kind,
+            path,
+            source_id,
+            config,
+            project,
+            chat,
+        } => run_import(&kind, &path, source_id, &config, project, chat),
+    }
+}
+
+fn append_cli_import_log(
+    logging: &crate::config::LoggingConfig,
+    report: &crate::importers::ImportReport,
+) {
+    let path = std::path::Path::new(&logging.file);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = logging::rotate_if_needed(
+        path,
+        logging.rotate_mb.saturating_mul(1024 * 1024),
+        logging.keep_files,
+    );
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write as _;
+        let line = format!(
+            "{} INFO  plugin=importers {}\n",
+            chrono::Utc::now().to_rfc3339(),
+            report.summary_line()
+        );
+        let _ = file.write_all(line.as_bytes());
+        let _ = file.flush();
+    }
+}
+
+/// `import <kind> <path> [--source-id ...]` implementation (task 22). Loads
+/// the selected config/DB, runs the shared importer pipeline and prints a
+/// compact report; the same counters are appended to the configured log file.
+fn run_import(
+    kind_text: &str,
+    path: &std::path::Path,
+    source_id: Option<String>,
+    config_path: &std::path::Path,
+    project: Option<String>,
+    chat: Option<String>,
+) -> i32 {
+    let kind = match crate::importers::ImportKind::parse(kind_text) {
+        Some(kind) => kind,
+        None => {
+            eprintln!(
+                "error: unknown import kind '{kind_text}' (expected telegram-desktop|discord-chat-exporter|claude-jsonl)"
+            );
+            return 2;
+        }
+    };
+    let raw_path = path.to_string_lossy();
+    if !raw_path.trim_start().starts_with('~') && !path.exists() {
+        eprintln!("error: import path does not exist: {}", path.display());
+        return 1;
+    }
+    let config = match AppConfig::load_from_path(config_path) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return 1;
+        }
+    };
+    if let Err(error) = logging::init_logging(&config.logging) {
+        eprintln!("error: {error}");
+        return 1;
+    }
+    let source_id = source_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| kind.default_source_id().to_string());
+    let project = project
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let chat = chat
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("error: failed to start async runtime: {error}");
+            return 1;
+        }
+    };
+    let migrations_dir = {
+        let default = std::path::PathBuf::from(crate::db::DEFAULT_MIGRATIONS_DIR);
+        if default.is_dir() {
+            default
+        } else {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations")
+        }
+    };
+    let result = runtime.block_on(async {
+        let pool = crate::db::init(&config, &migrations_dir)
+            .await
+            .map_err(|error| crate::importers::ImportError::Storage(error.to_string()))?;
+        let options = crate::importers::ImportOptions::new(source_id, path)
+            .with_files_dir(&config.files_dir)
+            .with_server_name(&config.server.server_name)
+            .with_project(project)
+            .with_chat_filter(chat)
+            .with_tailer_config(config.tailer.clone());
+        let report = crate::importers::import_path(&pool, kind, options).await?;
+        pool.close().await;
+        Ok::<_, crate::importers::ImportError>(report)
+    });
+    match result {
+        Ok(report) => {
+            println!("{}", report.summary_line());
+            append_cli_import_log(&config.logging, &report);
+            0
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            1
         }
     }
 }
@@ -657,7 +806,15 @@ fn serve(config_path: &std::path::Path) -> i32 {
         pool.clone(),
         config.backfill.clone(),
     ));
-    for driver in backfill_drivers {
+    let configured_importers =
+        match crate::importers::load_configured_importers(pool.clone(), &config) {
+            Ok(drivers) => drivers,
+            Err(err) => {
+                eprintln!("error: failed to load configured importers: {err}");
+                return 1;
+            }
+        };
+    for driver in backfill_drivers.into_iter().chain(configured_importers) {
         orchestrator.register_driver(driver);
     }
     match runtime.block_on(orchestrator.recover_on_start()) {

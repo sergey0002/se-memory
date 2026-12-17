@@ -133,7 +133,8 @@ resolver features); схема должна описывать и структу
   выбранный config/DB. `serve` восстанавливает enabled subscriptions при
   старте; изменения отдельной CLI-командой видны серверному процессу после
   перезапуска (in-process `PluginLoader::disable` отписывает сразу).
-  `backfill` и `import` остаются заглушками (exit 2).
+  `backfill` остаётся заглушкой (exit 2); `import` реализован задачей 22
+  ([importers.md](importers.md)).
 
 ## Демо-плагин demo_echo (задача 11, M2)
 

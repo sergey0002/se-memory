@@ -125,13 +125,21 @@ fn serve_help_mentions_config_option() {
 }
 
 #[test]
-fn legacy_stub_subcommands_print_not_implemented_and_exit_two() {
-    for args in [vec!["backfill"], vec!["import"]] {
-        let out = run(&args);
-        assert_eq!(out.status.code(), Some(2), "args={args:?}");
-        let text = String::from_utf8_lossy(&out.stdout);
-        assert!(text.contains("not implemented"), "args={args:?}: {text}");
-    }
+fn legacy_backfill_stub_and_import_usage_errors_exit_two() {
+    let out = run(&["backfill"]);
+    assert_eq!(out.status.code(), Some(2));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("not implemented"), "backfill stub: {text}");
+
+    // `import` is implemented (task 22); missing kind/path is a clap parse
+    // error and exits with code 2, consistent with other CLI parse errors.
+    let missing = run(&["import"]);
+    assert_eq!(missing.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        stderr.contains("Usage") || stderr.contains("required"),
+        "import usage error: {stderr}"
+    );
 }
 
 #[test]

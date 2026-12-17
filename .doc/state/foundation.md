@@ -24,7 +24,7 @@
 | `core/src/lib.rs` | Точка входа библиотеки: модули + `run()` (argv без argv[0] → `cli::run_cli`). |
 | `core/src/config.rs` | Конфиг §17: структуры, дефолты, валидация, `*_env`-секреты. |
 | `core/src/logging.rs` | Единый лог `logs/app.log`, ротация по размеру, поле `plugin=`. |
-| `core/src/cli.rs` | `serve` и plugin lifecycle CLI; `backfill`/`import` пока заглушки. `serve` стартует AI-воркеры и регистрирует declarative AI-hooks только при `ai.enabled && client.is_enabled()`, иначе очередь отклоняет enqueue без накопления pending. |
+| `core/src/cli.rs` | `serve` и plugin lifecycle CLI, `import <kind> <path>` (задача 22; `backfill` пока заглушка). `serve` стартует AI-воркеры и регистрирует declarative AI-hooks только при `ai.enabled && client.is_enabled()`, иначе очередь отклоняет enqueue без накопления pending. |
 | `core/src/bootstrap.rs` | Bootstrap-шов (аудит B8): валидация конфига → `BootstrapInfo`. |
 | `core/src/db.rs` | SQL-слой задачи 02: `DbPool` (SQLite/PostgreSQL/MySQL), `Dialect`, пулы и `after_connect`, раннер миграций; см. [storage.md](storage.md). |
 | `core/src/repo.rs` | Репозитории схемы и `SearchProvider` задачи 03; см. [schema.md](schema.md). |
@@ -37,7 +37,8 @@
 | `core/src/sessions.rs` | Реестр сессий/`agent_sessions`, bindings (CSPRNG-токен → sha256, transport http/stdio/matrix, revoke/audit), `SessionScope` и резолв B/C/A задачи 18; см. [sessions.md](sessions.md). |
 | `core/src/mcp/` | rmcp-сервер (stdio + Streamable HTTP с bearer и per-session bindings `/mcp/s/{token}`), read-only core tools v1 (12 шт., включая `session_whoami`), `get_project_stats`, динамические plugin-tools, read-side SQL/SearchProvider-интеграция задач 15–16/18; см. [mcp.md](mcp.md) и [sessions.md](sessions.md). |
 | `core/src/jira.rs` | Builtin polling driver задачи 26 (feature `jira`): `JiraClient`/`JiraSettings`/`JiraAuth`, `JiraConnectorDriver` (`ConnectorDriver`), JQL-пагинация, ingest issue/комментариев/статуса/вложений в CAS, запись свойств через `PluginApi`, курсор per-issue, polling-loop с backoff/shutdown; см. [jira.md](jira.md). |
-| `core/src/backfill/` | Backfill API (`api_port`, bearer), `ConnectorDriver`/режимы `driver.yaml`, fixture и mautrix драйверы, персистентная очередь с `job_cursor`/`chats.backfill_cursor`, `batch_pause_ms`, cron gap-fill и `core/tests/backfill_jobs.rs` задачи 21; см. [backfill.md](backfill.md). |
+| `core/src/backfill/` | Backfill API (`api_port`, bearer), `ConnectorDriver`/режимы `driver.yaml`, fixture и mautrix драйверы, персистентная очередь с `job_cursor`/`chats.backfill_cursor`, `batch_pause_ms`, cron gap-fill и `core/tests/backfill_jobs.rs` задачи 21; importer-драйвер и `importers:` (22); см. [backfill.md](backfill.md). |
+| `core/src/importers/` | Импортёры локальных экспортов задачи 22: общий конвейер `ingest(provenance=import)`, Telegram Desktop JSON, DiscordChatExporter JSON, bulk Claude JSONL (SessionRegistry/parser 19/B5), `ImporterBackfillDriver`; см. [importers.md](importers.md). |
 | `core/src/{transcript,tailer,tool_noise,tokens,session_protocol}.rs` | JSONL-парсер Claude/Codex, polling-tailer с курсорами `core_file_cursors`, tool-noise → `normalized_body`, `TokenEstimator`/salience и HTTP-протокол сжатия (checkpoint/compaction/hook additionalContext); см. [tailer.md](tailer.md). |
 | `tests/cli.rs` | Интеграционные тесты реального бинаря. |
 | `config.yaml` | Конфиг по §17, без секретов (только имена env-переменных). |
@@ -109,7 +110,9 @@ claude_projects_dir, codex_sessions_dir, normalization budgets, max_line_bytes;
 дефолт `enabled=false`, в корневом `config.yaml` явно `true` — см. [tailer.md](tailer.md)),
 `plugins_dir`, `connectors_dir`, `connectors.jira` (`enabled: false`, `source_id: jira_main`,
 `plugin: jira_connector`; задача 26), `files_dir` (local media CAS root, default `data/files`; see
-[hs-shim.md](hs-shim.md)).
+[hs-shim.md](hs-shim.md)), `importers` (список локальных импортёров для
+backfill-драйвера, default `[]`; `source_id`, `kind`, `path`, `chat?`,
+`project?`, `batch_size?`; задача 22).
 
 - **Секреты в файле не живут**: поля `*_env` хранят только *имена* переменных
   окружения; значения резолвятся lookup-closure (`config::env_lookup` в проде,
@@ -205,7 +208,7 @@ claude_projects_dir, codex_sessions_dir, normalization budgets, max_line_bytes;
 | `disable-plugin <name> [--config <path>]` | Снимает subscriptions; таблицы данных остаются. |
 | `uninstall-plugin <name> [--purge-data] [--config <path>]` | Проверяет uninstall.sql; без неё data сохраняются, если не передан purge flag. |
 | `backfill` | Заглушка: `not implemented`, код 2; API/оркестратор задачи 21 доступны через `serve` на `api_port`, CLI-подкоманда не реализовывалась. |
-| `import` | Заглушка: `not implemented`, код 2 (задача 22). |
+| `import <kind> <path> [--source-id …] [--project …] [--chat …] [--config <path>]` | Импорт локального экспорта (`telegram-desktop`, `discord-chat-exporter`, `claude-jsonl`): инициализирует logging из `--config`, `tracing`-прогресс (`import progress`) и отчёт (`import completed`, `plugin=importers`) пишутся в `logging.file`, плюс печатается/добавляется сводка `kind/source_id/sources/chats/events/inserted/skipped/errors`; повторный запуск — no-op по детерминированным event_id; коды 0/1/2. Подробности — [importers.md](importers.md). |
 
 `install-plugin <path> [--config <path>]` устанавливает каталог в выбранную БД;
 `list-plugins`, `enable-plugin`, `disable-plugin`, `uninstall-plugin` также
@@ -248,19 +251,21 @@ api_port=8085 mcp_port=8090`), SIGINT → строка shutdown, код 0.
 
 ## Тесты
 
-Всего **394** при дефолтных фичах (`ai`+`mcp`+`jira`): 180 unit в `core`
-(включая `ai_queue::tests`, `backfill::cron`, `jira::tests`, tool_noise/tailer
-unit и `cli::tests` fail-closed stdio-env) + 214 интеграционных (12 `tests/cli.rs`,
-15 `ai_client`, 28 `ai_queue`, 5 `ai_summarizer`, 16 `backfill_jobs`,
-8 `cs_ingest`, 2 env-gated DB smoke, 6 `demo_plugin`, 17 `hooks`, 4 `hs_shim`,
-4 `ingest`, 15 `jira_connector`, 10 `jsonl_tailer`, 1 `logging_init`, 7 `mcp_core`,
+Всего **409** при дефолтных фичах (`ai`+`mcp`+`jira`) после merge main 23:
+180 unit в `core` (включая `ai_queue::tests`, `backfill::cron`, `jira::tests`,
+tool_noise/tailer unit и `cli::tests` fail-closed stdio-env) + 12 `tests/cli.rs`
++ 217 интеграционных в `core/tests` (15 `importers`, 15 `ai_client`,
+28 `ai_queue`, 5 `ai_summarizer`, 16 `backfill_jobs`, 8 `cs_ingest`,
+2 env-gated DB smoke, 6 `demo_plugin`, 17 `hooks`, 4 `hs_shim`, 4 `ingest`,
+15 `jira_connector`, 10 `jsonl_tailer`, 1 `logging_init`, 7 `mcp_core`,
 7 `mcp_plugin_tools`, 6 `mcp_projects`, 15 `plugin_mapper`, 24 `plugins_lifecycle`,
-3 `schema`, 9 `sessions_registry`). Doc-тестов нет.
-`cargo test --features media` — **414** (189 unit + 225 интеграционных,
-включая 11 `media_module`). `--no-default-features` отключает
-`mcp`-unit/`mcp_core`/`mcp_*`, CLI-тест stdio и cfg-тесты `ai`/`mcp`;
+3 `schema`, 9 `sessions_registry`; `modules_kv_vector` — 0 без фич
+kv/vectorizer). Doc-тестов нет.
+`cargo test --features media` — **429** (189 unit + 12 root CLI + 228
+интеграционных в `core`, включая 11 `media_module`). `--no-default-features`
+отключает `mcp`-unit/`mcp_core`/`mcp_*`, CLI-тест stdio и cfg-тесты `ai`/`mcp`;
 `--all-features` проверяется CI. cfg-тесты `compiled_modules` проверяют
-включённые и выключенные `ai`/`mcp`/`kv`. Подробности по доменам — в
+включённые и выключенные `ai`/`mcp`/`kv`/`vectorizer`. Подробности по доменам — в
 [ai.md](ai.md), [mcp.md](mcp.md), [plugins.md](plugins.md),
 [media.md](media.md), [backfill.md](backfill.md).
 
@@ -359,8 +364,9 @@ Ctrl-C/shutdown) покрыты интеграционным smoke с реаль
 - **Backfill/import orchestration** — backfill API/оркестратор/драйверы/cron
   реализованы задачей 21 ([backfill.md](backfill.md)); Jira polling-коннектор
   (плагин `jira_connector` + builtin driver, feature `jira`) — задача 26
-  ([jira.md](jira.md)); CLI `backfill`/`import` остаются заглушками, импортёры
-  и произвольный период по экспортам — задача 22.
+  ([jira.md](jira.md)); импортёры экспортов, CLI `import` и importer-драйвер
+  backfill API — задача 22 ([importers.md](importers.md)); CLI `backfill`
+  остаётся заглушкой, живые экспорты/стенд не проверялись.
 - **tracing-appender** — не подключён сознательно (см. «Единый лог»).
 
 ## Задача 21: backfill и API
@@ -408,3 +414,23 @@ core tools на момент задачи 16; сейчас 12 с `session_whoami
 ## Задача 18: сессионный слой и MCP bindings
 
 Подробности — в [sessions.md](sessions.md). Кратко: common-миграция `0005_common_session_memory.sql` (9 таблиц сессионного слоя + `messages.token_count/salience/normalized_body`); `core/src/sessions.rs` — идемпотентный транзакционный `SessionRegistry::register` (чат `session`, synthetic source `sessions:<harness>`, project/parent/agent_kind, project-binding через pre-commit `project.assigned`/сохранение чужих ролей), bindings с CSPRNG-токеном и только `sha256` в БД (`getrandom = "0.4"` добавлен прямой зависимостью, Cargo.lock +1 строка; `CreatedBinding` Debug redacted), `revoked_at`/`last_seen_at`/`client_name`/`mcp_session_id`, transport-ограниченная аутентификация и уникальность активной matrix-пары, резолв B (`/mcp/s/{token}` + bearer binding token на `/mcp`, middleware проверяет каждый запрос), C (`CHATSINK_SESSION_ID`+`CHATSINK_SESSION_TOKEN`, fail-closed), A (`resolve_matrix(room_id, thread_root)`); `session_whoami` как 12-й read-only core tool. Проверено после merge main (задачи 13/14): `cargo test --offline --locked --test sessions_registry --test schema --test mcp_core --test cli`, релевантные `--test ai_queue --test ai_summarizer --test plugin_mapper --test plugins_lifecycle --test demo_plugin --test mcp_plugin_tools --test mcp_projects --test backfill_jobs`, полные `cargo test --offline --locked --quiet` (359) и `--features media` (379), `cargo fmt --all -- --check`, `cargo clippy --offline --locked --all-targets -- -D warnings`, `cargo check --offline --locked --no-default-features`; живые PG/MySQL локально не запускались (env-gated skip).
+
+
+## Задача 22 (ревью-исправления): импортёры и CLI `import`
+
+Подробности — в [importers.md](importers.md). Кратко: `core/src/importers/`
+(common/telegram/discord/claude/driver); source-scoped PK чатов/участников
+(`import_chat_id`/`import_participant_id`) исключают коллизии между
+источниками; path safety медиа (absolute/`..`/`file://`/symlink-out
+отклоняются canonical-проверкой); Telegram participants чата и mentions из
+inline `text`+`edited_unixtime`/локальный ISO; Claude явный битый `.jsonl` и
+пустой каталог фатальны (ошибки строк в bulk-каталоге non-fatal);
+`run_import` инициализирует logging из `--config`, progress/report идут в
+`logging.file`; драйвер прокидывает `tailer.max_line_bytes`. Проверено:
+`cargo fmt --all -- --check`, `--test importers` (15/15), `backfill_jobs` (16),
+`jsonl_tailer` (10), `ingest` (4), `schema` (3), `sessions_registry` (9),
+`--lib cli::tests` (18), root `--test cli` (12), `cargo clippy --offline
+--locked --all-targets -- -D warnings`, `cargo check --offline --locked
+--no-default-features`, `--features media`, полные default (409) и
+`--features media` (429). Живые экспорты и PG/MySQL-ветки импортёров не
+проверялись.

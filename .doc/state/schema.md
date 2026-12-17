@@ -129,6 +129,13 @@ PG/MySQL smoke
 с project/chat/date, исключение `is_deleted`, флаг LIKE-fallback); read-only
 MCP core tools поверх этих примитивов реализованы в задаче 15, проектные
 фильтры/stats и plugin-tools — в задаче 16 — см. [mcp.md](mcp.md).
+Задача 22 (импортёры) новых миграций/таблиц не добавляла: реакции/упоминания/
+вложения импортов проецируются существующим `ingest` в `reactions`,
+`mentions`, `attachments`/`files`/`core_media_map`; импортные чаты/участники
+получают source-scoped детерминированные PK (`import:chat:...`/
+`import:participant:...` или hash) при сохранении `external_id` и
+UNIQUE(source_id, external_id), без изменения DDL (см.
+[importers.md](importers.md)).
 `repo::list_messages` project-фильтр в задаче 16 переведён на
 `EXISTS (SELECT 1 FROM project_chats ...)`, чтобы multi-project чаты не терялись
 (старый `project_id = ?` был неверен при NULL fast-path). Plugin API/mapper

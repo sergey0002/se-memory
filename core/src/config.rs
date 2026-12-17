@@ -192,6 +192,9 @@ pub struct AppConfig {
     /// Built-in polling connectors enabled by core config (task 26). This is
     /// separate from `connectors_dir`, which contains external bridge bundles.
     pub connectors: ConnectorsConfig,
+    /// Local export importer drivers (task 22). Registered on the backfill
+    /// orchestrator in `serve`; API jobs address them by `source_id`.
+    pub importers: Vec<ImporterConfig>,
 }
 
 impl Default for AppConfig {
@@ -212,8 +215,26 @@ impl Default for AppConfig {
             connectors_dir: "matrix_connectors".to_string(),
             files_dir: "data/files".to_string(),
             connectors: ConnectorsConfig::default(),
+            importers: Vec::new(),
         }
     }
+}
+
+/// Configured local export importer (task 22, `importers:` section).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct ImporterConfig {
+    pub source_id: String,
+    /// `telegram-desktop` | `discord-chat-exporter` | `claude-jsonl`.
+    pub kind: String,
+    /// Local export file or directory (`~/` is expanded by the importer).
+    pub path: String,
+    #[serde(default)]
+    pub chat: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub batch_size: Option<usize>,
 }
 
 /// Core-enabled built-in connectors section (task 26). External bridge

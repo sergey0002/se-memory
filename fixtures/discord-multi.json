@@ -1,0 +1,54 @@
+{
+  "guild": {
+    "id": "g2",
+    "name": "G2"
+  },
+  "channels": [
+    {
+      "channel": {
+        "id": "777",
+        "name": "one",
+        "type": "GuildText"
+      },
+      "messages": [
+        {
+          "id": "m1",
+          "type": "Default",
+          "timestamp": "2023-11-14T22:20:00+00:00",
+          "content": "one",
+          "author": {
+            "id": "u1",
+            "name": "u1"
+          },
+          "attachments": [],
+          "embeds": [],
+          "reactions": [],
+          "mentions": []
+        }
+      ]
+    },
+    {
+      "channel": {
+        "id": "778",
+        "name": "two",
+        "type": "GuildNews"
+      },
+      "messages": [
+        {
+          "id": "m2",
+          "type": "Default",
+          "timestamp": "2023-11-14T22:21:00+00:00",
+          "content": "two",
+          "author": {
+            "id": "u2",
+            "name": "u2"
+          },
+          "attachments": [],
+          "embeds": [],
+          "reactions": [],
+          "mentions": []
+        }
+      ]
+    }
+  ]
+}

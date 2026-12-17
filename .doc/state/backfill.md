@@ -248,6 +248,31 @@ warnings`, `cargo check --offline --locked --no-default-features`.
 кроме negation для `matrix_connectors/telegram/**` добавлены игноры
 рантайм-артефактов моста (`*.db*`, `*.sqlite*`, `*.session`, `*.log`, `bin/`).
 
+## Importer-драйвер (задача 22)
+
+- `core/src/importers/driver.rs`: `ImporterBackfillDriver` + `load_configured_importers`;
+  конфиг `AppConfig.importers: Vec<ImporterConfig>` (`source_id`, `kind`,
+  `path`, `chat?`, `project?`, `batch_size?`; `config.yaml` содержит
+  `importers: []`). `serve` регистрирует их в `BackfillOrchestrator` рядом с
+  драйверами `connectors_dir`; дубли `source_id`/невалидный kind — ошибка
+  старта.
+- Драйвер использует общий конвейер `importers::common::prepare_import`
+  (те же парсеры/регистрация source-scoped чатов/участников/CAS), фильтрует по
+  `from_ts..=to_ts` и `chat_id` (external id; для Claude также внутренний
+  chat_id), пишет батчи через `JobBatchSink` с курсором `batch:<n>`
+  (resume после shutdown/рестарта, проверено продолжением батчей с
+  `batch:1`), `tailer.max_line_bytes` прокидывается через
+  `ImportOptions::with_tailer_config`, provenance `import`
+  (`ConnectorDriver::backfill_provenance`, дефолт `backfill` для 21), для
+  Claude ingest-source override `sessions:claude_code`
+  (`ConnectorDriver::ingest_source_id`, дефолт None). `stats` дополнены
+  опциональными `sources`/`chats` (опускаются при 0); нефатальные ошибки
+  записей идут через `BackfillBatchSink::record_error` (default no-op для
+  существующих sink'ов). Cron gap-fill видит `local_exports_dir()` импортёров.
+  API/`get_coverage` не менялись; тесты — `core/tests/importers.rs` (15).
+- `ConnectorDriver`/`BackfillBatchSink` получили только дефолтные методы,
+  поэтому все 16 тестов `core/tests/backfill_jobs.rs` остались зелёными.
+
 ## Jira polling-коннектор (задача 26)
 
 Builtin Jira-драйвер `core/src/jira.rs` (feature `jira`, ветка

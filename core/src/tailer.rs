@@ -129,7 +129,6 @@ pub struct FileCursor {
 pub struct Tailer {
     pool: DbPool,
     config: TailerConfig,
-    estimator: HeuristicTokenEstimator,
 }
 
 struct BlockingFileOutcome {
@@ -396,11 +395,7 @@ fn read_file_blocking(
 
 impl Tailer {
     pub fn new(pool: DbPool, config: TailerConfig) -> Self {
-        Self {
-            pool,
-            config,
-            estimator: HeuristicTokenEstimator::new(),
-        }
+        Self { pool, config }
     }
 
     pub fn pool(&self) -> &DbPool {
@@ -850,80 +845,7 @@ impl Tailer {
     }
 
     async fn derive_message(&self, message: &TranscriptMessage) -> Result<(), TailerError> {
-        let dialect = self.pool.dialect();
-        let ph1 = dialect.placeholder(1);
-        let row_sql = format!(
-            "SELECT chat_id, text_body, metadata, normalized_body FROM messages WHERE event_id = {ph1}"
-        );
-        let row: Option<DeriveRow> =
-            fetch_optional_tailer!(&self.pool, &row_sql, DeriveRow, [&message.event_id]);
-        let Some((chat_id, text_body, metadata, _normalized)) = row else {
-            return Ok(());
-        };
-        let full_text = text_body.unwrap_or_else(|| message.text.clone());
-        let normalized_cfg = &self.config.normalization;
-        let mut duplicate_of: Option<String> = None;
-        if message.role == "tool" && full_text.chars().count() >= normalized_cfg.repeated_min_chars
-        {
-            let hash = tool_output_hash(&message.role, &message.kind, &full_text);
-            let pattern = format!("%\"content_hash\":\"{hash}\"%");
-            let ph2 = dialect.placeholder(2);
-            let ph3 = dialect.placeholder(3);
-            let ph4 = dialect.placeholder(4);
-            let dup_sql = format!(
-                "SELECT event_id FROM messages WHERE chat_id = {ph1} AND event_id <> {ph2} AND metadata LIKE {ph3} AND metadata NOT LIKE {ph4} ORDER BY origin_server_ts ASC, event_id ASC LIMIT 1"
-            );
-            let not_duplicate = "%\"duplicate_of\"%";
-            let existing_dup: Option<(String,)> = fetch_optional_tailer!(
-                &self.pool,
-                &dup_sql,
-                (String,),
-                [&chat_id, &message.event_id, &pattern, &not_duplicate]
-            );
-            duplicate_of = existing_dup.map(|row| row.0);
-        }
-        let normalized = normalize_message(
-            &message.role,
-            &message.kind,
-            &full_text,
-            normalized_cfg,
-            duplicate_of.as_deref(),
-        );
-        let token_count = self.estimator.estimate(&normalized.text);
-        let salience = salience_for(&message.role, &message.kind, duplicate_of.is_some());
-        let metadata_value = derived_metadata(
-            metadata.as_deref(),
-            &message.role,
-            &message.kind,
-            &normalized,
-            token_count,
-            salience,
-            self.estimator.metadata(),
-        );
-        let metadata_json =
-            serde_json::to_string(&metadata_value).unwrap_or_else(|_| "{}".to_string());
-        let ph1 = dialect.placeholder(1);
-        let ph2 = dialect.placeholder(2);
-        let ph3 = dialect.placeholder(3);
-        let ph4 = dialect.placeholder(4);
-        let ph5 = dialect.placeholder(5);
-        let update_sql = format!(
-            "UPDATE messages SET normalized_body = {ph1}, token_count = {ph2}, salience = {ph3}, metadata = {ph4} WHERE event_id = {ph5}"
-        );
-        // Use i64 for token_count across PG/MySQL/SQLite.
-        let token_count_i64 = token_count as i64;
-        execute_tailer!(
-            &self.pool,
-            &update_sql,
-            [
-                Some(normalized.text.as_str()),
-                Some(token_count_i64),
-                Some(salience),
-                Some(metadata_json.as_str()),
-                &message.event_id
-            ]
-        );
-        Ok(())
+        derive_message_fields(&self.pool, &self.config, message).await
     }
 
     async fn record_fallback_compaction(
@@ -931,99 +853,7 @@ impl Tailer {
         session: &AgentSession,
         marker: &CompactionRecord,
     ) -> Result<bool, TailerError> {
-        let dialect = self.pool.dialect();
-        let mut hasher = Sha256::new();
-        hasher.update(session.session_id.as_bytes());
-        hasher.update(b":");
-        hasher.update(marker.record_key.as_bytes());
-        let compaction_id = format!("tc_{}", hex::encode(hasher.finalize()));
-        let ph1 = dialect.placeholder(1);
-        let prev_compaction_sql = format!(
-            "SELECT to_event_id FROM compaction_events WHERE session_id = {ph1} ORDER BY created_at DESC, compaction_id DESC LIMIT 1"
-        );
-        let prev_compaction: Option<(Option<String>,)> = fetch_optional_tailer!(
-            &self.pool,
-            &prev_compaction_sql,
-            (Option<String>,),
-            [&session.session_id]
-        );
-        let prev_checkpoint_sql = format!(
-            "SELECT covered_to_event_id FROM session_checkpoints WHERE session_id = {ph1} AND covered_to_event_id IS NOT NULL ORDER BY created_at DESC, checkpoint_id DESC LIMIT 1"
-        );
-        let prev_checkpoint: Option<(String,)> = fetch_optional_tailer!(
-            &self.pool,
-            &prev_checkpoint_sql,
-            (String,),
-            [&session.session_id]
-        );
-        let from_event_id = prev_compaction
-            .and_then(|row| row.0)
-            .or_else(|| prev_checkpoint.map(|row| row.0));
-        let ph3 = dialect.placeholder(3);
-        let ph4 = dialect.placeholder(4);
-        let last_before_sql = format!(
-            "SELECT event_id FROM messages WHERE chat_id = {ph3} AND origin_server_ts <= {ph4} ORDER BY origin_server_ts DESC, event_id DESC LIMIT 1"
-        );
-        let last_event_id: Option<(String,)> = fetch_optional_tailer!(
-            &self.pool,
-            &last_before_sql,
-            (String,),
-            [&session.chat_id, marker.ts]
-        );
-        let last_event_id = match last_event_id {
-            Some((id,)) => Some(id),
-            None => {
-                let fallback_sql = format!(
-                    "SELECT event_id FROM messages WHERE chat_id = {ph1} ORDER BY origin_server_ts DESC, event_id DESC LIMIT 1"
-                );
-                fetch_optional_tailer!(&self.pool, &fallback_sql, (String,), [&session.chat_id])
-                    .map(|row: (String,)| row.0)
-            }
-        };
-        let now = Utc::now().to_rfc3339();
-        let summary_tokens = if marker.summary.trim().is_empty() {
-            None
-        } else {
-            Some(self.estimator.estimate(&marker.summary) as i64)
-        };
-        let conflict = match dialect {
-            Dialect::MySql => "ON DUPLICATE KEY UPDATE compaction_id = compaction_id",
-            _ => "ON CONFLICT (compaction_id) DO NOTHING",
-        };
-        let insert_sql = format!(
-            "INSERT INTO compaction_events (compaction_id, session_id, trigger_kind, from_event_id, to_event_id, summary_text, summary_tokens, pre_tokens, post_tokens, model, prompt_hash, created_at) VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}) {conflict}",
-            dialect.placeholder(1),
-            dialect.placeholder(2),
-            dialect.placeholder(3),
-            dialect.placeholder(4),
-            dialect.placeholder(5),
-            dialect.placeholder(6),
-            dialect.placeholder(7),
-            dialect.placeholder(8),
-            dialect.placeholder(9),
-            dialect.placeholder(10),
-            dialect.placeholder(11),
-            dialect.placeholder(12)
-        );
-        let affected = execute_tailer!(
-            &self.pool,
-            &insert_sql,
-            [
-                &compaction_id,
-                &session.session_id,
-                &marker.trigger,
-                from_event_id.as_deref(),
-                last_event_id.as_deref(),
-                &marker.summary,
-                summary_tokens,
-                marker.pre_tokens,
-                Option::<i64>::None,
-                Option::<String>::None,
-                Option::<String>::None,
-                &now
-            ]
-        );
-        Ok(affected > 0)
+        record_fallback_compaction_for(&self.pool, session, marker).await
     }
 
     async fn save_cursor(
@@ -1070,6 +900,188 @@ impl Tailer {
         );
         Ok(())
     }
+}
+
+/// Post-commit text derivation shared by the live tailer and the Claude bulk
+/// importer (task 22). Normalizes `messages.normalized_body`, tokens, salience
+/// and metadata without touching `events.json` or `messages.text_body`.
+pub(crate) async fn derive_message_fields(
+    pool: &DbPool,
+    config: &TailerConfig,
+    message: &TranscriptMessage,
+) -> Result<(), TailerError> {
+    let estimator = HeuristicTokenEstimator::new();
+    let dialect = pool.dialect();
+    let ph1 = dialect.placeholder(1);
+    let row_sql = format!(
+        "SELECT chat_id, text_body, metadata, normalized_body FROM messages WHERE event_id = {ph1}"
+    );
+    let row: Option<DeriveRow> =
+        fetch_optional_tailer!(pool, &row_sql, DeriveRow, [&message.event_id]);
+    let Some((chat_id, text_body, metadata, _normalized)) = row else {
+        return Ok(());
+    };
+    let full_text = text_body.unwrap_or_else(|| message.text.clone());
+    let normalized_cfg = &config.normalization;
+    let mut duplicate_of: Option<String> = None;
+    if message.role == "tool" && full_text.chars().count() >= normalized_cfg.repeated_min_chars {
+        let hash = tool_output_hash(&message.role, &message.kind, &full_text);
+        let pattern = format!("%\"content_hash\":\"{hash}\"%");
+        let ph2 = dialect.placeholder(2);
+        let ph3 = dialect.placeholder(3);
+        let ph4 = dialect.placeholder(4);
+        let dup_sql = format!(
+            "SELECT event_id FROM messages WHERE chat_id = {ph1} AND event_id <> {ph2} AND metadata LIKE {ph3} AND metadata NOT LIKE {ph4} ORDER BY origin_server_ts ASC, event_id ASC LIMIT 1"
+        );
+        let not_duplicate = "%\"duplicate_of\"%";
+        let existing_dup: Option<(String,)> = fetch_optional_tailer!(
+            pool,
+            &dup_sql,
+            (String,),
+            [&chat_id, &message.event_id, &pattern, &not_duplicate]
+        );
+        duplicate_of = existing_dup.map(|row| row.0);
+    }
+    let normalized = normalize_message(
+        &message.role,
+        &message.kind,
+        &full_text,
+        normalized_cfg,
+        duplicate_of.as_deref(),
+    );
+    let token_count = estimator.estimate(&normalized.text);
+    let salience = salience_for(&message.role, &message.kind, duplicate_of.is_some());
+    let metadata_value = derived_metadata(
+        metadata.as_deref(),
+        &message.role,
+        &message.kind,
+        &normalized,
+        token_count,
+        salience,
+        estimator.metadata(),
+    );
+    let metadata_json = serde_json::to_string(&metadata_value).unwrap_or_else(|_| "{}".to_string());
+    let ph1 = dialect.placeholder(1);
+    let ph2 = dialect.placeholder(2);
+    let ph3 = dialect.placeholder(3);
+    let ph4 = dialect.placeholder(4);
+    let ph5 = dialect.placeholder(5);
+    let update_sql = format!(
+        "UPDATE messages SET normalized_body = {ph1}, token_count = {ph2}, salience = {ph3}, metadata = {ph4} WHERE event_id = {ph5}"
+    );
+    // Use i64 for token_count across PG/MySQL/SQLite.
+    let token_count_i64 = token_count as i64;
+    execute_tailer!(
+        pool,
+        &update_sql,
+        [
+            Some(normalized.text.as_str()),
+            Some(token_count_i64),
+            Some(salience),
+            Some(metadata_json.as_str()),
+            &message.event_id
+        ]
+    );
+    Ok(())
+}
+
+/// Deterministic fallback compaction record shared with the Claude bulk
+/// importer (`tc_<sha256(session_id:record_key)>`, idempotent ON CONFLICT).
+pub(crate) async fn record_fallback_compaction_for(
+    pool: &DbPool,
+    session: &AgentSession,
+    marker: &CompactionRecord,
+) -> Result<bool, TailerError> {
+    let estimator = HeuristicTokenEstimator::new();
+    let dialect = pool.dialect();
+    let mut hasher = Sha256::new();
+    hasher.update(session.session_id.as_bytes());
+    hasher.update(b":");
+    hasher.update(marker.record_key.as_bytes());
+    let compaction_id = format!("tc_{}", hex::encode(hasher.finalize()));
+    let ph1 = dialect.placeholder(1);
+    let prev_compaction_sql = format!(
+        "SELECT to_event_id FROM compaction_events WHERE session_id = {ph1} ORDER BY created_at DESC, compaction_id DESC LIMIT 1"
+    );
+    let prev_compaction: Option<(Option<String>,)> = fetch_optional_tailer!(
+        pool,
+        &prev_compaction_sql,
+        (Option<String>,),
+        [&session.session_id]
+    );
+    let prev_checkpoint_sql = format!(
+        "SELECT covered_to_event_id FROM session_checkpoints WHERE session_id = {ph1} AND covered_to_event_id IS NOT NULL ORDER BY created_at DESC, checkpoint_id DESC LIMIT 1"
+    );
+    let prev_checkpoint: Option<(String,)> =
+        fetch_optional_tailer!(pool, &prev_checkpoint_sql, (String,), [&session.session_id]);
+    let from_event_id = prev_compaction
+        .and_then(|row| row.0)
+        .or_else(|| prev_checkpoint.map(|row| row.0));
+    let ph3 = dialect.placeholder(3);
+    let ph4 = dialect.placeholder(4);
+    let last_before_sql = format!(
+        "SELECT event_id FROM messages WHERE chat_id = {ph3} AND origin_server_ts <= {ph4} ORDER BY origin_server_ts DESC, event_id DESC LIMIT 1"
+    );
+    let last_event_id: Option<(String,)> = fetch_optional_tailer!(
+        pool,
+        &last_before_sql,
+        (String,),
+        [&session.chat_id, marker.ts]
+    );
+    let last_event_id = match last_event_id {
+        Some((id,)) => Some(id),
+        None => {
+            let fallback_sql = format!(
+                "SELECT event_id FROM messages WHERE chat_id = {ph1} ORDER BY origin_server_ts DESC, event_id DESC LIMIT 1"
+            );
+            fetch_optional_tailer!(pool, &fallback_sql, (String,), [&session.chat_id])
+                .map(|row: (String,)| row.0)
+        }
+    };
+    let now = Utc::now().to_rfc3339();
+    let summary_tokens = if marker.summary.trim().is_empty() {
+        None
+    } else {
+        Some(estimator.estimate(&marker.summary) as i64)
+    };
+    let conflict = match dialect {
+        Dialect::MySql => "ON DUPLICATE KEY UPDATE compaction_id = compaction_id",
+        _ => "ON CONFLICT (compaction_id) DO NOTHING",
+    };
+    let insert_sql = format!(
+        "INSERT INTO compaction_events (compaction_id, session_id, trigger_kind, from_event_id, to_event_id, summary_text, summary_tokens, pre_tokens, post_tokens, model, prompt_hash, created_at) VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}) {conflict}",
+        dialect.placeholder(1),
+        dialect.placeholder(2),
+        dialect.placeholder(3),
+        dialect.placeholder(4),
+        dialect.placeholder(5),
+        dialect.placeholder(6),
+        dialect.placeholder(7),
+        dialect.placeholder(8),
+        dialect.placeholder(9),
+        dialect.placeholder(10),
+        dialect.placeholder(11),
+        dialect.placeholder(12)
+    );
+    let affected = execute_tailer!(
+        pool,
+        &insert_sql,
+        [
+            &compaction_id,
+            &session.session_id,
+            &marker.trigger,
+            from_event_id.as_deref(),
+            last_event_id.as_deref(),
+            &marker.summary,
+            summary_tokens,
+            marker.pre_tokens,
+            Option::<i64>::None,
+            Option::<String>::None,
+            Option::<String>::None,
+            &now
+        ]
+    );
+    Ok(affected > 0)
 }
 
 fn expand_tilde(raw: &str) -> Option<PathBuf> {

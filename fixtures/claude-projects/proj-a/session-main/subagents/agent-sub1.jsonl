@@ -1,0 +1,2 @@
+{"type": "user", "uuid": "su1", "sessionId": "session-main", "agentId": "sub1", "timestamp": "2026-12-17T10:10:00Z", "isSidechain": true, "message": {"role": "user", "content": "sidechain question"}}
+{"type": "assistant", "uuid": "sa1", "sessionId": "session-main", "agentId": "sub1", "timestamp": "2026-12-17T10:10:01Z", "isSidechain": true, "message": {"role": "assistant", "model": "claude-sonnet", "content": [{"type": "text", "text": "sidechain answer"}]}}

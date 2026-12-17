@@ -101,3 +101,7 @@ tailer:
     tool_args_budget_chars: 500
     repeated_min_chars: 1024
   max_line_bytes: 16777216
+
+# Local export importer drivers (task 22) registered on the backfill API.
+# Each entry is addressed by source_id via POST /api/v1/backfill.
+importers: []
