@@ -259,6 +259,10 @@ fn run_import(
             return 1;
         }
     };
+    if let Err(error) = logging::init_logging(&config.logging) {
+        eprintln!("error: {error}");
+        return 1;
+    }
     let source_id = source_id
         .as_deref()
         .map(str::trim)
@@ -297,13 +301,12 @@ fn run_import(
         let pool = crate::db::init(&config, &migrations_dir)
             .await
             .map_err(|error| crate::importers::ImportError::Storage(error.to_string()))?;
-        let mut options = crate::importers::ImportOptions::new(source_id, path)
+        let options = crate::importers::ImportOptions::new(source_id, path)
             .with_files_dir(&config.files_dir)
             .with_server_name(&config.server.server_name)
             .with_project(project)
             .with_chat_filter(chat)
             .with_tailer_config(config.tailer.clone());
-        options.max_line_bytes = config.tailer.max_line_bytes;
         let report = crate::importers::import_path(&pool, kind, options).await?;
         pool.close().await;
         Ok::<_, crate::importers::ImportError>(report)

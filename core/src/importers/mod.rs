@@ -10,6 +10,7 @@ pub mod driver;
 pub mod telegram;
 
 pub use common::{
-    IMPORT_PROVENANCE, ImportError, ImportKind, ImportOptions, ImportReport, import_path,
+    IMPORT_PROVENANCE, ImportError, ImportKind, ImportOptions, ImportReport, import_chat_id,
+    import_participant_id, import_path,
 };
 pub use driver::{ImportDriverError, ImporterBackfillDriver, load_configured_importers};

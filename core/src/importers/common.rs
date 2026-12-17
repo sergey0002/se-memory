@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::config::TailerConfig;
-use crate::db::DbPool;
+use crate::db::{DbPool, Dialect};
 use crate::ingest::{IngestError, Ingestor, NormalizedEvent, deterministic_import_event_id};
 use crate::repo::{Chat, FileRecord, Participant, RepoError, Repository, Source};
 use crate::sessions::{AgentSession, RegisterSession, SessionError, SessionRegistry};
@@ -29,6 +29,37 @@ use crate::transcript::{CompactionRecord, TranscriptMessage};
 pub const IMPORT_PROVENANCE: &str = "import";
 pub const CLAUDE_HARNESS: &str = crate::transcript::HARNESS_CLAUDE_CODE;
 pub const CLAUDE_SESSION_SOURCE: &str = "sessions:claude_code";
+
+fn scoped_import_pk(kind: &str, source_id: &str, external_id: &str) -> String {
+    let source = source_id.trim();
+    let external = external_id.trim();
+    if !source.contains(':') && !external.contains(':') {
+        let raw = format!("import:{kind}:{source}:{external}");
+        if raw.chars().count() <= 255 {
+            return raw;
+        }
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(source.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(external.as_bytes());
+    format!("import:{kind}:{}", hex::encode(hasher.finalize()))
+}
+
+/// Deterministic primary key for an imported chat. It always includes the
+/// `source_id` (via a readable prefix or a SHA-256 fallback for ambiguous/long
+/// keys) so two sources with the same external chat id never share a PK;
+/// `chats.external_id` still stores the original external id.
+pub fn import_chat_id(source_id: &str, external_id: &str) -> String {
+    scoped_import_pk("chat", source_id, external_id)
+}
+
+/// Deterministic primary key for an imported participant, scoped by source in
+/// the same way as [`import_chat_id`] so `participants` never collide across
+/// sources with overlapping user ids.
+pub fn import_participant_id(source_id: &str, external_id: &str) -> String {
+    scoped_import_pk("participant", source_id, external_id)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ImportKind {
@@ -159,6 +190,7 @@ impl ImportOptions {
     }
 
     pub fn with_tailer_config(mut self, tailer_config: TailerConfig) -> Self {
+        self.max_line_bytes = tailer_config.max_line_bytes;
         self.tailer_config = tailer_config;
         self
     }
@@ -451,7 +483,9 @@ impl ParsedRecord {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ParsedExport {
     pub chats: Vec<ChatSpec>,
-    pub participants: Vec<ParticipantSpec>,
+    /// Chat-scoped participants declared by the export (e.g. Telegram
+    /// `participants`) as `(chat_external_id, participant)`.
+    pub chat_participants: Vec<(String, ParticipantSpec)>,
     pub sessions: Vec<SessionSpec>,
     pub records: Vec<ParsedRecord>,
     pub files: usize,
@@ -584,22 +618,38 @@ pub(crate) fn resolve_safe_relative(base_dir: &Path, raw: &str) -> Option<PathBu
     if raw.is_empty() {
         return None;
     }
-    let without_scheme = raw
-        .strip_prefix("file://")
-        .unwrap_or(raw)
-        .trim_start_matches('/');
-    let candidate = Path::new(without_scheme);
+    let lowered = raw.to_ascii_lowercase();
+    if lowered.starts_with("http://") || lowered.starts_with("https://") {
+        return None;
+    }
+    let cleaned = raw.strip_prefix("file://").unwrap_or(raw);
+    let candidate = Path::new(cleaned);
     if candidate.is_absolute() {
         return None;
     }
-    if candidate
-        .components()
-        .any(|component| matches!(component, std::path::Component::ParentDir))
-    {
+    if candidate.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    }) {
         return None;
     }
+    let base_canonical = std::fs::canonicalize(base_dir).ok()?;
     let joined = base_dir.join(candidate);
-    if joined.is_file() { Some(joined) } else { None }
+    // Canonicalize the candidate too: a symlink inside the export pointing to
+    // a file outside the export root must not be read/copied into CAS.
+    let resolved = std::fs::canonicalize(&joined).ok()?;
+    if !resolved.starts_with(&base_canonical) {
+        return None;
+    }
+    if resolved.is_file() {
+        Some(resolved)
+    } else {
+        None
+    }
 }
 
 pub(crate) fn collect_files_with_name(root: &Path, name: &str) -> Vec<PathBuf> {
@@ -952,7 +1002,7 @@ async fn upsert_chat_spec(
         }
     } else {
         Chat {
-            chat_id: spec.external_id.clone(),
+            chat_id: import_chat_id(source_id, &spec.external_id),
             source_id: source_id.to_string(),
             external_id: Some(spec.external_id.clone()),
             chat_type: spec.chat_type.clone(),
@@ -976,10 +1026,10 @@ async fn upsert_participant_spec(
     pool: &DbPool,
     source_id: &str,
     spec: &ParticipantSpec,
-) -> Result<(), ImportError> {
+) -> Result<String, ImportError> {
     let external_id = spec.external_id.trim();
     if external_id.is_empty() {
-        return Ok(());
+        return Ok(String::new());
     }
     let repo = Repository::new(pool);
     let now = now_iso();
@@ -987,8 +1037,9 @@ async fn upsert_participant_spec(
         .metadata
         .as_ref()
         .and_then(|value| serde_json::to_string(value).ok());
+    let participant_id = import_participant_id(source_id, external_id);
     repo.upsert_participant(&Participant {
-        participant_id: external_id.to_string(),
+        participant_id: participant_id.clone(),
         source_id: source_id.to_string(),
         external_id: Some(external_id.to_string()),
         display_name: spec.display_name.clone(),
@@ -1000,7 +1051,49 @@ async fn upsert_participant_spec(
         updated_at: now,
     })
     .await?;
-    Ok(())
+    if let Some(existing) = repo.get_participant(source_id, external_id).await? {
+        Ok(existing.participant_id)
+    } else {
+        Ok(participant_id)
+    }
+}
+
+async fn link_chat_participant(
+    pool: &DbPool,
+    chat_id: &str,
+    participant_id: &str,
+) -> Result<(), ImportError> {
+    let dialect = pool.dialect();
+    let conflict = match dialect {
+        Dialect::MySql => "ON DUPLICATE KEY UPDATE chat_id = chat_id",
+        _ => "ON CONFLICT (chat_id, participant_id) DO NOTHING",
+    };
+    let sql = format!(
+        "INSERT INTO chat_participants (chat_id, participant_id) VALUES ({}, {}) {conflict}",
+        dialect.placeholder(1),
+        dialect.placeholder(2)
+    );
+    let result: Result<(), sqlx::Error> = match pool {
+        DbPool::Sqlite(db) => sqlx::query(&sql)
+            .bind(chat_id)
+            .bind(participant_id)
+            .execute(db)
+            .await
+            .map(|_| ()),
+        DbPool::Postgres(db) => sqlx::query(&sql)
+            .bind(chat_id)
+            .bind(participant_id)
+            .execute(db)
+            .await
+            .map(|_| ()),
+        DbPool::MySql(db) => sqlx::query(&sql)
+            .bind(chat_id)
+            .bind(participant_id)
+            .execute(db)
+            .await
+            .map(|_| ()),
+    };
+    result.map_err(|error| ImportError::Storage(error.to_string()))
 }
 
 fn merge_participant(map: &mut HashMap<String, ParticipantSpec>, spec: &ParticipantSpec) {
@@ -1154,14 +1247,22 @@ pub(crate) async fn register_prepared_entities(
     options: &ImportOptions,
     parsed: &ParsedExport,
     selected: &[ParsedRecord],
-) -> Result<(String, usize, HashMap<String, AgentSession>, Vec<String>), ImportError> {
+) -> Result<
+    (
+        String,
+        usize,
+        HashMap<String, AgentSession>,
+        HashMap<String, String>,
+    ),
+    ImportError,
+> {
     let source_db_id = kind.db_source_id(&options.source_id);
     let mut touched_chats: HashSet<String> = HashSet::new();
     for record in selected {
         touched_chats.insert(record.chat_external_id().to_string());
     }
     let mut sessions = HashMap::new();
-    let mut actual_chat_ids = Vec::new();
+    let mut chat_id_map: HashMap<String, String> = HashMap::new();
     if kind == ImportKind::ClaudeJsonl {
         let spec_by_id: HashMap<String, SessionSpec> = parsed
             .sessions
@@ -1189,10 +1290,10 @@ pub(crate) async fn register_prepared_entities(
             let session =
                 ensure_claude_session(pool, &spec, options.project_id.as_deref(), &mut sessions)
                     .await?;
-            actual_chat_ids.push(session.chat_id.clone());
+            chat_id_map.insert(chat.clone(), session.chat_id.clone());
         }
         let chats = touched_chats.len();
-        return Ok((source_db_id, chats, sessions, actual_chat_ids));
+        return Ok((source_db_id, chats, sessions, chat_id_map));
     }
 
     ensure_source(pool, &source_db_id, kind.source_type(), &options.source_id).await?;
@@ -1215,17 +1316,19 @@ pub(crate) async fn register_prepared_entities(
                 .await
                 .map_err(|error| ImportError::Storage(error.to_string()))?;
         }
-        actual_chat_ids.push(chat_id);
+        chat_id_map.insert(chat_external.clone(), chat_id);
     }
     let chats = touched_chats.len();
-    Ok((source_db_id, chats, sessions, actual_chat_ids))
+    Ok((source_db_id, chats, sessions, chat_id_map))
 }
 
 pub(crate) async fn register_selected_participants(
     pool: &DbPool,
     kind: ImportKind,
     options: &ImportOptions,
+    parsed: &ParsedExport,
     selected: &[ParsedRecord],
+    chat_id_map: &HashMap<String, String>,
 ) -> Result<(), ImportError> {
     let source_db_id = kind.db_source_id(&options.source_id);
     let mut participants: HashMap<String, ParticipantSpec> = HashMap::new();
@@ -1244,8 +1347,41 @@ pub(crate) async fn register_selected_participants(
             }
         }
     }
+    let selected_chats: HashSet<&str> = selected
+        .iter()
+        .map(|record| record.chat_external_id())
+        .collect();
+    let mut links: Vec<(String, String)> = Vec::new();
+    for (chat_external, spec) in &parsed.chat_participants {
+        if !selected_chats.contains(chat_external.as_str()) {
+            continue;
+        }
+        merge_participant(&mut participants, spec);
+        let participant_external = spec.external_id.trim().to_string();
+        if !participant_external.is_empty()
+            && !links.iter().any(|(chat, participant)| {
+                chat == chat_external && participant == &participant_external
+            })
+        {
+            links.push((chat_external.clone(), participant_external));
+        }
+    }
+    let mut participant_ids: HashMap<String, String> = HashMap::new();
     for spec in participants.values() {
-        upsert_participant_spec(pool, &source_db_id, spec).await?;
+        let participant_id = upsert_participant_spec(pool, &source_db_id, spec).await?;
+        if !participant_id.is_empty() {
+            participant_ids.insert(spec.external_id.trim().to_string(), participant_id);
+        }
+    }
+    if kind != ImportKind::ClaudeJsonl {
+        for (chat_external, participant_external) in links {
+            if let (Some(chat_id), Some(participant_id)) = (
+                chat_id_map.get(&chat_external),
+                participant_ids.get(&participant_external),
+            ) {
+                link_chat_participant(pool, chat_id, participant_id).await?;
+            }
+        }
     }
     Ok(())
 }
@@ -1355,6 +1491,8 @@ async fn materialize_message(
             entry.insert("sha256".to_string(), Value::String(stored.sha256));
             entry.insert("mime".to_string(), Value::String(stored.mime));
             entry.insert("size".to_string(), Value::Number(stored.size.into()));
+        } else if let Some(size_hint) = media_spec.size_hint {
+            entry.insert("size".to_string(), Value::Number(size_hint.into()));
         }
         stored_media.push(Value::Object(entry));
     }
@@ -1463,9 +1601,9 @@ pub(crate) async fn prepare_import(
         .filter(|record| filter.matches(record))
         .cloned()
         .collect();
-    let (source_db_id, chats, sessions, _chat_ids) =
+    let (source_db_id, chats, sessions, chat_id_map) =
         register_prepared_entities(pool, kind, options, &parsed, &selected).await?;
-    register_selected_participants(pool, kind, options, &selected).await?;
+    register_selected_participants(pool, kind, options, &parsed, &selected, &chat_id_map).await?;
 
     let mut report = ImportReport {
         kind: kind.as_str().to_string(),

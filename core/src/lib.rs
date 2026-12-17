@@ -64,7 +64,8 @@ pub use db::{DbPool, Dialect};
 pub use hooks::{HookEngine, HookEvent, HookPhase, HookRegistration, InternalHandler, OnError};
 pub use importers::{
     IMPORT_PROVENANCE, ImportError, ImportKind, ImportOptions, ImportReport,
-    ImporterBackfillDriver, import_path, load_configured_importers,
+    ImporterBackfillDriver, import_chat_id, import_participant_id, import_path,
+    load_configured_importers,
 };
 pub use ingest::{HookDispatcher, Ingestor, NoopHookDispatcher, NormalizedEvent};
 pub use repo::{

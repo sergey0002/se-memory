@@ -122,11 +122,7 @@ fn embed_fallback(embeds: &[Value]) -> String {
     lines.join("\n")
 }
 
-fn attachment_specs(
-    message: &Map<String, Value>,
-    channel_ext: &str,
-    base_dir: &Path,
-) -> Vec<MediaSpec> {
+fn attachment_specs(message: &Map<String, Value>, base_dir: &Path) -> Vec<MediaSpec> {
     let mut specs = Vec::new();
     let Some(attachments) = message.get("attachments").and_then(Value::as_array) else {
         return specs;
@@ -219,7 +215,6 @@ fn attachment_specs(
             size_hint,
         });
     }
-    let _ = channel_ext;
     specs
 }
 
@@ -341,7 +336,7 @@ fn parse_channel(
         }
         parsed.mentions = mentions;
 
-        let media = attachment_specs(message, &channel_id, base_dir);
+        let media = attachment_specs(message, base_dir);
         parsed.media = media.clone();
 
         let embeds = message

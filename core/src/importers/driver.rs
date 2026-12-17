@@ -167,8 +167,7 @@ fn batch_events(events: &[PreparedEvent]) -> Vec<NormalizedEvent> {
     events.iter().map(|item| item.event.clone()).collect()
 }
 
-fn filter_for_range(kind: ImportKind, aliases: Vec<String>, range: &BackfillRange) -> ImportFilter {
-    let _ = kind;
+fn filter_for_range(aliases: Vec<String>, range: &BackfillRange) -> ImportFilter {
     ImportFilter {
         from_ts: Some(range.from_ts),
         to_ts: Some(range.to_ts),
@@ -242,7 +241,7 @@ impl ConnectorDriver for ImporterBackfillDriver {
         .await
         .map_err(|error| DriverError::InvalidFixture(error.to_string()))?;
         let options = self.options();
-        let filter = filter_for_range(self.kind, aliases, &range);
+        let filter = filter_for_range(aliases, &range);
         let prepared = prepare_import(&self.pool, self.kind, &options, &filter)
             .await
             .map_err(|error| match error {

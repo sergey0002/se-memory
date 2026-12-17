@@ -39,7 +39,13 @@
   Обычные события с одним `content.url`/`content.file.url` по-прежнему идут
   прежним single-mxc путём (`{event_id}:{role}`). Импортёры (задача 22)
   пишут provenance=`import` и сохраняют полный raw-объект в `events.json`
-  (неизвестные поля не теряются, аудит C8); подробности — [importers.md](importers.md).
+  (неизвестные поля не теряются, аудит C8). Импортные чаты/участники
+  предсоздаются с детерминированными source-scoped PK
+  (`import_chat_id`/`import_participant_id`: `import:chat:{source}:{external}`
+  или SHA-256-вариант при `:`/длине >255), при этом `chats.external_id`/
+  `participants.external_id` хранят внешний id; ingest резолвит их по
+  `(source_id, external_id)`, поэтому одинаковые external id из разных source
+  не смешиваются. Подробности — [importers.md](importers.md).
 
 ## Транзакция и проекции
 

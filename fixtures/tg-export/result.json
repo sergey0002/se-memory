@@ -36,6 +36,18 @@
                 "type": "link",
                 "text": " site",
                 "href": "https://example.com"
+              },
+              {
+                "type": "mention",
+                "text": " @carol"
+              },
+              {
+                "type": "text_mention",
+                "text": " Dan",
+                "user": {
+                  "id": "user4",
+                  "first_name": "Dan"
+                }
               }
             ]
           },
@@ -80,6 +92,13 @@
             "text": "edited message",
             "forwarded_from": "Channel X",
             "edited": "2023-11-15T00:00:00Z"
+          }
+        ],
+        "participants": [
+          {
+            "id": "user9",
+            "name": "Lurker",
+            "username": "lurker"
           }
         ]
       },

@@ -207,7 +207,8 @@ pub(crate) fn parse_export(options: &ImportOptions) -> Result<ParsedExport, Impo
             options.path.display()
         ))
     })?;
-    let files: Vec<PathBuf> = if path.is_file() {
+    let explicit_file = path.is_file();
+    let files: Vec<PathBuf> = if explicit_file {
         if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
             return Err(ImportError::InvalidInput(format!(
                 "claude-jsonl import expects a .jsonl file or directory, got {}",
@@ -218,6 +219,12 @@ pub(crate) fn parse_export(options: &ImportOptions) -> Result<ParsedExport, Impo
     } else if path.is_dir() {
         let mut files = Vec::new();
         collect_jsonl_files(&path, &mut files);
+        if files.is_empty() {
+            return Err(ImportError::InvalidInput(format!(
+                "no .jsonl transcript files found under {}",
+                path.display()
+            )));
+        }
         // Main session files first so a subagent never races ahead of its
         // parent when both are present; the SessionRegistry still creates a
         // parent placeholder if only a subagent file exists.
@@ -330,6 +337,11 @@ pub(crate) fn parse_export(options: &ImportOptions) -> Result<ParsedExport, Impo
                 }
             }
         }
+    }
+    if explicit_file && !export.errors.is_empty() {
+        return Err(ImportError::InvalidInput(
+            export.errors.first().cloned().unwrap_or_default(),
+        ));
     }
     let mut session_list: Vec<SessionSpec> = sessions.into_values().collect();
     session_list.sort_by(|a, b| a.external_session_id.cmp(&b.external_session_id));

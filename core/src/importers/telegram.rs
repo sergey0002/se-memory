@@ -259,7 +259,8 @@ fn sender_for_message(value: &Map<String, Value>) -> Option<ParticipantSpec> {
 fn message_mentions(value: &Map<String, Value>) -> Vec<ParticipantSpec> {
     let mut mentions = Vec::new();
     let mut push_spec = |id: String, name: Option<String>| {
-        if id.trim().is_empty() {
+        let id = id.trim().to_string();
+        if id.is_empty() {
             return;
         }
         let mut spec = ParticipantSpec::new(id);
@@ -271,9 +272,7 @@ fn message_mentions(value: &Map<String, Value>) -> Vec<ParticipantSpec> {
             mentions.push(spec);
         }
     };
-    if let Some(entities) = value.get("text_entities").or_else(|| value.get("entities"))
-        && let Value::Array(items) = entities
-    {
+    let mut process_entities = |items: &[Value]| {
         for item in items {
             let Some(object) = item.as_object() else {
                 continue;
@@ -283,17 +282,28 @@ fn message_mentions(value: &Map<String, Value>) -> Vec<ParticipantSpec> {
                 continue;
             }
             let user = object.get("user");
-            let id = user
-                .and_then(|user| user.get("id"))
-                .and_then(json_id_string)
-                .or_else(|| object.get("user_id").and_then(json_id_string))
-                .or_else(|| {
+            let id = if entity_type == "mention" {
+                object.get("user_id").and_then(json_id_string).or_else(|| {
                     object
                         .get("text")
                         .and_then(Value::as_str)
+                        .map(str::trim)
                         .filter(|text| text.starts_with('@'))
                         .map(str::to_string)
-                });
+                })
+            } else {
+                user.and_then(|user| user.get("id"))
+                    .and_then(json_id_string)
+                    .or_else(|| object.get("user_id").and_then(json_id_string))
+                    .or_else(|| {
+                        object
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|text| !text.is_empty())
+                            .map(str::to_string)
+                    })
+            };
             let name = user
                 .and_then(|user| {
                     user.get("first_name")
@@ -311,6 +321,22 @@ fn message_mentions(value: &Map<String, Value>) -> Vec<ParticipantSpec> {
                 push_spec(id, name);
             }
         }
+    };
+    if let Some(entities) = value.get("text_entities").and_then(Value::as_array) {
+        process_entities(entities);
+    }
+    if let Some(entities) = value.get("entities").and_then(Value::as_array) {
+        process_entities(entities);
+    }
+    // Real Telegram Desktop `text` entity-array stores entity objects inline
+    // (`{"type":"mention",...}`) alongside plain strings.
+    if let Some(parts) = value.get("text").and_then(Value::as_array) {
+        let entity_objects: Vec<Value> = parts
+            .iter()
+            .filter(|part| part.is_object())
+            .cloned()
+            .collect();
+        process_entities(&entity_objects);
     }
     if let Some(mentions_value) = value.get("mentions").and_then(Value::as_array) {
         for item in mentions_value {
@@ -336,6 +362,48 @@ fn message_mentions(value: &Map<String, Value>) -> Vec<ParticipantSpec> {
         }
     }
     mentions
+}
+
+fn parse_local_timestamp_ms(value: &Value) -> Option<i64> {
+    if let Some(ts) = parse_timestamp_ms(Some(value)) {
+        return Some(ts);
+    }
+    if let Value::String(text) = value {
+        let trimmed = text.trim();
+        for format in [
+            "%Y-%m-%dT%H:%M:%S%.f",
+            "%Y-%m-%d %H:%M:%S%.f",
+            "%Y-%m-%dT%H:%M:%S",
+            "%Y-%m-%d %H:%M:%S",
+        ] {
+            if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(trimmed, format) {
+                return Some(naive.and_utc().timestamp_millis());
+            }
+        }
+    }
+    None
+}
+
+fn edited_timestamp_ms(object: &Map<String, Value>) -> Option<i64> {
+    // Telegram Desktop exports `edited_unixtime` (Unix seconds) alongside a
+    // local ISO `edited` string without timezone; prefer the unambiguous
+    // unixtime and fall back to parsing local `edited` / `edit_date`.
+    if let Some(unixtime) = object
+        .get("edited_unixtime")
+        .filter(|value| !value.is_null())
+        && let Some(ts) = parse_timestamp_ms(Some(unixtime))
+    {
+        return Some(ts);
+    }
+    if let Some(edited) = object.get("edited").filter(|value| !value.is_null())
+        && let Some(ts) = parse_local_timestamp_ms(edited)
+    {
+        return Some(ts);
+    }
+    object
+        .get("edit_date")
+        .filter(|value| !value.is_null())
+        .and_then(|value| parse_timestamp_ms(Some(value)))
 }
 
 fn parse_message(
@@ -455,23 +523,22 @@ fn parse_message(
                 }
             }
         }
-        if let Some(edited) = object.get("edited")
-            && !edited.is_null()
-        {
+        let edited_value = object
+            .get("edited")
+            .filter(|value| !value.is_null())
+            .or_else(|| {
+                object
+                    .get("edited_unixtime")
+                    .filter(|value| !value.is_null())
+            })
+            .or_else(|| object.get("edit_date").filter(|value| !value.is_null()))
+            .cloned();
+        if let Some(edited_value) = edited_value {
             parsed
                 .extra_content
-                .insert("import_edited".to_string(), edited.clone());
-            parsed.edited_ts = parse_timestamp_ms(Some(edited));
+                .insert("import_edited".to_string(), edited_value);
         }
-        if parsed.edited_ts.is_none()
-            && let Some(edit_date) = object.get("edit_date")
-            && !edit_date.is_null()
-        {
-            parsed
-                .extra_content
-                .insert("import_edited".to_string(), edit_date.clone());
-            parsed.edited_ts = parse_timestamp_ms(Some(edit_date));
-        }
+        parsed.edited_ts = edited_timestamp_ms(object);
     }
     if !raw.is_null() {
         // keep the raw object untouched (lossless events.json)
@@ -479,6 +546,45 @@ fn parse_message(
         parsed.raw = raw;
     }
     Some(ParsedRecord::Message(parsed))
+}
+
+fn parse_chat_participants(
+    chat: &Map<String, Value>,
+    chat_external_id: &str,
+    export: &mut ParsedExport,
+) {
+    if let Some(participants) = chat.get("participants").and_then(Value::as_array) {
+        for item in participants {
+            match item {
+                Value::String(name) => {
+                    let name = name.trim();
+                    if !name.is_empty() {
+                        export
+                            .chat_participants
+                            .push((chat_external_id.to_string(), ParticipantSpec::new(name)));
+                    }
+                }
+                Value::Object(obj) => {
+                    let id = obj
+                        .get("id")
+                        .or_else(|| obj.get("user_id"))
+                        .and_then(json_id_string)
+                        .or_else(|| obj.get("name").and_then(json_id_string));
+                    if let Some(id) = id {
+                        let mut spec = ParticipantSpec::new(id);
+                        spec.display_name = value_string(obj.get("name"))
+                            .or_else(|| value_string(obj.get("first_name")));
+                        spec.username = value_string(obj.get("username"));
+                        spec.is_bot = obj.get("is_bot").and_then(Value::as_bool).unwrap_or(false);
+                        export
+                            .chat_participants
+                            .push((chat_external_id.to_string(), spec));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 fn parse_chat_object(
@@ -516,30 +622,7 @@ fn parse_chat_object(
         topic: value_string(chat.get("about")),
         metadata: Some(Value::Object(metadata)),
     });
-    if let Some(participants) = chat.get("participants").and_then(Value::as_array) {
-        for item in participants {
-            match item {
-                Value::String(name) => {
-                    export.participants.push(ParticipantSpec::new(name.clone()));
-                }
-                Value::Object(obj) => {
-                    let id = obj
-                        .get("id")
-                        .or_else(|| obj.get("user_id"))
-                        .and_then(json_id_string)
-                        .or_else(|| obj.get("name").and_then(json_id_string));
-                    if let Some(id) = id {
-                        let mut spec = ParticipantSpec::new(id);
-                        spec.display_name = value_string(obj.get("name"))
-                            .or_else(|| value_string(obj.get("first_name")));
-                        spec.username = value_string(obj.get("username"));
-                        export.participants.push(spec);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
+    parse_chat_participants(chat, &chat_external_id, export);
     if let Some(messages) = chat.get("messages").and_then(Value::as_array) {
         for (index, message) in messages.iter().enumerate() {
             if let Some(record) = parse_message(
@@ -654,6 +737,7 @@ fn parse_chat_for_root(
         topic: value_string(chat.get("about")),
         metadata: Some(Value::Object(metadata)),
     });
+    parse_chat_participants(chat, &chat_external_id, export);
     for (index, message) in messages.iter().enumerate() {
         if let Some(record) = parse_message(
             message,
