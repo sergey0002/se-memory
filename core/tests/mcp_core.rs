@@ -1491,6 +1491,7 @@ async fn http_transport_requires_bearer_and_serves_mcp_core_tools() {
             "list_projects",
             "list_sources",
             "search_messages",
+            "session_whoami",
         ]
     );
     for tool in tools_list {

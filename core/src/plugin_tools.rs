@@ -38,6 +38,7 @@ const CORE_TOOL_NAMES: &[&str] = &[
     "get_coverage",
     "list_participants",
     "get_chat_info",
+    "session_whoami",
 ];
 
 #[derive(Debug, Deserialize)]

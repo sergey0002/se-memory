@@ -1,6 +1,6 @@
 # Core schema, repositories, and search (задача 03, M1)
 
-**Обновлено:** 2026-12-17, задачи 03–05 + 16 (проектные привязки/статистика) + 21 (backfill store), ветка `feat/21-backfill`.
+**Обновлено:** 2026-12-17, задачи 03–05 + 16 (проектные привязки/статистика) + 18 (сессионный слой) + 21 (backfill store), ветка `feat/18-sessions`.
 Фактическое состояние реализации; roadmap — `.doc/plan/se-memory/`.
 
 ## Миграции и таблицы
@@ -8,6 +8,7 @@
 Миграции применяются через `db::migrate()` после общей фазы и активной
 backend-фазы, с checksum-контролем в `_sememory_migrations`:
 
+- `core/migrations/common/0003_common_session_memory.sql` — сессионный слой (задача 18, подробно [sessions.md](sessions.md)): 9 таблиц `agent_sessions`, `session_bindings`, `compaction_events`, `session_state`, `session_notes`, `session_checkpoints`, `summary_nodes`, `session_leases`, `core_file_cursors` (`UNIQUE (harness, external_session_id)`/`UNIQUE (chat_id)`/уникальный индекс `idx_session_bindings_token(token_hash)`, FK на `chats`/`projects`/`agent_sessions`), плюс `messages.token_count` (default 0), `messages.salience`, `messages.normalized_body`. Таблица курсоров tailer’а живёт в ядре (аудит A5), без зависимости от `kv`. Как и `cursor`→`job_cursor` в задаче 03, `trigger` из DDL сессий назван `trigger_kind` в `compaction_events`/`session_checkpoints` (`TRIGGER` зарезервирован в MySQL), а `core_file_cursors.offset` — `byte_offset` (`OFFSET` reserved в PostgreSQL).
 - `core/migrations/common/0001_common_core_schema.sql` — 25 таблиц: доменные
   `projects`, `sources`, `chats`, `participants`, `chat_participants`,
   `project_chats`, `project_sources`, `project_participants`, `events`,

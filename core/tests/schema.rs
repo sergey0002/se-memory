@@ -406,10 +406,11 @@ async fn sqlite_schema_repositories_fts_and_fallback() {
     let config = sqlite_config(&dir.join("schema.sqlite"));
     let pool = db::connect_with_env(&config, &|_| None).await.unwrap();
     let applied = db::migrate(&pool, &migration_dir()).await.unwrap();
-    assert_eq!(applied.len(), 3);
+    assert_eq!(applied.len(), 4);
     assert!(applied[0].starts_with("0001_common_"));
     assert!(applied[1].starts_with("0002_common_"));
-    assert!(applied[2].starts_with("00000001_sqlite_"));
+    assert!(applied[2].starts_with("0003_common_"));
+    assert!(applied[3].starts_with("00000001_sqlite_"));
     assert!(
         db::migrate(&pool, &migration_dir())
             .await
@@ -421,12 +422,12 @@ async fn sqlite_schema_repositories_fts_and_fallback() {
         unreachable!()
     };
     let tables: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('projects','sources','chats','participants','chat_participants','project_chats','project_sources','project_participants','events','messages','files','attachments','reactions','mentions','core_transactions','core_plugins','core_plugin_migrations','core_plugin_dependencies','core_ai_tasks','core_ai_active_dedup','core_ai_cache','core_backfill_jobs','core_hook_failures','core_appservices','core_send_txns','core_media_map')",
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('projects','sources','chats','participants','chat_participants','project_chats','project_sources','project_participants','events','messages','files','attachments','reactions','mentions','core_transactions','core_plugins','core_plugin_migrations','core_plugin_dependencies','core_ai_tasks','core_ai_active_dedup','core_ai_cache','core_backfill_jobs','core_hook_failures','core_appservices','core_send_txns','core_media_map','agent_sessions','session_bindings','compaction_events','session_state','session_notes','session_checkpoints','summary_nodes','session_leases','core_file_cursors')",
     )
     .fetch_one(sqlite)
     .await
     .unwrap();
-    assert_eq!(tables, 26);
+    assert_eq!(tables, 35);
     let message_schema: String =
         sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type='table' AND name='messages'")
             .fetch_one(sqlite)

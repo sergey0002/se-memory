@@ -253,7 +253,22 @@ fn mcp_stdio(config_path: &std::path::Path) -> i32 {
             .await
             .map_err(|error| format!("failed to load enabled plugins: {error}"))?;
         let registry = plugin_loader.tool_registry();
-        crate::mcp::ChatSinkMcp::run_stdio_with_registry(Arc::new(pool), registry).await
+        let stdio_session = crate::sessions::StdioSessionEnv::from_process_env();
+        let stdio_session = if stdio_session.is_empty() {
+            None
+        } else {
+            stdio_session
+                .resolve(&pool)
+                .await
+                .map_err(|error| format!("invalid stdio session binding: {error}"))?;
+            Some(stdio_session)
+        };
+        crate::mcp::ChatSinkMcp::run_stdio_with_registry_and_stdio(
+            Arc::new(pool),
+            registry,
+            stdio_session,
+        )
+        .await
     });
     match result {
         Ok(()) => 0,

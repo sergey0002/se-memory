@@ -42,6 +42,7 @@ async-trait = "0.1"
 axum = { version = "0.8", features = ["json"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive"] }
+getrandom = "0.4"
 hex = "0.4"
 # Task 25: optional media module dependencies. `webp` enables both WebP
 # decoding and the pure-Rust lossless encoder from image 0.25.

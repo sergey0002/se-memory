@@ -10,8 +10,9 @@ use rmcp::handler::server::common::reject_cursor;
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListToolsResult,
-    PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, InitializeRequestParams,
+    InitializeResult, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
+    Tool, ToolAnnotations,
 };
 use rmcp::service::{RequestContext, RoleServer, ServiceExt};
 use rmcp::{ServerHandler, tool, tool_router};
@@ -24,11 +25,15 @@ use crate::mcp::tools::{
     ListProjectsParams, ListSourcesParams, SearchMessagesParams, ToolError,
 };
 use crate::plugin_tools::PluginToolRegistry;
+use crate::sessions::{SessionError, SessionRegistry, SessionScope, StdioSessionEnv};
+
+const SESSION_WHOAMI_TOOL: &str = "session_whoami";
 
 #[derive(Clone)]
 pub struct ChatSinkMcp {
     pool: Arc<DbPool>,
     plugin_tools: PluginToolRegistry,
+    stdio_session: Option<StdioSessionEnv>,
 }
 
 impl ChatSinkMcp {
@@ -36,12 +41,31 @@ impl ChatSinkMcp {
         Self {
             pool,
             plugin_tools: PluginToolRegistry::new(),
+            stdio_session: None,
         }
     }
 
     /// Attach the shared tool registry populated by the plugin loader.
     pub fn with_registry(pool: Arc<DbPool>, plugin_tools: PluginToolRegistry) -> Self {
-        Self { pool, plugin_tools }
+        Self {
+            pool,
+            plugin_tools,
+            stdio_session: None,
+        }
+    }
+
+    /// Attach the shared registry and an optional variant-C stdio session
+    /// environment (`CHATSINK_SESSION_ID`/token wrapper).
+    pub fn with_registry_and_stdio(
+        pool: Arc<DbPool>,
+        plugin_tools: PluginToolRegistry,
+        stdio_session: Option<StdioSessionEnv>,
+    ) -> Self {
+        Self {
+            pool,
+            plugin_tools,
+            stdio_session,
+        }
     }
 
     fn render(result: Result<Value, ToolError>) -> Result<String, String> {
@@ -62,7 +86,17 @@ impl ChatSinkMcp {
         pool: Arc<DbPool>,
         plugin_tools: PluginToolRegistry,
     ) -> Result<(), String> {
-        let server = Self::with_registry(pool, plugin_tools);
+        Self::run_stdio_with_registry_and_stdio(pool, plugin_tools, None).await
+    }
+
+    /// Serve stdio with declarative plugin tools and optional variant-C
+    /// launcher session environment (`CHATSINK_SESSION_ID` + binding token).
+    pub async fn run_stdio_with_registry_and_stdio(
+        pool: Arc<DbPool>,
+        plugin_tools: PluginToolRegistry,
+        stdio_session: Option<StdioSessionEnv>,
+    ) -> Result<(), String> {
+        let server = Self::with_registry_and_stdio(pool, plugin_tools, stdio_session);
         let service = server
             .serve(rmcp::transport::stdio())
             .await
@@ -72,6 +106,79 @@ impl ChatSinkMcp {
             .await
             .map_err(|error| format!("MCP stdio server failed: {error}"))?;
         Ok(())
+    }
+
+    /// Resolve the effective session scope from server-side transport state:
+    /// HTTP middleware extension (validated again by binding id) or variant-C
+    /// stdio environment (binding token re-authenticated on each call).
+    /// Tool arguments are never consulted.
+    async fn resolve_scope(
+        &self,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<Option<SessionScope>, SessionError> {
+        if let Some(parts) = context.extensions.get::<axum::http::request::Parts>()
+            && let Some(scope) = parts.extensions.get::<SessionScope>()
+        {
+            let refreshed = SessionRegistry::new(&self.pool)
+                .verify_binding(&scope.binding_id)
+                .await?;
+            if refreshed.session_id != scope.session_id {
+                return Err(SessionError::SessionMismatch);
+            }
+            return Ok(Some(refreshed));
+        }
+        if let Some(stdio) = &self.stdio_session {
+            return stdio.resolve(&self.pool).await;
+        }
+        Ok(None)
+    }
+}
+
+fn session_whoami_tool_definition() -> Tool {
+    let mut schema = serde_json::Map::new();
+    schema.insert("type".into(), Value::String("object".into()));
+    schema.insert(
+        "properties".into(),
+        serde_json::json!({
+            "session_id": {
+                "type": "string",
+                "description": "Ignored hint; the server resolves scope only from the binding token."
+            }
+        }),
+    );
+    Tool::new(
+        SESSION_WHOAMI_TOOL.to_string(),
+        "Return the server-resolved session scope for this MCP binding token; any session_id argument is ignored.".to_string(),
+        Arc::new(schema),
+    )
+    .with_annotations(ToolAnnotations::from_raw(
+        Some(SESSION_WHOAMI_TOOL.to_string()),
+        Some(true),
+        Some(false),
+        Some(true),
+        Some(false),
+    ))
+}
+
+fn session_whoami_json(scope: Option<&SessionScope>) -> Value {
+    match scope {
+        None => serde_json::json!({"bound": false, "scope": null, "binding": null}),
+        Some(scope) => serde_json::json!({
+            "bound": true,
+            "scope": {
+                "session_id": &scope.session_id,
+                "chat_id": &scope.chat_id,
+                "project_id": &scope.project_id,
+                "parent_session_id": &scope.parent_session_id,
+                "harness": &scope.harness,
+                "agent_kind": &scope.agent_kind,
+                "status": &scope.status,
+            },
+            "binding": {
+                "binding_id": &scope.binding_id,
+                "transport": &scope.transport,
+            }
+        }),
     }
 }
 
@@ -296,6 +403,30 @@ fn plugin_tool_definition(tool: &crate::plugin_tools::CompiledPluginTool) -> Too
 }
 
 impl ServerHandler for ChatSinkMcp {
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, rmcp::ErrorData> {
+        match self.resolve_scope(&context).await {
+            Ok(Some(scope)) => {
+                // clientInfo is telemetry only and never affects scope.
+                let _ = SessionRegistry::new(&self.pool)
+                    .record_client_name(&scope.binding_id, Some(&request.client_info.name))
+                    .await;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                return Err(rmcp::ErrorData::internal_error(
+                    format!("session binding unauthorized: {error}"),
+                    None,
+                ));
+            }
+        }
+        context.peer.set_peer_info(request.clone());
+        self.negotiate_initialize(&request)
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(rmcp::model::Implementation::new(
@@ -310,9 +441,15 @@ impl ServerHandler for ChatSinkMcp {
     async fn list_tools(
         &self,
         request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, rmcp::ErrorData> {
         reject_cursor(request.as_ref())?;
+        if let Err(error) = self.resolve_scope(&context).await {
+            return Err(rmcp::ErrorData::internal_error(
+                format!("session binding unauthorized: {error}"),
+                None,
+            ));
+        }
         let mut tools = Self::tool_router().list_all();
         tools.extend(
             self.plugin_tools
@@ -320,6 +457,7 @@ impl ServerHandler for ChatSinkMcp {
                 .iter()
                 .map(|tool| plugin_tool_definition(tool)),
         );
+        tools.push(session_whoami_tool_definition());
         Ok(ListToolsResult::with_all_items(tools))
     }
 
@@ -329,6 +467,24 @@ impl ServerHandler for ChatSinkMcp {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
         let name = request.name.to_string();
+        // Every MCP tool call re-authenticates the binding token (re-checking
+        // revoked_at) and gets its server-resolved scope. Model-supplied
+        // arguments are never consulted for authorization.
+        let scope = match self.resolve_scope(&context).await {
+            Ok(scope) => scope,
+            Err(error) => {
+                return Ok(
+                    CallToolResult::error(vec![ContentBlock::text(error.to_string())]).into(),
+                );
+            }
+        };
+        if name == SESSION_WHOAMI_TOOL {
+            // Arguments (including any model-supplied session_id) are
+            // deliberately ignored: scope comes only from the binding token.
+            let text = serde_json::to_string(&session_whoami_json(scope.as_ref()))
+                .unwrap_or_else(|_| "{\"bound\":false,\"scope\":null}".to_string());
+            return Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into());
+        }
         if !Self::tool_router().has_route(&name) && self.plugin_tools.contains(&name) {
             let arguments = request
                 .arguments
@@ -361,6 +517,9 @@ impl ServerHandler for ChatSinkMcp {
     fn get_tool(&self, name: &str) -> Option<Tool> {
         if let Some(tool) = Self::tool_router().get(name) {
             return Some(tool.clone());
+        }
+        if name == SESSION_WHOAMI_TOOL {
+            return Some(session_whoami_tool_definition());
         }
         self.plugin_tools
             .find(name)
