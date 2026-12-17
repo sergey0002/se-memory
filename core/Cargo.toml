@@ -20,8 +20,8 @@ path = "src/lib.rs"
 # is checked against both.
 #
 # The only real feature flags are the non-SQL modules below.
-# Empty for now: the backing crates (rmcp, redb, ...) are wired by their
-# owning tasks (02+), so this skeleton pulls no optional-module deps.
+# Currently only `media` pulls optional crates (`image`, `kamadak-exif`);
+# other module backends (rmcp, redb, ...) are wired by their owning tasks.
 [features]
 default = ["ai", "mcp"]
 ai = []
@@ -30,7 +30,11 @@ kv = []
 vectorizer = []
 semantic = ["vectorizer"]
 graph = []
-media = []
+# Media module (task 25): thumbnails + content metadata. Optional dependencies
+# are pulled only when this feature is on; the default build and
+# `--no-default-features` contain neither `image` nor exif crates (audit B3,
+# spec §14). ffmpeg is intentionally never pulled (audit B10).
+media = ["dep:image", "dep:kamadak-exif"]
 
 [dependencies]
 async-trait = "0.1"
@@ -38,6 +42,15 @@ axum = { version = "0.8", features = ["json"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
+# Task 25: optional media module dependencies. `webp` enables both WebP
+# decoding and the pure-Rust lossless encoder from image 0.25.
+image = { version = "0.25.10", optional = true, default-features = false, features = [
+    "jpeg",
+    "png",
+    "gif",
+    "webp",
+] }
+kamadak-exif = { version = "0.6.2", optional = true }
 jsonschema = { version = "0.29", default-features = false }
 regex = "1"
 serde = { version = "1", features = ["derive"] }

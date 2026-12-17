@@ -81,13 +81,18 @@
 - Медиаданные в транзакции не загружаются. MXC сохраняется в `events.json` и
   `messages.metadata`; attachment создаётся только при существующем
   `core_media_map`→`files` CAS-объекте. MXC без отображения остаётся
-  metadata-only; download queue отсутствует.
+  metadata-only; download queue отсутствует. Для каждого реально вставленного
+  attachment (`attachments` + join `core_media_map`→`files`) после commit
+  вызывается `HookDispatcher::post_commit_attachments`; `HookEngine` эмитит
+  post-commit хук `attachment.stored` с `{attachment_id, event_id, sha256,
+  disk_path, mime}` — это триггер модуля media (задача 25).
 
 ## Hooks
 
 - `HookDispatcher::{pre_commit(tx: &mut HookTx<'_>, events), post_commit(events)}`
   — публичный async trait; обратная совместимость сохранена, `after_rollback`
-  имеет default no-op implementation. `HookTx` — enum над активным соединением
+  и `post_commit_attachments(attachments)` (задача 25, default no-op) имеют
+  default implementations. `HookTx` — enum над активным соединением
   транзакции (`Sqlite(&mut SqliteConnection)`, `Postgres(&mut PgConnection)`,
   `MySql(&mut MySqlConnection)`) с методами `dialect()` и `execute(sql)`;
   типизированные запросы доступны через match по вариантам.

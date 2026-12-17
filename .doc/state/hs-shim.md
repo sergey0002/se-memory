@@ -57,6 +57,11 @@ homeserver shim и локальный media endpoint:
   контента может восстановить map. Падение процесса или гонка между публикацией
   файла и записью в БД могут оставить orphan CAS-файл — для таких объектов нужен
   будущий GC.
+- Превью и метаданные вложений не генерируются shim’ом: upload создаёт строку
+  `files` с `thumb_path=NULL`, а модуль media (задача 25) после ingest
+  `attachment.stored` пишет превью в `{xx}/{yy}/{sha256}.thumb.webp`
+  относительно `files_dir` и обновляет `files.thumb_path`/`width`/`height`/
+  `mime_type` (см. [media.md](media.md)).
 - Download намеренно не требует Bearer (legacy Matrix media): принимает только
   точный настроенный `server_name` и 64 lowercase hex символа, находит файл по
   `core_media_map`+`files`, проверяет совпадение `files.sha256` с id и

@@ -36,9 +36,16 @@
 по §9.1: для created — event/chat/sender IDs, project IDs, тип/текст сообщения,
 timestamp, reply и исходный JSON; для updated/deleted — target event ID и
 время изменения. `project_ids` подгружаются из `project_chats`, если есть
-подписчик на событие. Остальные перечисленные события могут эмитить их будущие
-владельцы через общий API. `emit_plugin_event` и
-`emit_plugin_event_pre_commit` формируют namespace `plugin.<plugin>.<suffix>`.
+подписчик на событие. Задача 25 добавила фактическую эмиссию
+post-commit `attachment.stored` через `HookDispatcher::post_commit_attachments`:
+ingest собирает только что вставленные `attachments` в TX и после commit
+передаёт в `HookEngine`, который формирует payload §9.1
+`{attachment_id, event_id, sha256, disk_path, mime}` (event_id хука = event_id
+вложения). Повторный ingest того же event_id вложение не вставляет и событие
+не эмитит; ошибки подписчиков post-commit (в т.ч. media) ingest не ломают.
+Остальные перечисленные события могут эмитить их будущие владельцы через общий
+API. `emit_plugin_event` и `emit_plugin_event_pre_commit` формируют namespace
+`plugin.<plugin>.<suffix>`.
 
 `approval.required` принимает payload `{session_id?, action, resource, actor,
 plugin}`. `require_approval` — fail-closed точка эмиссии: ошибка любого

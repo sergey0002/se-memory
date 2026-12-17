@@ -287,6 +287,14 @@ fn serve(config_path: &std::path::Path) -> i32 {
         eprintln!("error: failed to load enabled plugins: {error}");
         return 1;
     }
+    // Task 25: optional media module subscribes to post-commit
+    // `attachment.stored` and derives thumbnails/metadata asynchronously.
+    // Compiled out entirely without `--features media`; runtime config can
+    // still disable it via `modules.media=false`.
+    #[cfg(feature = "media")]
+    if config.modules.media {
+        crate::media::register_media_hook(&hooks, pool.clone(), PathBuf::from(&config.files_dir));
+    }
     let app = crate::sink::matrix_cs::router_with_hooks_and_files_dir(
         Arc::new(pool),
         config.server.server_name.clone(),

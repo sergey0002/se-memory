@@ -16,6 +16,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-targets
+      - run: cargo test --workspace --all-targets --features media
 
   # Matrix across all three SQL backends (audit M9): migrations common +
   # per-backend apply from scratch and the env-gated DB smoke is green on

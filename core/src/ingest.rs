@@ -205,6 +205,12 @@ pub trait HookDispatcher: Send + Sync {
     /// that own an audit pool can persist rollback failures here. Kept
     /// optional to preserve existing HookDispatcher implementations.
     async fn after_rollback(&self, _failure: &HookFailure) {}
+
+    /// Called after a successful commit for each newly stored attachment.
+    /// This is the post-commit `attachment.stored` trigger (spec §9.1) used by
+    /// media processing and other subscribers. Default is a no-op so existing
+    /// dispatchers keep compiling.
+    async fn post_commit_attachments(&self, _attachments: &[StoredAttachment]) {}
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -229,6 +235,18 @@ pub struct IngestReport {
     pub inserted_events: usize,
     /// Number of new message projections created by this call.
     pub projected_messages: usize,
+}
+
+/// Newly inserted attachment plus the CAS metadata needed for the
+/// post-commit `attachment.stored` hook payload (spec §9.1). Collected inside
+/// the ingest transaction and emitted only after a successful commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredAttachment {
+    pub attachment_id: String,
+    pub event_id: String,
+    pub sha256: String,
+    pub disk_path: String,
+    pub mime: String,
 }
 
 pub struct Ingestor<'a, H = NoopHookDispatcher> {
@@ -258,10 +276,10 @@ impl<'a, H: HookDispatcher> Ingestor<'a, H> {
         provenance: &str,
         events: &[NormalizedEvent],
     ) -> Result<IngestReport, IngestError> {
-        let report = match self.pool {
+        let (report, attachments) = match self.pool {
             DbPool::Sqlite(pool) => {
                 let mut tx = pool.begin().await?;
-                let report =
+                let (report, attachments) =
                     write_batch_sqlite(&mut tx, self.pool.dialect(), source_id, provenance, events)
                         .await?;
                 {
@@ -275,11 +293,11 @@ impl<'a, H: HookDispatcher> Ingestor<'a, H> {
                     }
                 }
                 tx.commit().await?;
-                report
+                (report, attachments)
             }
             DbPool::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
-                let report = write_batch_postgres(
+                let (report, attachments) = write_batch_postgres(
                     &mut tx,
                     self.pool.dialect(),
                     source_id,
@@ -298,11 +316,11 @@ impl<'a, H: HookDispatcher> Ingestor<'a, H> {
                     }
                 }
                 tx.commit().await?;
-                report
+                (report, attachments)
             }
             DbPool::MySql(pool) => {
                 let mut tx = pool.begin().await?;
-                let report =
+                let (report, attachments) =
                     write_batch_mysql(&mut tx, self.pool.dialect(), source_id, provenance, events)
                         .await?;
                 {
@@ -316,10 +334,13 @@ impl<'a, H: HookDispatcher> Ingestor<'a, H> {
                     }
                 }
                 tx.commit().await?;
-                report
+                (report, attachments)
             }
         };
         self.hooks.post_commit(events).await;
+        if !attachments.is_empty() {
+            self.hooks.post_commit_attachments(&attachments).await;
+        }
         Ok(report)
     }
 
@@ -348,7 +369,7 @@ impl<'a, H: HookDispatcher> Ingestor<'a, H> {
                     tx.rollback().await?;
                     return Ok(existing);
                 }
-                write_batch_sqlite(
+                let (_, attachments) = write_batch_sqlite(
                     &mut tx,
                     self.pool.dialect(),
                     source_id,
@@ -370,6 +391,9 @@ impl<'a, H: HookDispatcher> Ingestor<'a, H> {
                 }
                 tx.commit().await?;
                 self.hooks.post_commit(std::slice::from_ref(event)).await;
+                if !attachments.is_empty() {
+                    self.hooks.post_commit_attachments(&attachments).await;
+                }
             }
             DbPool::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
@@ -377,7 +401,7 @@ impl<'a, H: HookDispatcher> Ingestor<'a, H> {
                     tx.rollback().await?;
                     return Ok(existing);
                 }
-                write_batch_postgres(
+                let (_, attachments) = write_batch_postgres(
                     &mut tx,
                     self.pool.dialect(),
                     source_id,
@@ -399,6 +423,9 @@ impl<'a, H: HookDispatcher> Ingestor<'a, H> {
                 }
                 tx.commit().await?;
                 self.hooks.post_commit(std::slice::from_ref(event)).await;
+                if !attachments.is_empty() {
+                    self.hooks.post_commit_attachments(&attachments).await;
+                }
             }
             DbPool::MySql(pool) => {
                 let mut tx = pool.begin().await?;
@@ -406,7 +433,7 @@ impl<'a, H: HookDispatcher> Ingestor<'a, H> {
                     tx.rollback().await?;
                     return Ok(existing);
                 }
-                write_batch_mysql(
+                let (_, attachments) = write_batch_mysql(
                     &mut tx,
                     self.pool.dialect(),
                     source_id,
@@ -428,6 +455,9 @@ impl<'a, H: HookDispatcher> Ingestor<'a, H> {
                 }
                 tx.commit().await?;
                 self.hooks.post_commit(std::slice::from_ref(event)).await;
+                if !attachments.is_empty() {
+                    self.hooks.post_commit_attachments(&attachments).await;
+                }
             }
         }
         Ok(event_id.to_owned())
@@ -819,6 +849,7 @@ define_ingest_resolvers!(
 macro_rules! write_batch {
     ($tx:expr, $dialect:expr, $source_id:expr, $provenance:expr, $events:expr, $resolve_chat:path, $resolve_participant:path) => {{
         let mut report = IngestReport::default();
+        let mut stored_attachments: Vec<StoredAttachment> = Vec::new();
         let dialect = $dialect;
         let mut chat_cache: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
@@ -1106,14 +1137,14 @@ macro_rules! write_batch {
                     }
                     if let Some(mxc) = mxc {
                         let map_sql = format!(
-                            "SELECT sha256 FROM core_media_map WHERE mxc = {}",
+                            "SELECT m.sha256, f.disk_path, f.mime_type FROM core_media_map m JOIN files f ON f.sha256 = m.sha256 WHERE m.mxc = {}",
                             dialect.placeholder(1)
                         );
-                        let sha256: Option<String> = sqlx::query_scalar(&map_sql)
+                        let media: Option<(String, String, String)> = sqlx::query_as(&map_sql)
                             .bind(&mxc)
                             .fetch_optional(&mut **$tx)
                             .await?;
-                        if let Some(sha256) = sha256 {
+                        if let Some((sha256, disk_path, mime)) = media {
                             let role = if msg_type == "image" { "image" } else { "file" };
                             let filename = event
                                 .content
@@ -1127,13 +1158,20 @@ macro_rules! write_batch {
                                 conflict_nothing(dialect, "attachment_id")
                             );
                             sqlx::query(&attachment_insert)
-                                .bind(attachment_id)
+                                .bind(&attachment_id)
                                 .bind(&event.event_id)
-                                .bind(sha256)
+                                .bind(&sha256)
                                 .bind(filename)
                                 .bind(role)
                                 .execute(&mut **$tx)
                                 .await?;
+                            stored_attachments.push(StoredAttachment {
+                                attachment_id,
+                                event_id: event.event_id.clone(),
+                                sha256,
+                                disk_path,
+                                mime,
+                            });
                         }
                     }
                 }
@@ -1206,9 +1244,11 @@ macro_rules! write_batch {
                 EventKind::Other => {}
             }
         }
-        report
+        (report, stored_attachments)
     }};
 }
+
+type BatchWriteResult = Result<(IngestReport, Vec<StoredAttachment>), IngestError>;
 
 async fn write_batch_sqlite(
     tx: &mut Transaction<'_, Sqlite>,
@@ -1216,7 +1256,7 @@ async fn write_batch_sqlite(
     source_id: &str,
     provenance: &str,
     events: &[NormalizedEvent],
-) -> Result<IngestReport, IngestError> {
+) -> BatchWriteResult {
     Ok(write_batch!(
         tx,
         dialect,
@@ -1234,7 +1274,7 @@ async fn write_batch_postgres(
     source_id: &str,
     provenance: &str,
     events: &[NormalizedEvent],
-) -> Result<IngestReport, IngestError> {
+) -> BatchWriteResult {
     Ok(write_batch!(
         tx,
         dialect,
@@ -1252,7 +1292,7 @@ async fn write_batch_mysql(
     source_id: &str,
     provenance: &str,
     events: &[NormalizedEvent],
-) -> Result<IngestReport, IngestError> {
+) -> BatchWriteResult {
     Ok(write_batch!(
         tx,
         dialect,
