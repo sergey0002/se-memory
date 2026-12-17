@@ -119,6 +119,11 @@ resolver features); схема должна описывать и структу
   `tools/list`, `disable`/`uninstall` удаляют. `PluginLoader::mcp_tools()`
   возвращает manifest-declarations из registry. Реализация движка/валидации —
   `core/src/plugin_tools.rs`, демо-тул `demo_echo_get_seen` — [mcp.md](mcp.md).
+  Имена tool, совпадающие с core tools, и дубли между плагинами отклоняются
+  при load/validate (`PluginError::DuplicateMcpTool`) и на preflight
+  install/enable/upgrade до DDL/изменения `core_plugins`/хуков; регистрация
+  registry-then-hooks атомарна, конфликт upgrade сохраняет старый tool/хуки/БД,
+  успешный upgrade заменяет tool.
 - Реализованы `install-plugin <path> [--config config.yaml]`,
   `list-plugins`, `enable-plugin <name>`, `disable-plugin <name>` и
   `uninstall-plugin <name> [--purge-data]`; plugin operations используют

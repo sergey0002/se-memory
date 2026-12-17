@@ -231,15 +231,15 @@ impl CompiledPluginTool {
             };
             bound.insert(name.clone(), value);
         }
-        // `limit` is mandatory by construction and always bound as an integer.
-        let limit_value = bound
-            .get("limit")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| ApiError::InvalidParams("tool 'limit' must be an integer".into()))?;
-        bound.insert(
-            "limit".into(),
-            json!(limit_value.clamp(1, MAX_PLUGIN_TOOL_LIMIT)),
-        );
+        // `limit` is mandatory by construction, validated above and always
+        // bound as an integer (requested explicit values are checked against
+        // `min` and clamped to `max`; missing values use the validated default
+        // or fail for a `required` limit).
+        if bound.get("limit").and_then(Value::as_i64).is_none() {
+            return Err(ApiError::InvalidParams(
+                "tool 'limit' must be an integer".into(),
+            ));
+        }
         Ok(bound)
     }
 
@@ -272,8 +272,16 @@ impl CompiledPluginTool {
                     ))
                 })?;
                 if name == "limit" {
+                    let min = spec.min.unwrap_or(1);
+                    if number < min {
+                        return Err(ApiError::InvalidParams(format!(
+                            "parameter 'limit' must be >= {min}"
+                        )));
+                    }
                     let max = spec.max.unwrap_or(MAX_PLUGIN_TOOL_LIMIT);
-                    return Ok(json!(number.clamp(1, max)));
+                    // Above max is a safe ceiling (clamped), below min is an
+                    // invalid explicit request.
+                    return Ok(json!(number.min(max)));
                 }
                 if let Some(min) = spec.min
                     && number < min
@@ -318,6 +326,12 @@ pub fn load_plugin_tools(
     let mut compiled = BTreeMap::new();
     let mut seen = BTreeSet::new();
     for manifest_tool in manifest_tools {
+        if CORE_TOOL_NAMES.contains(&manifest_tool.name.as_str()) {
+            return Err(ApiError::DuplicateTool {
+                plugin: plugin.to_string(),
+                tool: manifest_tool.name.clone(),
+            });
+        }
         if !seen.insert(manifest_tool.name.clone()) {
             return Err(ApiError::InvalidSchema {
                 plugin: plugin.to_string(),
@@ -355,6 +369,7 @@ pub fn plugin_error_from_api(plugin: &str, fallback_schema: &str, error: ApiErro
             schema,
             message,
         },
+        ApiError::DuplicateTool { plugin, tool } => PluginError::DuplicateMcpTool { plugin, tool },
         other => PluginError::InvalidSchema {
             plugin: plugin.to_string(),
             schema: fallback_schema.to_string(),
@@ -432,14 +447,15 @@ fn load_tool(
     for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::MySql] {
         let prepared = TemplateQuery::prepare(&raw.sql, &dummy, dialect, &scope)
             .map_err(|error| invalid(format!("invalid SQL template: {error}")))?;
-        if !prepared.has_limit() || !prepared.limit_is_placeholder() {
+        if !prepared.has_limit() {
             return Err(invalid(
                 "SQL template must end with a bound 'LIMIT :limit' clause".into(),
             ));
         }
-        if !prepared.placeholders().iter().any(|name| name == "limit") {
+        if prepared.limit_placeholder() != Some("limit") {
             return Err(invalid(
-                "SQL template LIMIT must bind the declared :limit parameter".into(),
+                "SQL template LIMIT must bind the named :limit placeholder directly (LIMIT :limit)"
+                    .into(),
             ));
         }
     }
@@ -492,6 +508,7 @@ fn compile_params(
                 "parameter '{name}' has min {min} > max {max}"
             )));
         }
+        let mut effective_min = param.min;
         if name == "limit" {
             if ty != ParamType::Integer {
                 return Err(invalid("parameter 'limit' must have type integer".into()));
@@ -504,12 +521,19 @@ fn compile_params(
                     "parameter 'limit' max must be between 1 and {MAX_PLUGIN_TOOL_LIMIT}"
                 )));
             }
-            if default.is_none() {
-                default = Some(json!(DEFAULT_PLUGIN_TOOL_LIMIT.min(max)));
+            let min = param.min.unwrap_or(1);
+            if min < 1 || min > max {
+                return Err(invalid(format!(
+                    "parameter 'limit' min must be between 1 and max ({max})"
+                )));
+            }
+            effective_min = Some(min);
+            if default.is_none() && !param.required {
+                default = Some(json!(DEFAULT_PLUGIN_TOOL_LIMIT.clamp(min, max)));
             }
         }
         if let Some(default) = &default {
-            validate_default(name, ty, param.min, param.max, default, invalid)?;
+            validate_default(name, ty, effective_min, param.max, default, invalid)?;
         }
         params.insert(
             name.clone(),
@@ -518,7 +542,7 @@ fn compile_params(
                 required: param.required,
                 description: param.description.clone(),
                 default,
-                min: param.min,
+                min: effective_min,
                 max: param.max,
             },
         );
@@ -586,12 +610,13 @@ fn dummy_params(params: &BTreeMap<String, ParamSpec>) -> Value {
             ParamType::Boolean => spec.default.clone().unwrap_or(Value::Bool(true)),
             ParamType::Integer => {
                 if name == "limit" {
-                    let max = spec.max.unwrap_or(DEFAULT_PLUGIN_TOOL_LIMIT);
+                    let min = spec.min.unwrap_or(1);
+                    let max = spec.max.unwrap_or(MAX_PLUGIN_TOOL_LIMIT);
                     let default = match &spec.default {
-                        Some(Value::Number(number)) => number.as_i64().unwrap_or(1),
-                        _ => 1.min(max),
+                        Some(Value::Number(number)) => number.as_i64().unwrap_or(min),
+                        _ => DEFAULT_PLUGIN_TOOL_LIMIT,
                     };
-                    json!(default.clamp(1, max))
+                    json!(default.clamp(min, max))
                 } else {
                     spec.default
                         .clone()
@@ -631,13 +656,10 @@ impl PluginToolRegistry {
         Self::default()
     }
 
-    /// Replace the tool set registered for one plugin. Rejects a tool name
-    /// already owned by another plugin.
-    pub fn register_plugin(
-        &self,
+    fn check_conflicts(
+        entries: &BTreeMap<String, PluginToolEntry>,
         plugin: &str,
-        manifest_tools: Vec<ManifestMcpTool>,
-        tools: BTreeMap<String, Arc<CompiledPluginTool>>,
+        tools: &BTreeMap<String, Arc<CompiledPluginTool>>,
     ) -> Result<(), ApiError> {
         for name in tools.keys() {
             if CORE_TOOL_NAMES.contains(&name.as_str()) {
@@ -647,11 +669,7 @@ impl PluginToolRegistry {
                 });
             }
         }
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (other_plugin, entry) in guard.iter() {
+        for (other_plugin, entry) in entries.iter() {
             if other_plugin == plugin {
                 continue;
             }
@@ -664,6 +682,38 @@ impl PluginToolRegistry {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Read-only preflight check used by the plugin lifecycle before any DB
+    /// DDL or hooks/registry mutation. A plugin's own previous entry is not a
+    /// conflict, so upgrade can replace its tool set.
+    pub fn preflight_plugin(
+        &self,
+        plugin: &str,
+        tools: &BTreeMap<String, Arc<CompiledPluginTool>>,
+    ) -> Result<(), ApiError> {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::check_conflicts(&guard, plugin, tools)
+    }
+
+    /// Replace the tool set registered for one plugin. Rejects a tool name
+    /// already owned by another plugin or one of the core tools. On error the
+    /// previous entry is left untouched.
+    pub fn register_plugin(
+        &self,
+        plugin: &str,
+        manifest_tools: Vec<ManifestMcpTool>,
+        tools: BTreeMap<String, Arc<CompiledPluginTool>>,
+    ) -> Result<(), ApiError> {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::check_conflicts(&guard, plugin, &tools)?;
         guard.insert(
             plugin.to_string(),
             PluginToolEntry {

@@ -614,6 +614,11 @@ pub async fn get_thread(pool: &DbPool, params: GetThreadParams) -> Result<Value,
         let Some(parent) = store::get_message(pool, &id).await? else {
             break;
         };
+        if let Some(project_id) = params.project_id.as_deref()
+            && !store::chat_in_project(pool, &parent.chat_id, project_id).await?
+        {
+            break;
+        }
         parent_id = parent.reply_to_event_id.clone();
         if !parent.is_deleted {
             chain.push(parent);
@@ -624,16 +629,22 @@ pub async fn get_thread(pool: &DbPool, params: GetThreadParams) -> Result<Value,
         .last()
         .map(|message| message.event_id.clone())
         .unwrap_or_else(|| anchor.event_id.clone());
-    let root_id = anchor
+    let mut root_id = anchor
         .thread_root_id
         .clone()
         .unwrap_or_else(|| chain_top.clone());
     if root_id != chain_top
         && let Some(root) = store::get_message(pool, &root_id).await?
-        && !root.is_deleted
-        && seen_ids.insert(root.event_id.clone())
     {
-        chain.push(root);
+        let in_project = match params.project_id.as_deref() {
+            Some(project_id) => store::chat_in_project(pool, &root.chat_id, project_id).await?,
+            None => true,
+        };
+        if !in_project {
+            root_id = chain_top.clone();
+        } else if !root.is_deleted && seen_ids.insert(root.event_id.clone()) {
+            chain.push(root);
+        }
     }
 
     // Collect thread messages and reply descendants breadth-first.

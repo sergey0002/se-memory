@@ -187,6 +187,27 @@ async fn insert_deleted_message(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn insert_linked_message(
+    repo: &Repository<'_>,
+    event_id: &str,
+    chat_id: &str,
+    sender: &str,
+    ts: i64,
+    text: &str,
+    reply_to: Option<&str>,
+    thread_root: Option<&str>,
+) {
+    let (event, mut message) = message(event_id, chat_id, sender, ts, text, false);
+    message.reply_to_event_id = reply_to.map(ToString::to_string);
+    message.thread_root_id = thread_root.map(ToString::to_string);
+    assert!(
+        repo.insert_event_and_message(&event, &message)
+            .await
+            .unwrap()
+    );
+}
+
 async fn make_fixture(label: &str) -> Fixture {
     let dir = temp_dir(label);
     let pool = fresh_pool(&dir).await;
@@ -280,6 +301,17 @@ async fn make_fixture(label: &str) -> Fixture {
         .assign_chat(PROJ2, CHAT_OTHER, "primary", Some(&hooks))
         .await
         .unwrap();
+
+    pool.execute(&format!(
+        "INSERT INTO core_backfill_jobs \
+         (job_id, source_id, chat_id, from_ts, to_ts, job_cursor, status, stats, created_at, updated_at) VALUES \
+         ('job-p1-tg', '{SRC_TG}', '{CHAT_TG}', NULL, NULL, NULL, 'done', NULL, '{NOW}', '{NOW}'), \
+         ('job-p1-import-source', '{SRC_IMPORT}', NULL, NULL, NULL, NULL, 'running', NULL, '{NOW}', '{NOW}'), \
+         ('job-p2-other', '{SRC_TG}', '{CHAT_OTHER}', NULL, NULL, NULL, 'queued', NULL, '{NOW}', '{NOW}'), \
+         ('job-p2-tg-source', '{SRC_TG}', NULL, NULL, NULL, NULL, 'paused', NULL, '{NOW}', '{NOW}')"
+    ))
+    .await
+    .unwrap();
 
     Fixture { pool, dir, hooks }
 }
@@ -737,6 +769,44 @@ async fn project_filter_builds_unified_feed_and_applies_to_all_core_tools() {
         .map(|chat| chat["id"].as_str().unwrap())
         .collect();
     assert_eq!(coverage_chats, vec![CHAT_IMPORT, CHAT_TG]);
+    let coverage_jobs: Vec<_> = coverage["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|job| job["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        coverage_jobs,
+        vec!["job-p1-import-source", "job-p1-tg", "job-p2-tg-source"]
+    );
+    assert_eq!(coverage["status"]["running"], 1);
+    assert_eq!(coverage["status"]["done"], 1);
+
+    let coverage_p2 = tools::get_coverage(
+        pool,
+        GetCoverageParams {
+            project_id: Some(PROJ2.into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let coverage_p2_jobs: Vec<_> = coverage_p2["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|job| job["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(coverage_p2_jobs, vec!["job-p2-other", "job-p2-tg-source"]);
+    assert_eq!(coverage_p2["status"]["queued"], 1);
+    assert_eq!(coverage_p2["status"]["running"], 0);
+    assert!(
+        !coverage_p2["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|job| job["id"] == "job-p1-import-source")
+    );
 
     fixture.finish().await;
 }
@@ -862,6 +932,53 @@ async fn project_stats_match_manual_sql_with_chars_deleted_and_date_filters() {
     assert_eq!(ranged_chats[0]["id"], CHAT_IMPORT);
     assert_eq!(ranged_chats[1]["id"], CHAT_TG);
 
+    // Inclusive exact boundaries: from == to selects only that timestamp.
+    let at_lower = tools::get_project_stats(
+        pool,
+        GetProjectStatsParams {
+            project_id: PROJ1.into(),
+            from: Some(1000),
+            to: Some(1000),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(at_lower["totals"]["messages"], 1);
+    assert_eq!(at_lower["totals"]["chars"], 6);
+    assert_eq!(at_lower["totals"]["first_ts"], 1000);
+    assert_eq!(at_lower["totals"]["last_ts"], 1000);
+    let at_upper = tools::get_project_stats(
+        pool,
+        GetProjectStatsParams {
+            project_id: PROJ1.into(),
+            from: Some(3500),
+            to: Some(3500),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(at_upper["totals"]["messages"], 1);
+    assert_eq!(at_upper["totals"]["chars"], 4);
+    assert_eq!(at_upper["totals"]["first_ts"], 3500);
+    assert_eq!(at_upper["totals"]["last_ts"], 3500);
+    // Empty range (from > to) yields zero totals/NULL bounds and empty arrays.
+    let inverted = tools::get_project_stats(
+        pool,
+        GetProjectStatsParams {
+            project_id: PROJ1.into(),
+            from: Some(3000),
+            to: Some(1000),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(inverted["totals"]["messages"], 0);
+    assert_eq!(inverted["totals"]["chars"], 0);
+    assert!(inverted["totals"]["first_ts"].is_null());
+    assert!(inverted["totals"]["last_ts"].is_null());
+    assert!(inverted["participants"].as_array().unwrap().is_empty());
+    assert!(inverted["top_chats"].as_array().unwrap().is_empty());
+
     // Project 2 stats only contain its own chat.
     let p2 = tools::get_project_stats(
         pool,
@@ -921,6 +1038,131 @@ async fn project_stats_match_manual_sql_with_chars_deleted_and_date_filters() {
     assert_eq!(p1_after["totals"]["messages"], 5);
     assert_eq!(p2_after["totals"]["messages"], 4);
     assert_eq!(project_id_for_messages(pool, CHAT_TG, "").await, 0);
+
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn project_stats_top_chats_caps_at_ten_by_activity() {
+    let fixture = make_fixture("topchats").await;
+    let pool = &fixture.pool;
+    let repo = Repository::new(pool);
+    let project = "proj-top";
+    pool.execute(&format!(
+        "INSERT INTO projects (project_id, name, status, metadata, created_at, updated_at) VALUES ('{project}', 'Top chats', 'active', NULL, '{NOW}', '{NOW}')"
+    ))
+    .await
+    .unwrap();
+    let projects = ProjectRepository::new(pool);
+    for index in 0..12 {
+        let chat_id = format!("topchat-{index:02}");
+        repo.upsert_chat(&chat(
+            &chat_id,
+            SRC_TG,
+            "group",
+            &format!("Top chat {index}"),
+            1000 + index as i64,
+        ))
+        .await
+        .unwrap();
+        projects
+            .assign_chat(project, &chat_id, "primary", Some(&fixture.hooks))
+            .await
+            .unwrap();
+        insert_message(
+            &repo,
+            &format!("top-event-{index:02}"),
+            &chat_id,
+            ALICE,
+            1000 + index as i64,
+            "x",
+        )
+        .await;
+    }
+    // One extra message makes topchat-00 the clear leader.
+    insert_message(&repo, "top-event-extra", "topchat-00", ALICE, 2000, "y").await;
+
+    let stats = tools::get_project_stats(
+        pool,
+        GetProjectStatsParams {
+            project_id: project.into(),
+            from: None,
+            to: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(stats["totals"]["messages"], 13);
+    let top_chats = stats["top_chats"].as_array().unwrap();
+    assert_eq!(top_chats.len(), 10);
+    assert_eq!(top_chats[0]["id"], "topchat-00");
+    assert_eq!(top_chats[0]["messages"], 2);
+    assert_eq!(top_chats[1]["id"], "topchat-01");
+    assert_eq!(top_chats[1]["messages"], 1);
+    assert_eq!(top_chats[9]["id"], "topchat-09");
+    assert!(!top_chats.iter().any(|chat| chat["id"] == "topchat-10"));
+    assert!(!top_chats.iter().any(|chat| chat["id"] == "topchat-11"));
+
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn thread_project_filter_discards_cross_chat_references() {
+    let fixture = make_fixture("thread-project").await;
+    let pool = &fixture.pool;
+    let repo = Repository::new(pool);
+    // other1 lives in CHAT_OTHER (project 2); both links from project-1 chat
+    // messages point outside project 1.
+    insert_linked_message(
+        &repo,
+        "cross-parent",
+        CHAT_TG,
+        ALICE,
+        5000,
+        "cross parent",
+        Some("other1"),
+        None,
+    )
+    .await;
+    insert_linked_message(
+        &repo,
+        "cross-root",
+        CHAT_TG,
+        ALICE,
+        5100,
+        "cross root",
+        None,
+        Some("other1"),
+    )
+    .await;
+
+    let parent_thread = tools::get_thread(
+        pool,
+        GetThreadParams {
+            event_id: "cross-parent".into(),
+            project_id: Some(PROJ1.into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(message_ids(&parent_thread), vec!["cross-parent"]);
+    assert_eq!(parent_thread["root"], "cross-parent");
+    assert!(!message_ids(&parent_thread).iter().any(|id| id == "other1"));
+
+    let root_thread = tools::get_thread(
+        pool,
+        GetThreadParams {
+            event_id: "cross-root".into(),
+            project_id: Some(PROJ1.into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(message_ids(&root_thread), vec!["cross-root"]);
+    assert_ne!(root_thread["root"], "other1");
+    assert!(!message_ids(&root_thread).iter().any(|id| id == "other1"));
 
     fixture.finish().await;
 }

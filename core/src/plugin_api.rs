@@ -1477,7 +1477,7 @@ pub struct TemplateQuery {
     dialect: Dialect,
     placeholders: Vec<String>,
     has_limit: bool,
-    limit_is_placeholder: bool,
+    limit_placeholder: Option<String>,
 }
 
 impl TemplateQuery {
@@ -1517,7 +1517,7 @@ impl TemplateQuery {
             dialect,
             placeholders,
             has_limit: validated.has_limit,
-            limit_is_placeholder: validated.limit_is_placeholder,
+            limit_placeholder: validated.limit_placeholder,
         })
     }
 
@@ -1544,9 +1544,12 @@ impl TemplateQuery {
         self.has_limit
     }
 
-    /// Whether the outer `LIMIT` clause is a bound parameter placeholder.
-    pub fn limit_is_placeholder(&self) -> bool {
-        self.limit_is_placeholder
+    /// Name of the named parameter bound directly as the outer `LIMIT`
+    /// expression (`LIMIT :limit` returns `Some("limit")`). Literal limits,
+    /// other placeholders and expressions such as `:limit + :other` return
+    /// `None`.
+    pub fn limit_placeholder(&self) -> Option<&str> {
+        self.limit_placeholder.as_deref()
     }
 
     pub fn dialect(&self) -> Dialect {
@@ -1851,7 +1854,7 @@ fn validate_select_template(
 
 struct ValidatedTemplate {
     has_limit: bool,
-    limit_is_placeholder: bool,
+    limit_placeholder: Option<String>,
 }
 
 fn validate_select_template_with_sql(
@@ -1928,12 +1931,12 @@ fn validate_select_template_with_sql(
         ));
     };
     let has_limit = query.limit.is_some();
-    let limit_is_placeholder = matches!(
-        &query.limit,
-        Some(sqlparser::ast::Expr::Value(
-            sqlparser::ast::Value::Placeholder(_)
-        ))
-    );
+    let limit_placeholder = match &query.limit {
+        Some(sqlparser::ast::Expr::Value(sqlparser::ast::Value::Placeholder(name))) => {
+            Some(name.strip_prefix(':').unwrap_or(name).to_string())
+        }
+        _ => None,
+    };
     let mut tables = Vec::new();
     let mut select_count = 0;
     let mut ctes = Vec::new();
@@ -1945,7 +1948,7 @@ fn validate_select_template_with_sql(
     }
     Ok(ValidatedTemplate {
         has_limit,
-        limit_is_placeholder,
+        limit_placeholder,
     })
 }
 

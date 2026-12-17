@@ -56,7 +56,7 @@
 | `get_messages` | `chat_id?`, `project_id?`, `from_ts?`/`from`, `to_ts?`/`to`, `sender_id?`, `cursor?`, `limit?` ≤ 100 (дефолт 100), `fields?` | `{messages:[...], next_cursor?}`; порядок `origin_server_ts ASC, event_id ASC`, курсор `ts:event_id`; `fields` — массив или строка через запятую, дефолт `id,chat,ts,sender,text,reply_to,attachments`, дополнительно `thread,type,edited,provenance,project`; вложения — только `{id, sha256, filename, role, mime, size}`. |
 | `search_messages` | `query`, `project_id?`, `chat_id?`, `from?`/`from_ts`, `to?`/`to_ts`, `limit?` ≤ 50 (дефолт 50) | `{hits:[{id, chat, ts, snippet, score}], fallback}`; `snippet` ±120 символов вокруг совпадения строится приложением (`repo::snippet`) из `text_body`; `fallback=true` при LIKE-fallback (FTS ошибка/пустой результат); порядок — backend score. |
 | `get_context` | `event_id`, `project_id?`, `before?` ≤ 50 (дефолт 10), `after?` ≤ 50 (дефолт 10) | `{messages:[...]}` — окно того же `chat_id` по `(origin_server_ts, event_id)` включая anchor, хронологически; удалённый/отсутствующий anchor или anchor не в проекте → tool error. |
-| `get_thread` | `event_id`, `project_id?`, `limit?` ≤ 100 (дефолт 100) | `{root, messages:[...]}`; цепочка `reply_to_event_id` до корня + сообщения `thread_root_id`/reply-потомки BFS, сортировка по `(ts,id)`, удалённые исключены, `limit` ограничивает выдачу; anchor не в проекте → tool error. |
+| `get_thread` | `event_id`, `project_id?`, `limit?` ≤ 100 (дефолт 100) | `{root, messages:[...]}`; цепочка `reply_to_event_id` до корня + сообщения `thread_root_id`/reply-потомки BFS, сортировка по `(ts,id)`, удалённые исключены, `limit` ограничивает выдачу; anchor не в проекте → tool error; при `project_id` сообщения-предки/корень из чата вне проекта отбрасываются (кросс-чатовые ссылки не протекают, root откатывается к вершине цепочки). |
 | `get_project_stats` | `project_id`, `from?`/`from_ts`, `to?`/`to_ts` | `{project_id, totals:{messages, chars, first_ts, last_ts}, participants:[{id, name, username, messages, chars, first_ts, last_ts}], top_chats:[{id, source, title, messages, chars, first_ts, last_ts}]}`; SQL §13.2, только не удалённые, даты включительно, `chars` в символах (`length(text)` SQLite/PG, `CHAR_LENGTH` MySQL), `participants` по `messages DESC, participant_id`, `top_chats` — топ-10 по `messages DESC, chat_id`; multi-project чат учитывается в каждом связанном проекте; пустой проект → нули/пустые массивы. |
 | `get_coverage` | `source_id?`, `chat_id?`, `project_id?` | `{status:{queued, running, done, failed, paused}, chats:[{id, source, cursor, last_ts}], jobs:[{id, source, chat, status, from_ts, to_ts, cursor, stats, created_at, updated_at}], gaps:[]}`; `status` — счётчики `core_backfill_jobs`; с `project_id` чаты фильтруются через `project_chats`, джобы — по чату проекта или source в `project_sources` (для job без chat); `gaps` пока `[]` (задача 21). |
 | `list_participants` | `chat_id`, `project_id?`, `limit?` ≤ 100 (дефолт 100) | JSON-массив `{id, name, username, bot, role}` из `chat_participants JOIN participants`, порядок `participant_id`; при `project_id` чат должен быть в проекте (иначе `[]`). |
@@ -114,10 +114,13 @@
   ```
   `params` — типы `string|integer|boolean`, `required`, `description`,
   `default`, `min`/`max`; `limit` обязателен (integer с `max` 1..=1000,
-  дефолт `min(20, max)` если не задан), значения выше max клампятся, `< 1`
-  → 1. Другие integer проверяются по `min`/`max`; неизвестные аргументы —
-  ошибка. `response` компилируется `jsonschema` и валидируется на каждом
-  ответе.
+  `min` по умолчанию 1, `min ≤ max`), отсутствующий лимит получает
+  `default` или `clamp(20, min, max)`, а для `required: true` без `default`
+  отсутствие — ошибка; явный `limit < min` — ошибка валидации, явный
+  `limit > max` — кламп к `max` (безопасный потолок), `<1` при min=1 —
+  ошибка; `inputSchema` отражает `minimum`/`maximum`/`default`/`required`.
+  Другие integer проверяются по `min`/`max`; неизвестные аргументы — ошибка.
+  `response` компилируется `jsonschema` и валидируется на каждом ответе.
 - Валидация при загрузке схемы (`load_plugin_tools`/`validate_plugin_tools`
   вызываются из `plugins.rs::validate_plugin_files` на load/install/upgrade/
   enable/load_enabled, до DDL): YAML с `deny_unknown_fields`, имя совпадает с
@@ -125,22 +128,36 @@
   значений, SQL проверяется `TemplateQuery::prepare` для всех трёх диалектов
   (named `:placeholders`, один SELECT/WITH, whitelist `manifest.tables`,
   без positional `?`/`$N`, без модифицирующих стейтментов/`;`), требуется
-  bound `LIMIT :limit` (`has_limit()` + `limit_is_placeholder()` +
-  `placeholders()` содержит `limit`); ошибки → `PluginError::InvalidSchema`.
+  внешний `LIMIT`, и AST `query.limit` должен быть именно named-placeholder
+  `:limit`: `limit_placeholder() == Some("limit")`; `LIMIT :other`,
+  `LIMIT :limit + :other`, литерал и иные выражения отклоняются. Имена,
+  совпадающие с core tools (`CORE_TOOL_NAMES`), отклоняются при
+  load/validate через `PluginError::DuplicateMcpTool`; ошибки схемы →
+  `PluginError::InvalidSchema`.
 - Исполнение — только шаблонный движок задачи 10: `QueryScope::for_plugin`
   с `manifest.tables` (без project scope core-отношения недоступны),
   `TemplateQuery::prepare/execute`; значения только bind-параметрами, один
   SELECT; свой SQL-синтаксис не вводился. Движок расширен минимально:
-  `TemplateQuery::{placeholders, has_limit, limit_is_placeholder}`,
-  `ApiError::{ResponseSchema, DuplicateTool}`.
+  `TemplateQuery::{placeholders, has_limit, limit_placeholder}`,
+  `ApiError::{ResponseSchema, DuplicateTool}`; `ValidatedTemplate` извлекает
+  имя placeholder'а прямо из AST `query.limit` (исходный шаблон парсится
+  sqlparser), поэтому `:other` в LIMIT не обходится наличием `:limit` в
+  SELECT/WHERE.
 - `PluginToolRegistry` (`Arc<RwLock<...>>`) общий у `PluginLoader`
   (`with_tool_registry`/`tool_registry()`, `PluginLoader::mcp_tools()` теперь
   возвращает manifest-declarations из него) и MCP-сервера: `install`/
   `enable`/`load_enabled`/`upgrade` регистрируют tool, `disable`/`uninstall`
   удаляют; изменения видны в `tools/list`/`tools/call` без перезапуска.
-  Дубликат имени tool у другого плагина или одно из имён core tools отклоняется; tool только read-only
-  (`read_only_hint=true`), имена в `tools/list` + `tools/call`; ответ —
-  JSON-массив строк шаблона.
+  `PluginLoader` делает preflight (`prepare_registration`) до любых побочных
+  эффектов install/enable/upgrade: загрузка/проверка tool, `preflight_plugin`
+  в registry (дубликат между плагинами или имя core tool),
+  построение/проверка hook-хендлеров; конфликт → `PluginError::DuplicateMcpTool`
+  до DDL/`enabled=true`/миграций upgrade, старые БД/хуки/registry не
+  меняются. `apply_registration` обновляет registry первым (ошибка не меняет
+  старую запись) и затем непадающими операциями заменяет хуки; свой старый
+  tool того же плагина при upgrade не конфликт и заменяется, успешный upgrade
+  сохраняет новый tool/хуки. Tool только read-only (`read_only_hint=true`),
+  имена в `tools/list` + `tools/call`; ответ — JSON-массив строк шаблона.
 - Демо-тул: `plugins/demo_echo/manifest.yaml` дополнен `mcp_tools:
   demo_echo_get_seen` (`mcp/demo_echo_get_seen.yaml`), читает только
   `demo_echo_seen_messages` (`chat_id?`, `limit ≤ 100`). Каталог остаётся
@@ -167,35 +184,44 @@
   проектов/3 чатов, все 11 core tools (список/HTTP проверяют состав),
   фильтры/курсоры/`fields`/вложения/секреты/русский FTS/±120 сниппет/LIKE
   fallback/окно/тред/coverage/клампы лимитов/HTTP 401/200/ошибки аргументов.
-- `core/tests/mcp_projects.rs` (SQLite, 4 теста): единая лента TG+импорт по
+- `core/tests/mcp_projects.rs` (SQLite, 6 тестов): единая лента TG+импорт по
   `project_id` и пустой фильтр другого проекта; все core-фильтры project
   (`list_sources/list_chats/get_messages/search_messages` + legacy
   `SearchProvider`, `get_context/get_thread/list_participants/get_chat_info/
-  get_coverage`); пересчёт single→multi→single→none через
-  `ProjectRepository`, событие `project.assigned` (в т.ч. прямой SQL + hook TX),
-  source/participant bindings; `get_project_stats` против ручного SQL:
-  `chars` в символах на кириллице, deleted/date-фильтры, топ-чаты,
-  multi-project-семантика, пустой проект; бюджет ответа
-  `get_context`/`get_messages` ≤ 16 КиБ на фикстуре с limit 5/окном 11.
-- `core/tests/mcp_plugin_tools.rs` (2 теста): `demo_echo_get_seen` в
+  get_coverage`, включая jobs и `project_sources`-fallback для chatless job);
+  пересчёт single→multi→single→none через `ProjectRepository`, событие
+  `project.assigned` (в т.ч. прямой SQL + hook TX), source/participant
+  bindings; `get_project_stats` против ручного SQL: `chars` в символах на
+  кириллице, deleted/date-фильтры, точные границы `from`/`to` и `from > to`,
+  топ-чаты (вкл. cap 10 при 12 чатах), multi-project-семантика, пустой
+  проект; `get_thread` с project-фильтром отбрасывает кросс-чатовые
+  reply/root-ссылки вне проекта; бюджет ответа `get_context`/`get_messages`
+  ≤ 16 КиБ на фикстуре с limit 5/окном 11.
+- `core/tests/mcp_plugin_tools.rs` (7 тестов): `demo_echo_get_seen` в
   `tools/list` (read-only hints, description, inputSchema limit max), вызов
   через `tools/call` (2 строки, limit 1, кламп 999), ошибка неверных
   аргументов, исчезновение после `disable`, возврат после `enable`,
   исчезновение после `uninstall`; отказ при загрузке схемы для
-  `${id}`-интерполяции, отсутствующего/литерального `LIMIT`, чужой таблицы и
-  positional `?`.
+  `${id}`-интерполяции, `LIMIT :other`/`LIMIT :limit + :other`/литерала,
+  отсутствующего/слишком большого `limit.max`, не-integer limit, чужой
+  таблицы и positional `?`; семантика `limit` (`min`/`max`/`default`/
+  `required`, ошибка ниже min, кламп выше max); отказ имени core tool
+  (`get_messages`) при load/validate; дубликат tool между плагинами на
+  install/enable без DDL/`enabled`/хуков/registry-изменений; конфликт
+  upgrade сохраняет старую версию/миграции/хуки/старый tool, успешный
+  upgrade заменяет tool и применяет миграцию.
 - `tests/cli.rs` (12 тестов): реальный бинарь `se-memory mcp` по stdio
   отвечает `initialize`/`tools/list` (11 core tools)/`tools/call`, выходит 0
   по EOF; `serve` smoke с bearer.
 - `core/tests/plugins_lifecycle.rs` (24) и `core/tests/demo_plugin.rs` (6)
   проходят; fixture mcp-tool обновлён под обязательный YAML-формат.
-- Проверено после задачи 16: `cargo test --offline --locked --test mcp_projects
-  --test mcp_plugin_tools` — 6/6; `--test mcp_core --test plugins_lifecycle
-  --test demo_plugin` — 37/37; `--test cli` — 12/12;
+- Проверено после доработок ревью: `cargo test --offline --locked --test
+  mcp_projects --test mcp_plugin_tools` — 13/13; `--test mcp_core --test
+  plugins_lifecycle --test demo_plugin` — 37/37; `--test cli` — 12/12;
   `cargo fmt --all -- --check`; `cargo clippy --offline --locked --all-targets
-  -- -D warnings`; `cargo check --offline --locked --no-default-features`;
-  те же 6 тестов `mcp_projects`/`mcp_plugin_tools` повторно пройдены с
-  `--features media`.
+  -- -D warnings`; `cargo check --offline --locked --no-default-features`.
+  Ранее также прогонялись `--features media` для пары mcp_projects/
+  mcp_plugin_tools (после доработок ревью media-прогон не повторялся).
   Живые PostgreSQL/MySQL ветки новых SQL-функций (`get_project_stats`,
   пересчёт, project-фильтры) автоматическими тестами не покрывались — только
   SQLite; полноценный workspace-прогон/coverage в рамках задачи не запускался.

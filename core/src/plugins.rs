@@ -108,6 +108,8 @@ pub enum PluginError {
         schema: String,
         message: String,
     },
+    #[error("plugin '{plugin}' MCP tool '{tool}' conflicts with an existing plugin or core tool")]
+    DuplicateMcpTool { plugin: String, tool: String },
     #[error(
         "plugin '{plugin}' has invalid upgrade migration filename '{filename}' (expected NNN.sql)"
     )]
@@ -922,6 +924,19 @@ struct BuiltinHook {
     handler: BuiltinHandler,
 }
 
+enum PreparedHooks {
+    Builtin(Vec<(HookRegistration, Arc<dyn InternalHandler>)>),
+    Declarative(Vec<PreprocessorBinding>),
+    None,
+}
+
+struct PreparedRegistration {
+    plugin_name: String,
+    manifest_tools: Vec<ManifestMcpTool>,
+    compiled_tools: BTreeMap<String, Arc<crate::plugin_tools::CompiledPluginTool>>,
+    hooks: PreparedHooks,
+}
+
 /// Registration list is the executable-code boundary for builtin plugins.
 #[derive(Clone)]
 pub struct PluginLoader {
@@ -1037,6 +1052,9 @@ impl PluginLoader {
         if self.plugin_info(&manifest.name).await?.is_some() {
             return Err(PluginError::AlreadyInstalled(manifest.name.clone()));
         }
+        // Preflight tool names/hook handlers before DDL: a duplicate tool or
+        // bad handler must not leave the plugin installed or a table created.
+        let prepared = self.prepare_registration(descriptor)?;
         let install = read_optional(&descriptor.root.join("migrations/install.sql"))?;
         if let Some(sql) = &install {
             validate_migration_sql(&manifest.name, &manifest.tables, "install.sql", sql)?;
@@ -1120,7 +1138,15 @@ impl PluginLoader {
             schema_version,
             enabled: true,
         };
-        self.register_descriptor(descriptor)?;
+        if let Err(error) = self.apply_registration(prepared) {
+            // Compensate metadata if registration fails after commit (e.g. a
+            // concurrent tool-name race); hooks/registry were not mutated by
+            // apply_registration on a registry conflict.
+            let _ = self
+                .uninstall_transactional(&manifest.name, None, false, &[])
+                .await;
+            return Err(error);
+        }
         tracing::info!(plugin = %manifest.name, version = %manifest.version, "plugin installed");
         Ok(info)
     }
@@ -1146,6 +1172,9 @@ impl PluginLoader {
             .plugin_info(&manifest.name)
             .await?
             .ok_or_else(|| PluginError::NotInstalled(manifest.name.clone()))?;
+        // Preflight conflicts (including a new tool name colliding with
+        // another plugin) before applying upgrades or updating metadata.
+        let prepared = self.prepare_registration(descriptor)?;
         let files = load_upgrade_files(descriptor)?;
         let applied = self.plugin_migration_checksums(&manifest.name).await?;
         for (version, checksum) in &applied {
@@ -1208,9 +1237,12 @@ impl PluginLoader {
             .await?;
         info.version = manifest.version.to_string();
         if info.enabled {
-            self.register_descriptor(descriptor)?;
-        } else if let Some(hooks) = &self.hooks {
-            hooks.unregister_plugin(&manifest.name);
+            self.apply_registration(prepared)?;
+        } else {
+            if let Some(hooks) = &self.hooks {
+                hooks.unregister_plugin(&manifest.name);
+            }
+            self.tool_registry.remove_plugin(&manifest.name);
         }
         Ok(info)
     }
@@ -1251,12 +1283,23 @@ impl PluginLoader {
                 ));
             }
         }
+        if self.plugin_info(&descriptor.manifest.name).await?.is_none() {
+            return Err(PluginError::NotInstalled(descriptor.manifest.name.clone()));
+        }
         self.ensure_dependencies_installed(&descriptor.manifest)
             .await?;
         self.ensure_dependencies_enabled(&descriptor.manifest)
             .await?;
-        self.set_enabled(&descriptor.manifest.name, true).await?;
-        self.register_descriptor(descriptor)
+        let prepared = self.prepare_registration(descriptor)?;
+        self.apply_registration(prepared)?;
+        if let Err(error) = self.set_enabled(&descriptor.manifest.name, true).await {
+            if let Some(hooks) = &self.hooks {
+                hooks.unregister_plugin(&descriptor.manifest.name);
+            }
+            self.tool_registry.remove_plugin(&descriptor.manifest.name);
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub async fn uninstall(
@@ -1754,11 +1797,30 @@ impl PluginLoader {
         Ok(())
     }
 
-    fn register_descriptor(&self, descriptor: &PluginDescriptor) -> Result<(), PluginError> {
+    /// Prepare all fallible registration work (tool loading/preflight and
+    /// hook handler construction) without mutating hooks or the registry.
+    fn prepare_registration(
+        &self,
+        descriptor: &PluginDescriptor,
+    ) -> Result<PreparedRegistration, PluginError> {
         let manifest = &descriptor.manifest;
-        if let Some(engine) = &self.hooks {
-            engine.unregister_plugin(&manifest.name);
+        let compiled_tools = crate::plugin_tools::load_plugin_tools(
+            &manifest.name,
+            &manifest.tables,
+            &manifest.mcp_tools,
+            &descriptor.root,
+        )
+        .map_err(|error| {
+            crate::plugin_tools::plugin_error_from_api(&manifest.name, "<mcp>", error)
+        })?;
+        self.tool_registry
+            .preflight_plugin(&manifest.name, &compiled_tools)
+            .map_err(|error| {
+                crate::plugin_tools::plugin_error_from_api(&manifest.name, "<mcp>", error)
+            })?;
+        let hooks = if self.hooks.is_some() {
             if manifest.kind == PluginKind::Builtin {
+                let mut handlers = Vec::new();
                 for hook in &manifest.hooks {
                     if hook.handler != "internal" {
                         return Err(PluginError::Manifest {
@@ -1784,9 +1846,11 @@ impl PluginLoader {
                         BuiltinHandler::Shared(handler) => handler.clone(),
                         BuiltinHandler::Factory(factory) => factory(descriptor)?,
                     };
-                    engine.register_shared(registration, handler);
+                    handlers.push((registration, handler));
                 }
+                PreparedHooks::Builtin(handlers)
             } else {
+                let mut bindings = Vec::new();
                 for hook in &manifest.hooks {
                     if hook.handler == "internal" {
                         return Err(PluginError::Manifest {
@@ -1797,28 +1861,61 @@ impl PluginLoader {
                         });
                     }
                     let registration = hook_registration(manifest, hook);
-                    engine.register_preprocessor(PreprocessorBinding {
+                    bindings.push(PreprocessorBinding {
                         registration,
                         config_ref: hook.handler.clone(),
                     });
                 }
+                PreparedHooks::Declarative(bindings)
+            }
+        } else {
+            PreparedHooks::None
+        };
+        Ok(PreparedRegistration {
+            plugin_name: manifest.name.clone(),
+            manifest_tools: manifest.mcp_tools.clone(),
+            compiled_tools,
+            hooks,
+        })
+    }
+
+    /// Apply a prepared registration atomically with respect to failures:
+    /// the registry is updated first (fallible, leaves the old entry intact on
+    /// conflict), then hooks are replaced without fallible work. On conflict
+    /// neither hooks nor registry change.
+    fn apply_registration(&self, prepared: PreparedRegistration) -> Result<(), PluginError> {
+        let plugin_name = prepared.plugin_name;
+        self.tool_registry
+            .register_plugin(
+                &plugin_name,
+                prepared.manifest_tools,
+                prepared.compiled_tools,
+            )
+            .map_err(|error| {
+                crate::plugin_tools::plugin_error_from_api(&plugin_name, "<mcp>", error)
+            })?;
+        if let Some(engine) = &self.hooks {
+            engine.unregister_plugin(&plugin_name);
+            match prepared.hooks {
+                PreparedHooks::Builtin(handlers) => {
+                    for (registration, handler) in handlers {
+                        engine.register_shared(registration, handler);
+                    }
+                }
+                PreparedHooks::Declarative(bindings) => {
+                    for binding in bindings {
+                        engine.register_preprocessor(binding);
+                    }
+                }
+                PreparedHooks::None => {}
             }
         }
-        let compiled_tools = crate::plugin_tools::load_plugin_tools(
-            &manifest.name,
-            &manifest.tables,
-            &manifest.mcp_tools,
-            &descriptor.root,
-        )
-        .map_err(|error| {
-            crate::plugin_tools::plugin_error_from_api(&manifest.name, "<mcp>", error)
-        })?;
-        self.tool_registry
-            .register_plugin(&manifest.name, manifest.mcp_tools.clone(), compiled_tools)
-            .map_err(|error| {
-                crate::plugin_tools::plugin_error_from_api(&manifest.name, "<mcp>", error)
-            })?;
         Ok(())
+    }
+
+    fn register_descriptor(&self, descriptor: &PluginDescriptor) -> Result<(), PluginError> {
+        let prepared = self.prepare_registration(descriptor)?;
+        self.apply_registration(prepared)
     }
 
     fn validate_hook_handlers(&self, descriptor: &PluginDescriptor) -> Result<(), PluginError> {

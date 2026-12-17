@@ -161,8 +161,10 @@ mapping:
   - трансляция: SQLite/MySQL `?`, PostgreSQL `$1..$N`; `TemplateQuery::sql()`,
     `bindings()`, `relations()` доступны для задачи 16; дополнительно
     `placeholders()` (имена `:name` по порядку использования),
-    `has_limit()` и `limit_is_placeholder()` (внешний `LIMIT` — bound
-    placeholder) используются валидацией `plugin_tools` (обязательный
+    `has_limit()` и `limit_placeholder()` (имя named-placeholder'а прямо из
+    AST `query.limit`, например `Some("limit")` для `LIMIT :limit`; литерал,
+    другой placeholder и выражения вроде `:limit + :other` дают `None`)
+    используются валидацией `plugin_tools` (обязательный именно
     `LIMIT :limit`).
   - `execute(&DbPool)` выполняет на SQLite/PostgreSQL/MySQL (диалект должен
     совпадать); Row декодируется в JSON: SQLite — int/real/text/blob-hex/null;

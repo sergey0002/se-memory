@@ -31,7 +31,7 @@
 | `core/src/ingest.rs` | Matrix-нормализация, единый пакетный ingest и hook seam задачи 04; см. [ingest.md](ingest.md). |
 | `core/src/plugins.rs` | Manifest loader, semver/module checks, SQL AST prefix guard, config и lifecycle задачи 09; см. [plugins.md](plugins.md). |
 | `core/src/plugin_api.rs` | Plugin API, declarative mapper `schemas/*.yaml`, template query engine `TemplateQuery` задачи 10; см. [plugin-api.md](plugin-api.md). |
-| `core/src/plugin_tools.rs` | Declarative plugin MCP-tools (`mcp/*.yaml`) и общий `PluginToolRegistry` задачи 16; см. [mcp.md](mcp.md). |
+| `core/src/plugin_tools.rs` | Declarative plugin MCP-tools (`mcp/*.yaml`, exact `LIMIT :limit`, обязательный bounded limit), preflight дублей/core-tool имён и общий `PluginToolRegistry` задачи 16; см. [mcp.md](mcp.md). |
 | `core/src/projects.rs` | Привязки проектов (`ProjectRepository`) и пересчёт `messages.project_id`/hook `project.assigned` задачи 16; см. [mcp.md](mcp.md). |
 | `core/src/mcp/` | rmcp-сервер (stdio + Streamable HTTP с bearer), read-only core tools v1 (11 шт.), `get_project_stats`, динамические plugin-tools, read-side SQL/SearchProvider-интеграция задач 15–16; см. [mcp.md](mcp.md). |
 | `tests/cli.rs` | Интеграционные тесты реального бинаря. |
@@ -329,10 +329,12 @@ Ctrl-C/shutdown) покрыты интеграционным smoke с реаль
 
 ## Задачи 15–16: точечные проверки MCP
 
-После задачи 16 (ветка `feat/16-projects-mcp`) на SQLite пройдены
-`cargo test --offline --locked --test mcp_projects --test mcp_plugin_tools`
-(6 тестов), `--test mcp_core --test plugins_lifecycle --test demo_plugin`
-(37 тестов), `--test cli` (12, включая stdio `tools/list` = 11 core tools),
-`cargo fmt --all -- --check`, `cargo clippy --offline --locked --all-targets -- -D warnings`, `cargo check --offline --locked --no-default-features`; `mcp_projects`/`mcp_plugin_tools` (6) также пройдены с `--features media`.
-Полный workspace-прогон/coverage в рамках задачи 16 не пересчитывался;
-живые PG/MySQL ветки новых запросов требуют env-gated стендов.
+После доработок ревью задачи 16 (ветка `feat/16-projects-mcp`) на SQLite
+пройдены `cargo test --offline --locked --test mcp_projects --test
+mcp_plugin_tools` (13 тестов), `--test mcp_core --test plugins_lifecycle --test
+demo_plugin` (37 тестов), `--test cli` (12, включая stdio `tools/list` = 11
+core tools), `cargo fmt --all -- --check`, `cargo clippy --offline --locked
+--all-targets -- -D warnings`, `cargo check --offline --locked
+--no-default-features`. Полный workspace-прогон/coverage в рамках задачи 16
+не пересчитывался; живые PG/MySQL ветки новых запросов требуют env-gated
+стендов; media-прогон пары тестов после доработок ревью не повторялся.
