@@ -37,6 +37,8 @@ pub enum ConfigError {
     MissingEnv(String),
     /// `logging.level` does not parse as a tracing level.
     InvalidLogLevel(String),
+    /// An `ai.*` field has an invalid value.
+    InvalidAi(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -74,6 +76,9 @@ impl fmt::Display for ConfigError {
                 f,
                 "invalid config: logging.level \"{level}\" is not a valid log level"
             ),
+            ConfigError::InvalidAi(message) => {
+                write!(f, "invalid config: {message}")
+            }
         }
     }
 }
@@ -112,6 +117,7 @@ impl PartialEq for ConfigError {
             ) => fa == fb && sa2 == sb2 && pa == pb,
             (ConfigError::MissingEnv(a), ConfigError::MissingEnv(b)) => a == b,
             (ConfigError::InvalidLogLevel(a), ConfigError::InvalidLogLevel(b)) => a == b,
+            (ConfigError::InvalidAi(a), ConfigError::InvalidAi(b)) => a == b,
             _ => false,
         }
     }
@@ -145,7 +151,7 @@ impl fmt::Display for DbDriver {
 
 /// Root config document (spec §17). Every section/field falls back to the
 /// defaults from the spec example when absent from the YAML file.
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub server: ServerConfig,
@@ -182,7 +188,7 @@ impl Default for AppConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct ServerConfig {
     pub bind: String,
@@ -207,7 +213,7 @@ impl Default for ServerConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct DbConfig {
     pub driver: String,
     pub sqlite: SqliteConfig,
@@ -284,7 +290,7 @@ impl<'de> serde::Deserialize<'de> for DbConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct SqliteConfig {
     pub path: String,
@@ -316,13 +322,66 @@ fn default_my_url() -> String {
 /// environment variable named by `url_env` (fixed names `PG_URL`/`MY_URL`
 /// by default, audit C1). Defaults are dialect-specific and applied while
 /// deserializing [`DbConfig`] (a partial `db.mysql` section keeps `MY_URL`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct DbUrlConfig {
     pub url_env: String,
     pub pool: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+/// Response format requested from the OpenAI-compatible endpoint, plus the
+/// automatic fallback mode: `auto` asks for `json_object` first and retries
+/// once without `response_format` if the endpoint answers HTTP 400.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JsonMode {
+    #[default]
+    Auto,
+    JsonObject,
+    JsonSchema,
+    PromptOnly,
+}
+
+impl JsonMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JsonMode::Auto => "auto",
+            JsonMode::JsonObject => "json_object",
+            JsonMode::JsonSchema => "json_schema",
+            JsonMode::PromptOnly => "prompt_only",
+        }
+    }
+
+    /// Parse a config/override string. Case-sensitive to match YAML values.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(JsonMode::Auto),
+            "json_object" => Some(JsonMode::JsonObject),
+            "json_schema" => Some(JsonMode::JsonSchema),
+            "prompt_only" => Some(JsonMode::PromptOnly),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for JsonMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for JsonMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        JsonMode::parse(value).ok_or_else(|| {
+            format!(
+                "unknown json_mode '{value}' (expected auto|json_object|json_schema|prompt_only)"
+            )
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct AiConfig {
     pub enabled: bool,
@@ -330,6 +389,10 @@ pub struct AiConfig {
     /// Name of the env var holding the AI endpoint API key.
     pub api_key_env: Option<String>,
     pub model: String,
+    /// Per-request timeout for the AI endpoint, in seconds.
+    pub request_timeout_s: u64,
+    /// Response format mode for chat completions.
+    pub json_mode: JsonMode,
     pub queue: AiQueueConfig,
     pub cache: AiCacheConfig,
 }
@@ -341,13 +404,15 @@ impl Default for AiConfig {
             base_url: "http://127.0.0.1:8081/v1".to_string(),
             api_key_env: Some("CHATSINK_AI_KEY".to_string()),
             model: "qwen4-35b-a3b".to_string(),
+            request_timeout_s: 120,
+            json_mode: JsonMode::Auto,
             queue: AiQueueConfig::default(),
             cache: AiCacheConfig::default(),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct AiQueueConfig {
     pub workers: u32,
@@ -365,7 +430,7 @@ impl Default for AiQueueConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct AiCacheConfig {
     pub enabled: bool,
@@ -381,7 +446,7 @@ impl Default for AiCacheConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct ModulesConfig {
     pub mcp: bool,
@@ -407,7 +472,7 @@ impl Default for ModulesConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct HooksConfig {
     pub pre_commit_timeout_ms: u64,
@@ -423,7 +488,7 @@ impl Default for HooksConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct BackfillConfig {
     pub cron: Option<String>,
@@ -439,7 +504,7 @@ impl Default for BackfillConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct LoggingConfig {
     pub file: String,
@@ -536,7 +601,40 @@ impl AppConfig {
             .bind
             .parse::<IpAddr>()
             .map_err(|_| ConfigError::InvalidBind(self.server.bind.clone()))?;
+        self.validate_ai()?;
         Ok((driver, bind))
+    }
+
+    /// Validate the `ai` section: endpoint URL, model name, non-zero timeout.
+    /// JSON mode validity is enforced by serde (`JsonMode`) and by
+    /// [`JsonMode::parse`] when reading plugin/preprocessor overrides.
+    fn validate_ai(&self) -> Result<(), ConfigError> {
+        let base_url = self.ai.base_url.trim();
+        if base_url.is_empty() {
+            return Err(ConfigError::InvalidAi(
+                "ai.base_url must not be empty".to_string(),
+            ));
+        }
+        let rest = base_url
+            .strip_prefix("http://")
+            .or_else(|| base_url.strip_prefix("https://"));
+        if rest.is_none_or(|rest| rest.is_empty() || rest.chars().any(char::is_whitespace)) {
+            return Err(ConfigError::InvalidAi(format!(
+                "ai.base_url \"{}\" must be an http:// or https:// URL",
+                self.ai.base_url
+            )));
+        }
+        if self.ai.model.trim().is_empty() {
+            return Err(ConfigError::InvalidAi(
+                "ai.model must not be empty".to_string(),
+            ));
+        }
+        if self.ai.request_timeout_s == 0 {
+            return Err(ConfigError::InvalidAi(
+                "ai.request_timeout_s must be greater than zero".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Startup validation (spec §17):
@@ -662,6 +760,8 @@ mod tests {
         assert_eq!(cfg.ai.base_url, "http://127.0.0.1:8081/v1");
         assert_eq!(cfg.ai.api_key_env.as_deref(), Some("CHATSINK_AI_KEY"));
         assert_eq!(cfg.ai.model, "qwen4-35b-a3b");
+        assert_eq!(cfg.ai.request_timeout_s, 120);
+        assert_eq!(cfg.ai.json_mode, JsonMode::Auto);
         assert_eq!(cfg.ai.queue.workers, 2);
         assert_eq!(cfg.ai.queue.rate_limit_rpm, 30);
         assert_eq!(cfg.ai.queue.max_attempts, 3);
@@ -1018,6 +1118,10 @@ files_dir: data/files
             ConfigError::InvalidLogLevel("loud".to_string()).to_string(),
             "invalid config: logging.level \"loud\" is not a valid log level"
         );
+        assert_eq!(
+            ConfigError::InvalidAi("ai.model must not be empty".to_string()).to_string(),
+            "invalid config: ai.model must not be empty"
+        );
     }
 
     #[test]
@@ -1115,6 +1219,14 @@ files_dir: data/files
         assert_ne!(
             ConfigError::InvalidLogLevel("loud".to_string()),
             ConfigError::InvalidLogLevel("quiet".to_string())
+        );
+        assert_eq!(
+            ConfigError::InvalidAi("x".to_string()),
+            ConfigError::InvalidAi("x".to_string())
+        );
+        assert_ne!(
+            ConfigError::InvalidAi("x".to_string()),
+            ConfigError::InvalidAi("y".to_string())
         );
         // Cross-variant pairs are never equal.
         assert_ne!(
@@ -1310,5 +1422,60 @@ files_dir: data/files
         assert_eq!(env_lookup("SE_MEMORY_TEST_DEFINITELY_UNSET_9F3K7"), None);
         let path = env_lookup("PATH").expect("PATH is set in any test environment");
         assert!(!path.is_empty());
+    }
+    #[test]
+    fn ai_request_timeout_and_json_mode_parse_and_serialize() {
+        let cfg = AppConfig::load_from_str(
+            "ai: {request_timeout_s: 45, json_mode: json_schema, base_url: 'https://ai.example/v1'}\n",
+        )
+        .expect("ai yaml loads");
+        assert_eq!(cfg.ai.request_timeout_s, 45);
+        assert_eq!(cfg.ai.json_mode, JsonMode::JsonSchema);
+        assert_eq!(cfg.ai.json_mode.as_str(), "json_schema");
+        assert_eq!(
+            "json_schema".parse::<JsonMode>().unwrap(),
+            JsonMode::JsonSchema
+        );
+        assert_eq!(JsonMode::JsonObject.to_string(), "json_object");
+        assert_eq!(JsonMode::PromptOnly.to_string(), "prompt_only");
+        assert_eq!(JsonMode::Auto.to_string(), "auto");
+        assert!("bogus".parse::<JsonMode>().is_err());
+
+        let yaml = serde_yaml::to_string(&cfg).expect("config serializes");
+        let roundtrip = AppConfig::load_from_str(&yaml).expect("serialized config reloads");
+        assert_eq!(roundtrip, cfg);
+        let json = serde_json::to_string(&cfg.ai).expect("ai config serializes to json");
+        assert!(json.contains("\"json_mode\":\"json_schema\""), "{json}");
+        assert!(json.contains("\"request_timeout_s\":45"), "{json}");
+    }
+
+    #[test]
+    fn ai_config_validation_rejects_bad_endpoint_model_timeout_and_mode() {
+        let mut cfg = AppConfig::default();
+        cfg.ai.base_url = String::new();
+        assert!(matches!(cfg.validate(), Err(ConfigError::InvalidAi(_))));
+
+        let mut cfg = AppConfig::default();
+        cfg.ai.base_url = "ftp://example/v1".to_string();
+        let err = cfg.validate().unwrap_err();
+        assert!(matches!(err, ConfigError::InvalidAi(_)), "{err:?}");
+        assert!(err.to_string().contains("ai.base_url"), "{err}");
+
+        let mut cfg = AppConfig::default();
+        cfg.ai.base_url = "http://".to_string();
+        assert!(matches!(cfg.validate(), Err(ConfigError::InvalidAi(_))));
+
+        let mut cfg = AppConfig::default();
+        cfg.ai.model = "   ".to_string();
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("ai.model"), "{err}");
+
+        let mut cfg = AppConfig::default();
+        cfg.ai.request_timeout_s = 0;
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("ai.request_timeout_s"), "{err}");
+
+        let err = AppConfig::load_from_str("ai: {json_mode: bogus}\n").unwrap_err();
+        assert!(matches!(err, ConfigError::Parse(_)), "{err:?}");
     }
 }
