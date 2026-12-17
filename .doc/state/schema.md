@@ -89,6 +89,9 @@ PG/MySQL smoke
 запускается только при наличии соответствующего env URL и идемпотентен на
 постоянной БД (уникальные идентификаторы/checksum в cleanup).
 
-Не реализованы: MCP инструменты и read API поверх этих примитивов (задача 15),
-Plugin API/mapper и исполнение декларативных plugins (задачи 10+; lifecycle
-loader реализован в задаче 09, см. [plugins.md](plugins.md)).
+`SearchProvider` расширен задачей 15 методом `search_scored` (`SearchFilters`
+с project/chat/date, исключение `is_deleted`, флаг LIKE-fallback); read-only
+MCP core tools поверх этих примитивов реализованы в задаче 15 — см.
+[mcp.md](mcp.md). Plugin API/mapper и исполнение декларативных plugins не
+реализованы (задачи 10+; lifecycle loader реализован в задаче 09, см.
+[plugins.md](plugins.md)).

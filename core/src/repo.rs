@@ -354,6 +354,31 @@ pub struct Hit {
     pub snippet: String,
 }
 
+/// Extended search filters used by the MCP read side (task 15): chat/project
+/// scope plus an inclusive event-time range. The provider only returns
+/// `event_id` + backend score; snippets are assembled by the application.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SearchFilters {
+    pub chat_id: Option<String>,
+    pub project_id: Option<String>,
+    pub from_ts: Option<i64>,
+    pub to_ts: Option<i64>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchMatch {
+    pub event_id: String,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SearchOutcome {
+    pub matches: Vec<SearchMatch>,
+    /// True when the slow portable LIKE fallback answered the query.
+    pub fallback: bool,
+}
+
 pub struct Repository<'a> {
     pool: &'a DbPool,
 }
@@ -1069,37 +1094,48 @@ impl<'a> Repository<'a> {
     async fn search_fts(
         &self,
         query: &str,
-        filters: &MessageFilters,
-    ) -> Result<Vec<Hit>, RepoError> {
+        filters: &SearchFilters,
+    ) -> Result<Vec<SearchRow>, RepoError> {
         let dialect = self.pool.dialect();
         let limit = filters.limit.unwrap_or(50).clamp(1, 1000);
         let sql = match dialect {
             Dialect::Sqlite => format!(
-                "SELECT m.event_id, bm25(messages_fts) AS score, m.text_body FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid WHERE messages_fts MATCH {} AND ({} IS NULL OR m.chat_id = {}) AND ({} IS NULL OR m.project_id = {}) ORDER BY score LIMIT {}",
-                dialect.placeholder(1),
-                dialect.placeholder(2),
-                dialect.placeholder(3),
-                dialect.placeholder(4),
-                dialect.placeholder(5),
-                dialect.placeholder(6)
-            ),
-            Dialect::Postgres => {
-                "WITH q AS (SELECT plainto_tsquery('russian', $1) || plainto_tsquery('english', $1) AS query) \
-                 SELECT m.event_id, ts_rank(m.text_search, q.query)::double precision AS score, m.text_body \
-                 FROM messages m CROSS JOIN q WHERE m.text_search @@ q.query \
-                 AND ($2 IS NULL OR m.chat_id = $2) AND ($3 IS NULL OR m.project_id = $3) \
-                 ORDER BY score DESC LIMIT $4"
-                    .to_string()
-            }
-            Dialect::MySql => format!(
-                "SELECT m.event_id, MATCH(m.text_body) AGAINST ({} IN NATURAL LANGUAGE MODE) AS score, m.text_body FROM messages m WHERE MATCH(m.text_body) AGAINST ({} IN NATURAL LANGUAGE MODE) AND ({} IS NULL OR m.chat_id = {}) AND ({} IS NULL OR m.project_id = {}) ORDER BY score DESC LIMIT {}",
+                "SELECT m.event_id, bm25(messages_fts) AS score, m.text_body FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid WHERE messages_fts MATCH {} AND NOT m.is_deleted AND ({} IS NULL OR m.chat_id = {}) AND ({} IS NULL OR EXISTS (SELECT 1 FROM project_chats pc WHERE pc.chat_id = m.chat_id AND pc.project_id = {})) AND ({} IS NULL OR m.origin_server_ts >= {}) AND ({} IS NULL OR m.origin_server_ts <= {}) ORDER BY score LIMIT {}",
                 dialect.placeholder(1),
                 dialect.placeholder(2),
                 dialect.placeholder(3),
                 dialect.placeholder(4),
                 dialect.placeholder(5),
                 dialect.placeholder(6),
-                dialect.placeholder(7)
+                dialect.placeholder(7),
+                dialect.placeholder(8),
+                dialect.placeholder(9),
+                dialect.placeholder(10)
+            ),
+            Dialect::Postgres => {
+                "WITH q AS (SELECT plainto_tsquery('russian', $1) || plainto_tsquery('english', $1) AS query) \
+                 SELECT m.event_id, ts_rank(m.text_search, q.query)::double precision AS score, m.text_body \
+                 FROM messages m CROSS JOIN q WHERE m.text_search @@ q.query AND NOT m.is_deleted \
+                 AND ($2 IS NULL OR m.chat_id = $3) \
+                 AND ($4 IS NULL OR EXISTS (SELECT 1 FROM project_chats pc WHERE pc.chat_id = m.chat_id AND pc.project_id = $5)) \
+                 AND ($6 IS NULL OR m.origin_server_ts >= $7) \
+                 AND ($8 IS NULL OR m.origin_server_ts <= $9) \
+                 ORDER BY score DESC LIMIT $10"
+                    .to_string()
+            }
+            Dialect::MySql => format!(
+                "SELECT m.event_id, MATCH(m.text_body) AGAINST ({} IN NATURAL LANGUAGE MODE) AS score, m.text_body FROM messages m WHERE MATCH(m.text_body) AGAINST ({} IN NATURAL LANGUAGE MODE) AND NOT m.is_deleted AND ({} IS NULL OR m.chat_id = {}) AND ({} IS NULL OR EXISTS (SELECT 1 FROM project_chats pc WHERE pc.chat_id = m.chat_id AND pc.project_id = {})) AND ({} IS NULL OR m.origin_server_ts >= {}) AND ({} IS NULL OR m.origin_server_ts <= {}) ORDER BY score DESC LIMIT {}",
+                dialect.placeholder(1),
+                dialect.placeholder(2),
+                dialect.placeholder(3),
+                dialect.placeholder(4),
+                dialect.placeholder(5),
+                dialect.placeholder(6),
+                dialect.placeholder(7),
+                dialect.placeholder(8),
+                dialect.placeholder(9),
+                dialect.placeholder(10),
+                dialect.placeholder(11)
             ),
         };
         let rows: Vec<SearchRow> = match self.pool {
@@ -1111,6 +1147,10 @@ impl<'a> Repository<'a> {
                     .bind(filters.chat_id.as_deref())
                     .bind(filters.project_id.as_deref())
                     .bind(filters.project_id.as_deref())
+                    .bind(filters.from_ts)
+                    .bind(filters.from_ts)
+                    .bind(filters.to_ts)
+                    .bind(filters.to_ts)
                     .bind(limit)
                     .fetch_all(pool)
                     .await?
@@ -1119,7 +1159,13 @@ impl<'a> Repository<'a> {
                 sqlx::query_as(&sql)
                     .bind(query)
                     .bind(filters.chat_id.as_deref())
+                    .bind(filters.chat_id.as_deref())
                     .bind(filters.project_id.as_deref())
+                    .bind(filters.project_id.as_deref())
+                    .bind(filters.from_ts)
+                    .bind(filters.from_ts)
+                    .bind(filters.to_ts)
+                    .bind(filters.to_ts)
                     .bind(limit)
                     .fetch_all(pool)
                     .await?
@@ -1132,44 +1178,49 @@ impl<'a> Repository<'a> {
                     .bind(filters.chat_id.as_deref())
                     .bind(filters.project_id.as_deref())
                     .bind(filters.project_id.as_deref())
+                    .bind(filters.from_ts)
+                    .bind(filters.from_ts)
+                    .bind(filters.to_ts)
+                    .bind(filters.to_ts)
                     .bind(limit)
                     .fetch_all(pool)
                     .await?
             }
         };
-        Ok(rows
-            .into_iter()
-            .map(|(event_id, score, text)| Hit {
-                event_id,
-                score,
-                snippet: snippet(text.as_deref().unwrap_or(""), query),
-            })
-            .collect())
+        Ok(rows)
     }
 
     async fn search_like(
         &self,
         query: &str,
-        filters: &MessageFilters,
-    ) -> Result<Vec<Hit>, RepoError> {
+        filters: &SearchFilters,
+    ) -> Result<Vec<SearchRow>, RepoError> {
         let dialect = self.pool.dialect();
         let limit = filters.limit.unwrap_or(50).clamp(1, 1000);
         let pattern = format!("%{query}%");
         let sql = match dialect {
             Dialect::Postgres => {
-                "SELECT event_id, 0.0::double precision AS score, text_body FROM messages \
-                 WHERE text_body ILIKE $1 AND ($2 IS NULL OR chat_id = $2) \
-                 AND ($3 IS NULL OR project_id = $3) ORDER BY origin_server_ts DESC LIMIT $4"
+                "SELECT m.event_id, 0.0::double precision AS score, m.text_body FROM messages m \
+                 WHERE m.text_body ILIKE $1 AND NOT m.is_deleted \
+                 AND ($2 IS NULL OR m.chat_id = $3) \
+                 AND ($4 IS NULL OR EXISTS (SELECT 1 FROM project_chats pc WHERE pc.chat_id = m.chat_id AND pc.project_id = $5)) \
+                 AND ($6 IS NULL OR m.origin_server_ts >= $7) \
+                 AND ($8 IS NULL OR m.origin_server_ts <= $9) \
+                 ORDER BY m.origin_server_ts DESC LIMIT $10"
                     .to_string()
             }
             Dialect::Sqlite | Dialect::MySql => format!(
-                "SELECT event_id, 0.0 AS score, text_body FROM messages WHERE text_body LIKE {} AND ({} IS NULL OR chat_id = {}) AND ({} IS NULL OR project_id = {}) ORDER BY origin_server_ts DESC LIMIT {}",
+                "SELECT m.event_id, 0.0 AS score, m.text_body FROM messages m WHERE m.text_body LIKE {} AND NOT m.is_deleted AND ({} IS NULL OR m.chat_id = {}) AND ({} IS NULL OR EXISTS (SELECT 1 FROM project_chats pc WHERE pc.chat_id = m.chat_id AND pc.project_id = {})) AND ({} IS NULL OR m.origin_server_ts >= {}) AND ({} IS NULL OR m.origin_server_ts <= {}) ORDER BY m.origin_server_ts DESC LIMIT {}",
                 dialect.placeholder(1),
                 dialect.placeholder(2),
                 dialect.placeholder(3),
                 dialect.placeholder(4),
                 dialect.placeholder(5),
-                dialect.placeholder(6)
+                dialect.placeholder(6),
+                dialect.placeholder(7),
+                dialect.placeholder(8),
+                dialect.placeholder(9),
+                dialect.placeholder(10)
             ),
         };
         let rows: Vec<SearchRow> = match self.pool {
@@ -1180,6 +1231,10 @@ impl<'a> Repository<'a> {
                     .bind(filters.chat_id.as_deref())
                     .bind(filters.project_id.as_deref())
                     .bind(filters.project_id.as_deref())
+                    .bind(filters.from_ts)
+                    .bind(filters.from_ts)
+                    .bind(filters.to_ts)
+                    .bind(filters.to_ts)
                     .bind(limit)
                     .fetch_all(pool)
                     .await?
@@ -1188,7 +1243,13 @@ impl<'a> Repository<'a> {
                 sqlx::query_as(&sql)
                     .bind(&pattern)
                     .bind(filters.chat_id.as_deref())
+                    .bind(filters.chat_id.as_deref())
                     .bind(filters.project_id.as_deref())
+                    .bind(filters.project_id.as_deref())
+                    .bind(filters.from_ts)
+                    .bind(filters.from_ts)
+                    .bind(filters.to_ts)
+                    .bind(filters.to_ts)
                     .bind(limit)
                     .fetch_all(pool)
                     .await?
@@ -1200,11 +1261,85 @@ impl<'a> Repository<'a> {
                     .bind(filters.chat_id.as_deref())
                     .bind(filters.project_id.as_deref())
                     .bind(filters.project_id.as_deref())
+                    .bind(filters.from_ts)
+                    .bind(filters.from_ts)
+                    .bind(filters.to_ts)
+                    .bind(filters.to_ts)
                     .bind(limit)
                     .fetch_all(pool)
                     .await?
             }
         };
+        Ok(rows)
+    }
+}
+
+async fn search_raw(
+    pool: &DbPool,
+    query: &str,
+    filters: &SearchFilters,
+) -> Result<(Vec<SearchRow>, bool), RepoError> {
+    if query.trim().is_empty() {
+        return Ok((Vec::new(), false));
+    }
+    let repo = Repository::new(pool);
+    match repo.search_fts(query, filters).await {
+        Ok(rows) if rows.is_empty() => Ok((repo.search_like(query, filters).await?, true)),
+        Ok(rows) => Ok((rows, false)),
+        Err(_) => Ok((repo.search_like(query, filters).await?, true)),
+    }
+}
+
+/// Unified search facade. FTS errors and empty FTS result sets use a slower
+/// portable LIKE query; callers do not need to know the active SQL dialect.
+#[allow(async_fn_in_trait)]
+pub trait SearchProvider {
+    async fn search(&self, query: &str, filters: &MessageFilters) -> Result<Vec<Hit>, RepoError>;
+
+    /// Extended search returning only `event_id` + score and a fallback flag.
+    /// The default implementation preserves compatibility for external
+    /// providers by delegating to [`SearchProvider::search`].
+    async fn search_scored(
+        &self,
+        query: &str,
+        filters: &SearchFilters,
+    ) -> Result<SearchOutcome, RepoError> {
+        if query.trim().is_empty() {
+            return Ok(SearchOutcome::default());
+        }
+        let hits = self
+            .search(
+                query,
+                &MessageFilters {
+                    chat_id: filters.chat_id.clone(),
+                    project_id: filters.project_id.clone(),
+                    limit: filters.limit,
+                },
+            )
+            .await?;
+        Ok(SearchOutcome {
+            matches: hits
+                .into_iter()
+                .map(|hit| SearchMatch {
+                    event_id: hit.event_id,
+                    score: hit.score,
+                })
+                .collect(),
+            fallback: false,
+        })
+    }
+}
+
+impl SearchProvider for DbPool {
+    async fn search(&self, query: &str, filters: &MessageFilters) -> Result<Vec<Hit>, RepoError> {
+        let search_filters = SearchFilters {
+            chat_id: filters.chat_id.clone(),
+            project_id: filters.project_id.clone(),
+            from_ts: None,
+            to_ts: None,
+            limit: filters.limit,
+        };
+        let (rows, _fallback) = search_raw(self, query, &search_filters).await?;
         Ok(rows
             .into_iter()
             .map(|(event_id, score, text)| Hit {
@@ -1214,26 +1349,20 @@ impl<'a> Repository<'a> {
             })
             .collect())
     }
-}
 
-/// Unified search facade. FTS errors and empty FTS result sets use a slower
-/// portable LIKE query; callers do not need to know the active SQL dialect.
-#[allow(async_fn_in_trait)]
-pub trait SearchProvider {
-    async fn search(&self, query: &str, filters: &MessageFilters) -> Result<Vec<Hit>, RepoError>;
-}
-
-impl SearchProvider for DbPool {
-    async fn search(&self, query: &str, filters: &MessageFilters) -> Result<Vec<Hit>, RepoError> {
-        if query.trim().is_empty() {
-            return Ok(Vec::new());
-        }
-        let repo = Repository::new(self);
-        match repo.search_fts(query, filters).await {
-            Ok(hits) if hits.is_empty() => repo.search_like(query, filters).await,
-            Ok(hits) => Ok(hits),
-            Err(_) => repo.search_like(query, filters).await,
-        }
+    async fn search_scored(
+        &self,
+        query: &str,
+        filters: &SearchFilters,
+    ) -> Result<SearchOutcome, RepoError> {
+        let (rows, fallback) = search_raw(self, query, filters).await?;
+        Ok(SearchOutcome {
+            matches: rows
+                .into_iter()
+                .map(|(event_id, score, _text)| SearchMatch { event_id, score })
+                .collect(),
+            fallback,
+        })
     }
 }
 
@@ -1366,7 +1495,7 @@ fn fts5_query(query: &str) -> String {
         .join(" ")
 }
 
-fn snippet(text: &str, query: &str) -> String {
+pub fn snippet(text: &str, query: &str) -> String {
     let text_chars: Vec<(usize, char)> = text.char_indices().collect();
     if text_chars.is_empty() {
         return String::new();
