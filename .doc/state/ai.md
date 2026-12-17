@@ -200,10 +200,17 @@ serde как `ConfigError::Parse`. Ошибка отображается как
 `core_ai_tasks` переносимыми `ALTER TABLE ADD COLUMN` (SQLite/PG/MySQL):
 `updated_at`, `claimed_at`, `claim_token`, `batch_key`, `model`,
 `result_schema`, `mode`, `window_start` и индекс
-`idx_ai_tasks_batch(batch_key, status)`. Таблицы задачи 03
-(`core_ai_tasks`, `core_ai_active_dedup`, `core_ai_cache`,
-`core_hook_failures`) используются как есть; `UNIQUE(prompt_hash, status)` не
-создаётся (аудит A3).
+`idx_ai_tasks_batch(batch_key, status)`.
+`core/migrations/common/0004_common_ai_queue_locks.sql` (ревью задачи 13)
+добавляет `active_batch_key`/`cron_key` с UNIQUE-индексами
+`idx_ai_tasks_active_batch`/`idx_ai_tasks_cron_key` (NULL допускается
+многократно во всех трёх СУБД) — портативные ключи-локи открытого batch-окна
+и cron-окна. Типы колонок читаются/биндуются диалект-корректно: `priority`/
+`attempts` — INTEGER (`i32` для PG/MySQL), `window_start` — BIGINT (`i64`),
+`rolled_back` — BOOLEAN; claimed_at/created_at/updated_at/next_attempt_at —
+VARCHAR. Таблицы задачи 03 (`core_ai_tasks`, `core_ai_active_dedup`,
+`core_ai_cache`, `core_hook_failures`) используются как есть;
+`UNIQUE(prompt_hash, status)` не создаётся (аудит A3).
 
 ### Постановка (`ai_enqueue`)
 
@@ -229,10 +236,19 @@ serde как `ConfigError::Parse`. Ошибка отображается как
   `PluginApi` схема-маппер) и `emit plugin.<name>.result` без HTTP; повторный
   вызов возвращает id существующей done-задачи (новая строка не создаётся).
 - Активный дедуп: в той же TX (SQLite `BEGIN IMMEDIATE`) проверяется
-  `core_ai_active_dedup`, вставляется `(prompt_hash, task_id)`; дубль
-  pending/running возвращает существующий `task_id` (`EnqueueOutcome.deduplicated`).
-  Строка удаляется при переходе в `done`/`failed`/`cancelled`
-  (`cancel_task` снимает pending/running и чистит dedup).
+  `core_ai_active_dedup`, затем `INSERT ... ON CONFLICT (prompt_hash) DO
+  NOTHING` (SQLite/PG) / `INSERT IGNORE` (MySQL); при конкурентной гонке
+  проигравший откатывает свою вставку задачи и возвращает существующий
+  `task_id` как `deduplicated` (без `ApiError::Db`). Строка удаляется при
+  переходе в `done`/`failed`/`cancelled` (`cancel_task` снимает
+  pending/running и чистит dedup).
+- `ai.enabled=false` или недоступный клиент (нет ключа/не сконфигурирован):
+  `enqueue_for_plugin`/`handle_hook_event` возвращают
+  `AiQueueError::Ai(AiError::Disabled(...))` без вставки задач (через
+  `PluginApi` — `ApiError::Config` с текстом Disabled), `tick_cron` — пустой
+  список; `serve` в этом состоянии не регистрирует declarative AI-hooks и не
+  стартует воркеры, поэтому pending-строки не копятся. Существующие pending-
+  задачи остаются в БД до запуска с рабочим ключом.
 
 ### Воркеры, claim и shutdown
 
@@ -244,13 +260,27 @@ serde как `ConfigError::Parse`. Ошибка отображается как
   claim).
 - `AiQueueConfig::effective_workers(driver)`: SQLite использует
   `sqlite_workers` (default **1**), PG/MySQL — `workers` (default **2**).
-- `requeue_expired_claims` возвращает `status='running'` с
-  `claimed_at < now - claim_timeout_s` (или NULL) в pending и очищает
-  claim-поля. `start_workers()`/`WorkerHandle::shutdown()` — graceful
-  shutdown: выполнение/ожидание rate-limit отменяется, running-задача
-  возвращается в pending по `claim_token`.
-- `run_once()` — детерминированный шаг (requeue → claim → rate-limit →
-  execute) для тестов и воркеров.
+- Все TX очереди обёрнуты в `sqlx::Transaction` (`begin_tx`: SQLite
+  `pool.begin_with("BEGIN IMMEDIATE")`, PG/MySQL `pool.begin()`), поэтому
+  отмена future/shutdown во время DB-операции откатывает транзакцию при drop
+  и не возвращает соединение с открытой TX. Lease heartbeat обновляет
+  `claimed_at` раз в `claim_timeout_s/3` (clamp 50..60000 мс) в отдельной
+  задаче, пока воркер ждёт rate-limit или выполняет HTTP/mapper.
+- `claim_timeout_s` default **300** (> `ai.request_timeout_s` default 120);
+  `validate()` требует `claim_timeout_s > request_timeout_s`. Heartbeat
+  предотвращает реквей живого долгого вызова; `requeue_expired_claims`
+  возвращает в pending только реально истёкшие `running`-claims
+  (`claimed_at < now - claim_timeout_s` или NULL), очищая claim-поля и
+  `active_batch_key`. При `claim_lost`/cancel во время выполнения результат
+  отбрасывается: mapper-запись выполняется в одной TX с проверкой
+  `SELECT ... FOR UPDATE`/BK-локом claim (`lock_claim`) и условным
+  `status='done'`, cache/событие не пишутся, попытка не инкрементится.
+  `start_workers()`/`WorkerHandle::shutdown()` отменяют выполнение/ожидание
+  rate-limit и возвращают running-задачу в pending по `claim_token`;
+  `WorkerHandle::drop` также посылает shutdown (нет busy-loop при
+  закрытом канале; `rx.changed() Err` трактуется как остановка).
+- `run_once()` — детерминированный шаг (requeue → claim → heartbeat +
+  rate-limit + execute) для тестов и воркеров.
 
 ### Rate limit, исполнение, ошибки
 
@@ -259,14 +289,16 @@ serde как `ConfigError::Parse`. Ошибка отображается как
   (новая зависимость не добавлялась). Лимитер вызывается только воркером
   после claim/перед выполнением; `ai_enqueue`/post_commit хуки не ждут.
 - Execution: `prepare_request` рендерит prompt → `AiClient::complete` →
-  `PluginApi::insert_mapped(schema, table, response.json)` с
-  `TaskContext` (`chat_id`/`project_id`/`model`/`window_start`/`task_id` из
-  задачи/контекста, не из ответа модели) → TX: `status='done'`, удаление
-  dedup, upsert-замена `core_ai_cache` (`response` JSON) → post-commit
-  `plugin.<name>.result` через `PluginApi::emit`/HookEngine с payload
-  `{task_id, plugin, preprocessor, hook, chat_id, project_id, prompt_hash,
-  model, cached, result}`. Схема выбирается из `result_schema` или
-  единственной схемы плагина; без схемы выполняется только result/cache.
+  одна TX: `lock_claim` → `PluginApi::insert_mapped_in_tx(schema, table,
+  response.json)` с `TaskContext` (`chat_id`/`project_id`/`model`/
+  `window_start`/`task_id` из задачи/контекста, не из ответа модели) →
+  условный `status='done'`, удаление dedup, замена `core_ai_cache`
+  (`response` JSON) → commit → post-commit `plugin.<name>.result` через
+  `PluginApi::emit`/HookEngine с payload `{task_id, plugin, preprocessor,
+  hook, chat_id, project_id, prompt_hash, model, cached, result}`. Схема
+  выбирается из `result_schema` или единственной схемы плагина; без схемы
+  выполняется только result/cache. Cache-hit в enqueue по-прежнему пишет
+  через `insert_mapped` без HTTP.
 - Ошибки (`AiError`/mapper): `attempts++`; retryable и
   `attempts < max_attempts` → `status='pending'`,
   `next_attempt_at = now + min(base_s * 2^(attempts-1), max_s)`
@@ -285,20 +317,38 @@ serde как `ConfigError::Parse`. Ошибка отображается как
   priority, model}]`; поддерживается и краткая форма `preprocessor: ...`).
   Параметры `batch` по умолчанию из `ai.queue.batch` или plugin `config.yaml`.
 - Окно `batch` **персистентно в БД**: первая задача создаётся с
-  `batch_key=plugin:preprocessor:hook:chat`, `payload` = JSON-массив сообщений,
-  `window_start`, `created_at`, дедлайн `next_attempt_at = created_at + T`;
-  последующие события того же чата в той же TX (и после рестарта) находят
-  pending-строку с неистёкшим окном, дописывают payload, пересчитывают
-  `prompt_hash`/dedup и при `count >= N` ставят `next_attempt_at=now`.
-  Дублирование события с тем же `event_id` в окне не добавляет повтор.
+  `batch_key=stable_key("batch", plugin/preprocessor/hook/chat)` (хэш 64 hex),
+  `active_batch_key` (UNIQUE-лок открытого окна), `payload` = JSON-массив
+  сообщений, `window_start`, `created_at`, дедлайн
+  `next_attempt_at = created_at + T` (T=0 — сразу due). Последующие события
+  того же чата в той же TX (SQLite `BEGIN IMMEDIATE`, PG/MySQL
+  `SELECT ... FOR UPDATE`) и после рестарта находят pending-строку с
+  неистёкшим окном, дописывают payload, пересчитывают `prompt_hash`/dedup,
+  при `count >= N` ставят `next_attempt_at=now`; истёкшее pending-окно
+  детачится (`active_batch_key=NULL`) перед открытием нового. Конкурентная
+  вставка нового окна защищена UNIQUE `active_batch_key` + retry TX (5
+  попыток), дубль события с тем же `event_id` в окне не добавляет повтор.
   Пропуск сообщения не происходит; состояние окна не в памяти.
 - `cron`: `AiQueue::tick_cron()` сканирует зарегистрированные дескрипторы и
   `preprocessors/hook/*.yaml` с `mode: cron`; якорь — `MAX(created_at)`
   последней cron-задачи (`core_ai_tasks` `plugin/preprocessor/hook/mode='cron'`)
-  в БД, новая задача создаётся при истечении `interval_s`; внешний
-  cron-планировщик не подключался. `serve` вызывает `register_declarative_hooks`
-  (post-commit подписчик на declarative bindings; pre-commit AI-хуки
-  отклоняются warn-логом) и стартует воркеры при `ai.enabled`.
+  в БД, новая задача создаётся при истечении `interval_s`. Окно
+  резервируется уникальным `cron_key = stable_key("cron",
+  plugin/preprocessor/hook/anchor)` (UNIQUE `idx_ai_tasks_cron_key` +
+  проверка в TX + retry по unique violation), поэтому конкурентные
+  `tick_cron()`/воркеры создают одну задачу на окно; при race возвращается
+  существующая задача как deduplicated. Внешний cron-планировщик не
+  подключался. Parsed hook YAML кэшируется в `AiQueue::hook_cache` (не
+  читается с диска на каждой итерации), а `worker_loop` вызывает
+  `tick_cron()` не чаще раза в секунду.
+- `serve` вызывает `register_declarative_hooks` (post-commit подписчик на
+  declarative bindings; pre-commit AI-хуки отклоняются warn-логом) и стартует
+  воркеры только при `ai.enabled && client.is_enabled()` (нет ключа/disabled —
+  хуки не регистрируются, enqueue отклоняется). Регистрация declarative
+  AI-hooks выполняется один раз при старте `serve`; динамический
+  enable/disable плагинов через CLI-команды подхватывается после перезапуска
+  серверного процесса (in-process перерегистрации при lifecycle нет —
+  задокументированное ограничение).
 - Условия `condition` в hook YAML вычисляются минимальным безопасным
   парсером (path config/payload, `len`, `and/or/not/in`, сравнения, литералы);
   ошибка условия логируется и пропускает handler. Для `chat.*` при
@@ -308,38 +358,58 @@ serde как `ConfigError::Parse`. Ошибка отображается как
 
 `AiQueueConfig` (serde defaults, `Serialize`/`Deserialize`): `workers` (2),
 `sqlite_workers` (1), `rate_limit_rpm` (30), `max_attempts` (3),
-`backoff: {base_s: 5, max_s: 300}`, `claim_timeout_s` (60),
+`backoff: {base_s: 5, max_s: 300}`, `claim_timeout_s` (300),
 `poll_interval_ms` (100), `batch: {max_messages: 50, max_window_seconds: 30}`.
 `validate()` (`InvalidAi`) отклоняет нулевые `workers`, `sqlite_workers`,
 `max_attempts`, `claim_timeout_s`, `poll_interval_ms`,
-`batch.max_messages`; старые конфиги без новых полей валидны (дефолты).
-Корневой `config.yaml` обновлён полным набором полей очереди.
+`batch.max_messages`, а также `claim_timeout_s <= ai.request_timeout_s`;
+старые конфиги без новых полей валидны (дефолты). Корневой `config.yaml`
+обновлён полным набором полей очереди.
 
 ### Тесты (фактически прогнано)
 
 - `core/tests/ai_queue.rs` (target `ai_queue`, `#![cfg(feature = "ai")]`):
-  **15 tokio-тестов** с локальным axum-моком на `127.0.0.1:0`: (a) рестарт
-  с pending-задачами; (b) активный дедуп (последовательный/конкурентный) и
-  cache-hit без HTTP; (c) битый JSON → retry → failed + attempts/лог/
-  `core_hook_failures`; backoff exponential/cap; (d) атомарный claim двух
-  воркеров и SQLite default workers=1; (e) graceful shutdown возвращает
-  running в pending; (f) mapper пишет из контекста (игнорирует chat_id
-  модели) и `plugin.ai_test.result`; (g) персистентное batch-окно через
-  рестарт и cron-якорь; (h) token-bucket ждёт между задачами, enqueue не
+  **28 тестов** с локальным axum-моком на `127.0.0.1:0` (2 env-gated
+  PG/MySQL smoke пропускаются без env): (a) рестарт с pending-задачами;
+  (b) активный дедуп (последовательный/конкурентный) и cache-hit без HTTP;
+  (c) битый JSON → retry → failed + attempts/лог/`core_hook_failures`;
+  реальный backoff `next_attempt_at` и exponential/cap; non-retryable HTTP
+  400 → сразу failed без ретраев; (d) атомарный claim двух воркеров и
+  SQLite default workers=1; heartbeat удерживает живой claim при медленном
+  HTTP (2 воркера, мок=1); claim lost/cancel во время выполнения не пишет
+  mapper/cache/событие; (e) graceful shutdown и drop `WorkerHandle`
+  возвращают running в pending; отмена ожидания rate-limit при shutdown;
+  (f) mapper пишет из контекста (игнорирует chat_id модели) и
+  `plugin.ai_test.result`; (g) персистентное batch-окно через рестарт, по
+  N и по T, конкурентный batch enqueue; cron-якорь и конкурентный
+  `tick_cron`; (h) token-bucket ждёт между задачами, enqueue не
   блокируется; (i) claim timeout возвращает pending; (j) ошибка не пишет
-  cache/таблицу/result-событие; плюс успешный retry после рестарта,
-  `cancel_task`, `PluginApi::ai_enqueue` через `PluginLoader::with_ai_queue`,
-  declarative hook с condition/batch.
+  cache/таблицу/result-событие; `opts.model`/prompt_hash; успешный retry
+  после рестарта, `cancel_task`, `PluginApi::ai_enqueue` через
+  `PluginLoader::with_ai_queue`, declarative hook с condition/batch;
+  disabled/missing-key отклоняют enqueue без pending-строк.
+- Unit-тест `ai_queue::tests::dropped_transaction_rolls_back_and_connection_is_reusable`
+  проверяет rollback-on-drop `sqlx::Transaction` и повторное использование
+  соединения; `config::tests` проверяет валидацию `claim_timeout_s`.
+- Env-gated `postgres_queue_smoke_env_gated`/`mysql_queue_smoke_env_gated`
+  (`SEMEMORY_TEST_PG_URL`/`SEMEMORY_TEST_MYSQL_URL`, без env skip):
+  миграции 0003/0004, конкурентный enqueue, чтение/claim задачи с
+  `window_start BIGINT`/`priority`, отмена и конкурентный `tick_cron` с
+  unique `cron_key`; локально без env не выполнялись.
 - Отдельные прогоны (`CARGO_TARGET_DIR=se-memory/tmp/shared-target`,
   `--offline --locked`): `cargo test --offline --locked --test ai_queue` —
-  15 passed; `cargo test ... --test ai_client --test plugin_mapper --test
-  plugins_lifecycle --test hooks` — 15+15+24+17 passed;
-  `cargo test -p se-memory-core --lib config::tests` — 39 passed;
-  `cargo clippy --offline --locked --all-targets -- -D warnings` — ок;
-  `cargo check --offline --locked --no-default-features` — ок; `cargo fmt
-  --all -- --check` — ок.
+  28 passed; `cargo test ... --test schema` — 3 passed (чистая SQLite-БД
+  применяет 0001,0002,0003,0004 common + 00000001 sqlite); `cargo test ...
+  --test ai_client --test plugin_mapper --test plugins_lifecycle --test
+  hooks` — 15+15+24+17 passed; `cargo test -p se-memory-core --lib
+  config::tests` — 39 passed; `cargo clippy --offline --locked --all-targets
+  -- -D warnings` — ок; `cargo check --offline --locked
+  --no-default-features` — ок; `cargo fmt --all -- --check` — ок.
 - Полный `cargo test --workspace`/coverage в задаче не запускались
   (точечные прогоны по AGENTS).
+- Rate limiting: `governor` не подключён (осознанное отклонение) —
+  собственный async token-bucket; в задаче 13 пункт помечен с пояснением,
+  а не как буквальное выполнение через governor.
 
 ## Не реализовано (не выдавать за сделанное)
 

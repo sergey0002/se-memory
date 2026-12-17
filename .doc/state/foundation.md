@@ -24,7 +24,7 @@
 | `core/src/lib.rs` | Точка входа библиотеки: модули + `run()` (argv без argv[0] → `cli::run_cli`). |
 | `core/src/config.rs` | Конфиг §17: структуры, дефолты, валидация, `*_env`-секреты. |
 | `core/src/logging.rs` | Единый лог `logs/app.log`, ротация по размеру, поле `plugin=`. |
-| `core/src/cli.rs` | `serve` и plugin lifecycle CLI; `backfill`/`import` пока заглушки. |
+| `core/src/cli.rs` | `serve` и plugin lifecycle CLI; `backfill`/`import` пока заглушки. `serve` стартует AI-воркеры и регистрирует declarative AI-hooks только при `ai.enabled && client.is_enabled()`, иначе очередь отклоняет enqueue без накопления pending. |
 | `core/src/bootstrap.rs` | Bootstrap-шов (аудит B8): валидация конфига → `BootstrapInfo`. |
 | `core/src/db.rs` | SQL-слой задачи 02: `DbPool` (SQLite/PostgreSQL/MySQL), `Dialect`, пулы и `after_connect`, раннер миграций; см. [storage.md](storage.md). |
 | `core/src/repo.rs` | Репозитории схемы и `SearchProvider` задачи 03; см. [schema.md](schema.md). |
@@ -111,7 +111,7 @@ Builtin-плагины по аудиту A1 будут жить модулями
   sqlite `data/chatsink.db` wal pool 3, pg/my pool 5, AI
   `http://127.0.0.1:8081/v1` модель `qwen4-35b-a3b`, `request_timeout_s=120`,
   `json_mode=auto` (workers 2, sqlite_workers 1, 30 rpm, 3 попытки,
-  backoff 5/300 с, claim_timeout_s 60, poll_interval_ms 100,
+  backoff 5/300 с, claim_timeout_s 300 (> request_timeout_s), poll_interval_ms 100,
   batch 50 сообщений/30 с; кеш 30 дней), модули:
   media=true, остальные false,
   hooks 100 мс / rollback, backfill cron `0 4 * * *` пауза 500 мс,
@@ -227,11 +227,12 @@ api_port=8085 mcp_port=8090`), SIGINT → строка shutdown, код 0.
 
 ## Тесты
 
-Всего **307** при дефолтных фичах (`ai`+`mcp`): 161 unit в `core` + 146
-интеграционный (12 `tests/cli.rs`, 15 `ai_client`, 15 `ai_queue`, 8 `cs_ingest`, 2 env-gated
-DB smoke, 6 `demo_plugin`, 17 `hooks`, 4 `hs_shim`, 4 `ingest`,
-1 `logging_init`, 7 `mcp_core`, 7 `mcp_plugin_tools`, 6 `mcp_projects`,
-15 `plugin_mapper`, 24 `plugins_lifecycle`, 3 `schema`). Doc-тестов нет.
+Всего **321** при дефолтных фичах (`ai`+`mcp`): 162 unit в `core` (включая
+`ai_queue::tests`) + 159 интеграционный (12 `tests/cli.rs`, 15 `ai_client`,
+28 `ai_queue`, 8 `cs_ingest`, 2 env-gated DB smoke, 6 `demo_plugin`,
+17 `hooks`, 4 `hs_shim`, 4 `ingest`, 1 `logging_init`, 7 `mcp_core`,
+7 `mcp_plugin_tools`, 6 `mcp_projects`, 15 `plugin_mapper`,
+24 `plugins_lifecycle`, 3 `schema`). Doc-тестов нет.
 `cargo test --features media` — **312** (170 unit + 142 интеграционных,
 включая 11 `media_module`). `--no-default-features` отключает
 `mcp`-unit/`mcp_core`/`mcp_*`, CLI-тест stdio и cfg-тесты `ai`/`mcp`;

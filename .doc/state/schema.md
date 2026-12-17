@@ -1,6 +1,6 @@
 # Core schema, repositories, and search (задача 03, M1)
 
-**Обновлено:** 2026-12-17, задачи 03–05 + 13 (поля AI-очереди, миграция 0003) + 16 (проектные привязки/статистика), ветка `feat/13-ai-queue`.
+**Обновлено:** 2026-12-17, задачи 03–05 + 13 (поля/локи AI-очереди, миграции 0003–0004) + 16 (проектные привязки/статистика), ветка `feat/13-ai-queue`.
 Фактическое состояние реализации; roadmap — `.doc/plan/se-memory/`.
 
 ## Миграции и таблицы
@@ -27,10 +27,15 @@ backend-фазы, с checksum-контролем в `_sememory_migrations`:
   core_ai_tasks ADD COLUMN` для `updated_at`, `claimed_at`, `claim_token`,
   `batch_key`, `model`, `result_schema`, `mode`, `window_start` (портативно
   SQLite/PG/MySQL) и индекс `idx_ai_tasks_batch(batch_key, status)`.
+- `common/0004_common_ai_queue_locks.sql` (ревью задачи 13) —
+  `active_batch_key`/`cron_key` и UNIQUE-индексы
+  `idx_ai_tasks_active_batch(active_batch_key)`/
+  `idx_ai_tasks_cron_key(cron_key)` для портативных локов открытого
+  batch-окна и cron-окна (NULL допускается многократно).
   Таблица `core_ai_tasks` остаётся персистентной очередью; `core_ai_active_dedup`
   хранит только активные `prompt_hash`, `core_ai_cache` — JSON-ответы модели
-  (TTL по `created_at`). Очередь/воркеры/claim-стратегия описаны в
-  [ai.md](ai.md).
+  (TTL по `created_at`). Очередь/воркеры/claim-стратегия/типы колонок по
+  диалектам описаны в [ai.md](ai.md).
 
 Первый интеграционный тест применяет миграции на новой SQLite-БД из временного
 каталога и проверяет повторный no-op. Env-gated тесты используют

@@ -11,15 +11,19 @@ use axum::extract::State;
 use axum::response::Response;
 use axum::routing::any;
 use axum::{Json, Router};
-use se_memory_core::ai::AiClient;
+use chrono::{DateTime, Utc};
+use se_memory_core::ai::{AiClient, AiError, PromptContext, render_prompt};
 use se_memory_core::ai_queue::{AiQueue, AiQueueError, EnqueueOutcome};
-use se_memory_core::config::{AiBackoffConfig, AiBatchConfig, AiQueueConfig, AppConfig, DbDriver};
+use se_memory_core::config::{
+    AiBackoffConfig, AiBatchConfig, AiQueueConfig, AppConfig, DbDriver, DbUrlConfig,
+};
 use se_memory_core::db::{self, DbPool};
 use se_memory_core::hooks::{HookEngine, HookEvent, HookPhase, HookRegistration, InternalHandler};
 use se_memory_core::ingest::HookError;
 use se_memory_core::plugin_api::{EnqueueOpts, TaskContext};
 use se_memory_core::plugins::{PluginDescriptor, PluginLoader, load_manifest};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tracing_subscriber::fmt::MakeWriter;
 
 const SECRET_KEY: &str = "sk-queue-test-secret-key";
@@ -101,6 +105,14 @@ impl MockReply {
     fn delayed(mut self, delay: Duration) -> Self {
         self.delay = Some(delay);
         self
+    }
+
+    fn status(status: u16) -> Self {
+        Self {
+            status,
+            content: "error".to_string(),
+            delay: None,
+        }
     }
 }
 
@@ -1166,4 +1178,682 @@ async fn declarative_hook_handler_batches_events_and_evaluates_condition() {
     assert!(queue.run_once().await.unwrap());
     assert_eq!(mock.count(), 1);
     assert_eq!(scalar(&pool, "SELECT COUNT(*) FROM ai_test_items").await, 1);
+}
+
+async fn wait_for_status(
+    queue: &AiQueue,
+    task_id: &str,
+    expected: &str,
+    max_wait: Duration,
+) -> se_memory_core::ai_queue::TaskRow {
+    let started = Instant::now();
+    loop {
+        let task = queue.get_task(task_id).await.unwrap().unwrap();
+        if task.status == expected {
+            return task;
+        }
+        assert!(
+            started.elapsed() < max_wait,
+            "task {task_id} did not reach {expected} within {max_wait:?}; last={}",
+            task.status
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn heartbeat_keeps_live_claim_while_http_call_is_slow() {
+    let mock = spawn_mock(|_, _| {
+        MockReply::ok(r#"{"summary":"heartbeat-ok"}"#).delayed(Duration::from_millis(1500))
+    })
+    .await;
+    let root = temp_dir("heartbeat");
+    let mut queue_config = test_queue_config(2, 0, 3);
+    queue_config.sqlite_workers = 2;
+    // Deliberately shorter than the HTTP call: without heartbeat the second
+    // worker would requeue the still-running task after one second.
+    queue_config.claim_timeout_s = 1;
+    let config = app_config(&root, &mock.base_url, queue_config);
+    let pool = database(&config).await;
+    let (_dir, descriptor) = create_plugin(&root, PLUGIN_NAME, hook_ok());
+    create_table(&pool, PLUGIN_NAME).await;
+    let queue = build_queue(&pool, &config, &descriptor, None);
+    let outcome = enqueue(
+        &queue,
+        &descriptor,
+        json!({"event_id": "hb-1", "text_body": "slow-http"}),
+        None,
+    )
+    .await
+    .unwrap();
+    let handle = queue.start_workers_with(2);
+    let task = wait_for_status(&queue, &outcome.task_id, "done", Duration::from_secs(5)).await;
+    assert_eq!(task.attempts, 0);
+    assert_eq!(
+        mock.count(),
+        1,
+        "live claim must not be requeued/duplicated"
+    );
+    tokio::time::timeout(Duration::from_secs(2), handle.shutdown())
+        .await
+        .expect("shutdown");
+}
+
+#[tokio::test]
+async fn claim_lost_or_cancel_during_execution_discards_result_and_cache() {
+    let mock = spawn_mock(|_, _| {
+        MockReply::ok(r#"{"summary":"cancelled-result"}"#).delayed(Duration::from_millis(600))
+    })
+    .await;
+    let root = temp_dir("claim-lost");
+    let config = app_config(&root, &mock.base_url, test_queue_config(1, 0, 3));
+    let pool = database(&config).await;
+    let (_dir, descriptor) = create_plugin(&root, PLUGIN_NAME, hook_ok());
+    create_table(&pool, PLUGIN_NAME).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    struct Counter(Arc<AtomicUsize>);
+    #[async_trait::async_trait]
+    impl InternalHandler for Counter {
+        async fn post_commit(&self, _event: &HookEvent) -> Result<(), HookError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    let hooks = HookEngine::new(pool.clone(), se_memory_core::config::HooksConfig::default());
+    hooks.register_internal(
+        HookRegistration::new("observer", "plugin.ai_test.result", HookPhase::PostCommit),
+        Counter(calls.clone()),
+    );
+    let queue = build_queue(&pool, &config, &descriptor, Some(hooks));
+    let outcome = enqueue(
+        &queue,
+        &descriptor,
+        json!({"event_id": "cancel-run", "text_body": "running"}),
+        None,
+    )
+    .await
+    .unwrap();
+    let handle = queue.start_workers_with(1);
+    wait_for_status(&queue, &outcome.task_id, "running", Duration::from_secs(2)).await;
+    // Wait until the mock has actually received the in-flight request.
+    for _ in 0..100 {
+        if mock.count() >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(mock.count(), 1);
+    assert!(queue.cancel_task(&outcome.task_id).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let task = queue.get_task(&outcome.task_id).await.unwrap().unwrap();
+    assert_eq!(task.status, "cancelled");
+    assert_eq!(task.attempts, 0);
+    assert!(task.finished_at.is_some());
+    assert_eq!(scalar(&pool, "SELECT COUNT(*) FROM ai_test_items").await, 0);
+    assert_eq!(scalar(&pool, "SELECT COUNT(*) FROM core_ai_cache").await, 0);
+    assert_eq!(
+        scalar(&pool, "SELECT COUNT(*) FROM core_ai_active_dedup").await,
+        0
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(mock.count(), 1);
+    tokio::time::timeout(Duration::from_secs(2), handle.shutdown())
+        .await
+        .expect("shutdown");
+}
+
+#[tokio::test]
+async fn retry_waits_for_real_backoff_next_attempt_at() {
+    let mock = spawn_mock(|_, _| MockReply::ok("not json")).await;
+    let root = temp_dir("backoff-real");
+    let mut queue_config = test_queue_config(1, 0, 2);
+    queue_config.backoff = AiBackoffConfig {
+        base_s: 5,
+        max_s: 300,
+    };
+    let config = app_config(&root, &mock.base_url, queue_config);
+    let pool = database(&config).await;
+    let (_dir, descriptor) = create_plugin(&root, PLUGIN_NAME, hook_ok());
+    create_table(&pool, PLUGIN_NAME).await;
+    let queue = build_queue(&pool, &config, &descriptor, None);
+    let outcome = enqueue(
+        &queue,
+        &descriptor,
+        json!({"event_id": "backoff-1", "text_body": "bad"}),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(queue.run_once().await.unwrap());
+    let task = queue.get_task(&outcome.task_id).await.unwrap().unwrap();
+    assert_eq!(task.status, "pending");
+    assert_eq!(task.attempts, 1);
+    let next = DateTime::parse_from_rfc3339(task.next_attempt_at.as_deref().unwrap())
+        .unwrap()
+        .with_timezone(&Utc);
+    let delay = next.signed_duration_since(Utc::now());
+    assert!(
+        delay.num_seconds() >= 3 && delay.num_seconds() <= 7,
+        "expected ~5s backoff, got {delay}"
+    );
+    // Not due yet: the next iteration must not call the mock again.
+    assert!(!queue.run_once().await.unwrap());
+    assert_eq!(mock.count(), 1);
+    // Once the backoff timestamp has passed, the next attempt runs.
+    execute(
+        &pool,
+        "UPDATE core_ai_tasks SET next_attempt_at = '2000-01-01T00:00:00.000Z'",
+    )
+    .await;
+    assert!(queue.run_once().await.unwrap());
+    let failed = queue.get_task(&outcome.task_id).await.unwrap().unwrap();
+    assert_eq!(failed.status, "failed");
+    assert_eq!(failed.attempts, 2);
+    assert_eq!(mock.count(), 2);
+}
+
+#[tokio::test]
+async fn non_retryable_http_400_fails_immediately_without_retries() {
+    let mock = spawn_mock(|_, _| MockReply::status(400)).await;
+    let root = temp_dir("http400");
+    let config = app_config(&root, &mock.base_url, test_queue_config(1, 0, 3));
+    let pool = database(&config).await;
+    let (plugin_dir, _) = create_plugin(&root, PLUGIN_NAME, hook_ok());
+    std::fs::write(
+        plugin_dir.join("config.yaml"),
+        "defaults: {json_mode: json_object}\n",
+    )
+    .unwrap();
+    let descriptor = load_manifest(&plugin_dir).unwrap();
+    create_table(&pool, PLUGIN_NAME).await;
+    let queue = build_queue(&pool, &config, &descriptor, None);
+    let outcome = enqueue(
+        &queue,
+        &descriptor,
+        json!({"event_id": "http-400", "text_body": "bad"}),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(queue.run_once().await.unwrap());
+    let task = queue.get_task(&outcome.task_id).await.unwrap().unwrap();
+    assert_eq!(task.status, "failed");
+    assert_eq!(task.attempts, 1);
+    assert!(
+        task.error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("HTTP 400")
+    );
+    assert_eq!(mock.count(), 1);
+    assert!(!queue.run_once().await.unwrap());
+    assert_eq!(scalar(&pool, "SELECT COUNT(*) FROM core_ai_cache").await, 0);
+    assert_eq!(scalar(&pool, "SELECT COUNT(*) FROM ai_test_items").await, 0);
+}
+
+#[tokio::test]
+async fn opts_model_override_is_stored_and_hashed_with_prompt_payload_model() {
+    let mock = spawn_mock(|_, _| MockReply::ok(r#"{"summary":"model-ok"}"#)).await;
+    let root = temp_dir("model");
+    let config = app_config(&root, &mock.base_url, test_queue_config(1, 0, 3));
+    let pool = database(&config).await;
+    let (_dir, descriptor) = create_plugin(&root, PLUGIN_NAME, hook_ok());
+    create_table(&pool, PLUGIN_NAME).await;
+    let queue = build_queue(&pool, &config, &descriptor, None);
+    let payload = json!({"event_id": "model-1", "text_body": "hello"});
+    let opts = EnqueueOpts {
+        model: Some("override-model".to_string()),
+        hook: Some("message.created".to_string()),
+        schema: Some("summary".to_string()),
+        ..EnqueueOpts::default()
+    };
+    let outcome = queue
+        .enqueue_for_plugin(
+            &descriptor,
+            "summarize",
+            payload.clone(),
+            opts,
+            Some("!room:test".to_string()),
+            Some("project_test".to_string()),
+        )
+        .await
+        .unwrap();
+    let task = queue.get_task(&outcome.task_id).await.unwrap().unwrap();
+    assert_eq!(task.model.as_deref(), Some("override-model"));
+    let prompt = render_prompt(
+        "Summarize chat={{chat}} project={{project}} message={{message_json}} batch={{batch}} config={{config}}",
+        &PromptContext::new()
+            .with_message_json(payload.clone())
+            .with_chat(json!("!room:test"))
+            .with_project(json!("project_test"))
+            .with_batch(Value::Null)
+            .with_config(json!({})),
+    );
+    let expected = hex::encode(Sha256::digest(
+        format!("{}{}{}", prompt, payload, "override-model").as_bytes(),
+    ));
+    assert_eq!(task.prompt_hash, expected);
+    assert!(queue.run_once().await.unwrap());
+    let recorded = mock.recorded();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].body["model"], "override-model");
+}
+
+#[tokio::test]
+async fn batch_window_flushes_when_time_limit_expires() {
+    let mock = spawn_mock(|_, _| MockReply::ok(r#"{"summary":"time-batch"}"#)).await;
+    let root = temp_dir("batch-time");
+    let config = app_config(&root, &mock.base_url, test_queue_config(1, 0, 3));
+    let pool = database(&config).await;
+    let (_dir, descriptor) = create_plugin(&root, PLUGIN_NAME, hook_ok());
+    create_table(&pool, PLUGIN_NAME).await;
+    let queue = build_queue(&pool, &config, &descriptor, None);
+    let extra = Some(json!({
+        "mode": "batch",
+        "batch": {"max_messages": 10, "max_window_seconds": 0}
+    }));
+    let outcome = enqueue(
+        &queue,
+        &descriptor,
+        json!({"event_id": "t-batch", "text_body": "time-only-flush"}),
+        extra,
+    )
+    .await
+    .unwrap();
+    let task = queue.get_task(&outcome.task_id).await.unwrap().unwrap();
+    assert_eq!(task.mode.as_deref(), Some("batch"));
+    assert!(task.next_attempt_at.as_deref().unwrap() <= task.created_at.as_str());
+    assert!(queue.run_once().await.unwrap());
+    assert_eq!(mock.count(), 1);
+    let done = queue.get_task(&outcome.task_id).await.unwrap().unwrap();
+    assert_eq!(done.status, "done");
+}
+
+#[tokio::test]
+async fn concurrent_batch_enqueue_keeps_one_open_window() {
+    let mock = spawn_mock(|_, _| MockReply::ok(r#"{"summary":"batch-concurrent"}"#)).await;
+    let root = temp_dir("batch-concurrent");
+    let config = app_config(&root, &mock.base_url, test_queue_config(1, 0, 3));
+    let pool = database(&config).await;
+    let (_dir, descriptor) = create_plugin(&root, PLUGIN_NAME, hook_ok());
+    create_table(&pool, PLUGIN_NAME).await;
+    let queue = build_queue(&pool, &config, &descriptor, None);
+    let extra = Some(json!({
+        "mode": "batch",
+        "batch": {"max_messages": 10, "max_window_seconds": 3600}
+    }));
+    let p1 = json!({"event_id": "bc-1", "text_body": "one"});
+    let p2 = json!({"event_id": "bc-2", "text_body": "two"});
+    let (a, b) = tokio::join!(
+        enqueue(&queue, &descriptor, p1, extra.clone()),
+        enqueue(&queue, &descriptor, p2, extra.clone())
+    );
+    let a = a.unwrap();
+    let b = b.unwrap();
+    assert_eq!(a.task_id, b.task_id);
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT COUNT(*) FROM core_ai_tasks WHERE active_batch_key IS NOT NULL"
+        )
+        .await,
+        1
+    );
+    let task = queue.get_task(&a.task_id).await.unwrap().unwrap();
+    let payload: Value = serde_json::from_str(&task.payload).unwrap();
+    let ids: Vec<_> = payload
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item.get("event_id").and_then(Value::as_str))
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&"bc-1") && ids.contains(&"bc-2"), "{ids:?}");
+    assert_eq!(scalar(&pool, "SELECT COUNT(*) FROM core_ai_tasks").await, 1);
+}
+
+#[tokio::test]
+async fn concurrent_cron_tick_creates_one_task_per_window() {
+    let mock = spawn_mock(|_, _| MockReply::ok(r#"{"summary":"cron-concurrent"}"#)).await;
+    let root = temp_dir("cron-concurrent");
+    let config = app_config(&root, &mock.base_url, test_queue_config(1, 0, 3));
+    let pool = database(&config).await;
+    let hook_yaml = r#"handlers:
+  - preprocessor: summarize
+    schema: schemas/summary.yaml
+    mode: cron
+    cron: {interval_s: 3600}
+"#;
+    let (_dir, descriptor) = create_plugin(&root, PLUGIN_NAME, hook_yaml);
+    create_table(&pool, PLUGIN_NAME).await;
+    let queue1 = build_queue(&pool, &config, &descriptor, None);
+    let queue2 = build_queue(&pool, &config, &descriptor, None);
+    let (a, b) = tokio::join!(queue1.tick_cron(), queue2.tick_cron());
+    let a = a.unwrap();
+    let b = b.unwrap();
+    assert_eq!(
+        a.len() + b.len(),
+        1,
+        "only one worker reserves the cron window"
+    );
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT COUNT(*) FROM core_ai_tasks WHERE mode = 'cron'"
+        )
+        .await,
+        1
+    );
+    assert!(
+        queue1.tick_cron().await.unwrap().is_empty()
+            && queue2.tick_cron().await.unwrap().is_empty()
+    );
+    assert_eq!(scalar(&pool, "SELECT COUNT(*) FROM core_ai_tasks").await, 1);
+}
+
+#[tokio::test]
+async fn shutdown_cancels_rate_limit_wait_and_requeues_task() {
+    let mock = spawn_mock(|_, _| MockReply::ok(r#"{"summary":"rate-shutdown"}"#)).await;
+    let root = temp_dir("rate-shutdown");
+    let config = app_config(&root, &mock.base_url, test_queue_config(1, 1, 3));
+    let pool = database(&config).await;
+    let (_dir, descriptor) = create_plugin(&root, PLUGIN_NAME, hook_ok());
+    create_table(&pool, PLUGIN_NAME).await;
+    let queue = build_queue(&pool, &config, &descriptor, None);
+    let first = enqueue(
+        &queue,
+        &descriptor,
+        json!({"event_id": "rs-1", "text_body": "first"}),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(queue.run_once().await.unwrap());
+    assert_eq!(
+        queue
+            .get_task(&first.task_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "done"
+    );
+    let second = enqueue(
+        &queue,
+        &descriptor,
+        json!({"event_id": "rs-2", "text_body": "second"}),
+        None,
+    )
+    .await
+    .unwrap();
+    let handle = queue.start_workers_with(1);
+    wait_for_status(&queue, &second.task_id, "running", Duration::from_secs(2)).await;
+    tokio::time::timeout(Duration::from_secs(2), handle.shutdown())
+        .await
+        .expect("shutdown during rate-limit wait");
+    let task = queue.get_task(&second.task_id).await.unwrap().unwrap();
+    assert_eq!(task.status, "pending");
+    assert!(task.claim_token.is_none());
+    assert_eq!(
+        mock.count(),
+        1,
+        "second task must not have called the model"
+    );
+}
+
+#[tokio::test]
+async fn dropping_worker_handle_stops_workers_and_requeues_running_task() {
+    let mock = spawn_mock(|_, _| {
+        MockReply::ok(r#"{"summary":"drop-ok"}"#).delayed(Duration::from_millis(500))
+    })
+    .await;
+    let root = temp_dir("drop-handle");
+    let config = app_config(&root, &mock.base_url, test_queue_config(1, 0, 3));
+    let pool = database(&config).await;
+    let (_dir, descriptor) = create_plugin(&root, PLUGIN_NAME, hook_ok());
+    create_table(&pool, PLUGIN_NAME).await;
+    let queue = build_queue(&pool, &config, &descriptor, None);
+    let outcome = enqueue(
+        &queue,
+        &descriptor,
+        json!({"event_id": "drop-1", "text_body": "running"}),
+        None,
+    )
+    .await
+    .unwrap();
+    let handle = queue.start_workers_with(1);
+    wait_for_status(&queue, &outcome.task_id, "running", Duration::from_secs(2)).await;
+    drop(handle);
+    let task = wait_for_status(&queue, &outcome.task_id, "pending", Duration::from_secs(2)).await;
+    assert!(task.claim_token.is_none());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        queue
+            .get_task(&outcome.task_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "pending",
+        "workers must exit after handle drop instead of busy looping"
+    );
+}
+
+#[tokio::test]
+async fn ai_disabled_or_missing_key_rejects_enqueue_without_pending_rows() {
+    let root = temp_dir("disabled");
+    let mock = spawn_mock(|_, _| MockReply::ok(r#"{"summary":"never"}"#)).await;
+    let (_dir, descriptor) = create_plugin(&root, PLUGIN_NAME, hook_ok());
+    let payload = json!({"event_id": "off-1", "text_body": "off"});
+
+    // ai.enabled=false: client is disabled too, queue refuses new tasks/hooks.
+    let mut config = app_config(&root, &mock.base_url, test_queue_config(1, 0, 3));
+    config.ai.enabled = false;
+    let pool = database(&config).await;
+    create_table(&pool, PLUGIN_NAME).await;
+    let queue = build_queue(&pool, &config, &descriptor, None);
+    let error = enqueue(&queue, &descriptor, payload.clone(), None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AiQueueError::Ai(AiError::Disabled(_))),
+        "{error:?}"
+    );
+    assert!(matches!(
+        queue
+            .handle_hook_event(
+                PLUGIN_NAME,
+                "preprocessors/hook/message.yaml",
+                &HookEvent::new("message.created", payload.clone()),
+            )
+            .await,
+        Err(AiQueueError::Ai(AiError::Disabled(_)))
+    ));
+    assert!(queue.tick_cron().await.unwrap().is_empty());
+    assert_eq!(scalar(&pool, "SELECT COUNT(*) FROM core_ai_tasks").await, 0);
+
+    // ai.enabled=true but the API key env var is missing: client is disabled
+    // and the queue also rejects enqueue instead of accumulating pending rows.
+    let root2 = temp_dir("missing-key");
+    let (_dir2, descriptor2) = create_plugin(&root2, PLUGIN_NAME, hook_ok());
+    let mut config2 = app_config(&root2, &mock.base_url, test_queue_config(1, 0, 3));
+    config2.ai.api_key_env = Some("SE_MEMORY_TEST_QUEUE_MISSING_KEY".to_string());
+    let pool2 = database(&config2).await;
+    create_table(&pool2, PLUGIN_NAME).await;
+    let queue2 = build_queue(&pool2, &config2, &descriptor2, None);
+    let error = enqueue(&queue2, &descriptor2, payload, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AiQueueError::Ai(AiError::Disabled(_))),
+        "{error:?}"
+    );
+    assert_eq!(
+        scalar(&pool2, "SELECT COUNT(*) FROM core_ai_tasks").await,
+        0
+    );
+}
+
+async fn external_queue_smoke(driver: DbDriver, env_name: &str) {
+    let Ok(url) = std::env::var(env_name) else {
+        eprintln!("skip ai_queue integration for {driver:?}: {env_name} is not set");
+        return;
+    };
+    if url.trim().is_empty() {
+        eprintln!("skip ai_queue integration for {driver:?}: {env_name} is empty");
+        return;
+    }
+    let root = temp_dir("external");
+    let id = se_memory_core::new_ulid().to_lowercase();
+    let plugin_name = format!("q{}", &id[..16]);
+    let (_dir, descriptor) = create_plugin(&root, &plugin_name, hook_ok());
+    let mut config = AppConfig::default();
+    config.db.driver = match driver {
+        DbDriver::Sqlite => unreachable!(),
+        DbDriver::Postgres => "postgres".into(),
+        DbDriver::Mysql => "mysql".into(),
+    };
+    let section = DbUrlConfig {
+        url_env: env_name.to_string(),
+        pool: 2,
+    };
+    match driver {
+        DbDriver::Postgres => config.db.postgres = Some(section),
+        DbDriver::Mysql => config.db.mysql = Some(section),
+        DbDriver::Sqlite => unreachable!(),
+    }
+    config.ai.base_url = "http://127.0.0.1:1/v1".to_string();
+    config.ai.api_key_env = Some("SE_MEMORY_TEST_QUEUE_SMOKE_KEY".to_string());
+    config.ai.request_timeout_s = 5;
+    config.ai.queue = test_queue_config(1, 0, 3);
+    config.plugins_dir = root.join("plugins").display().to_string();
+    let url_for_lookup = url.clone();
+    let pool = db::init_with_env(
+        &config,
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations"),
+        &|name| (name == env_name).then(|| url_for_lookup.clone()),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{driver:?} connect/migrate failed: {error}"));
+    let client = AiClient::from_config(&config.ai, &|name| {
+        (name == "SE_MEMORY_TEST_QUEUE_SMOKE_KEY").then(|| "smoke-key".to_string())
+    })
+    .unwrap();
+    let queue = Arc::new(AiQueue::from_config(
+        pool.clone(),
+        &config,
+        Some(client),
+        None,
+    ));
+    queue.register_plugin(&descriptor);
+
+    let payload = json!({
+        "event_id": "ext-1",
+        "text_body": "hello",
+        "origin_server_ts": 1_700_000_000_000i64
+    });
+    let opts = EnqueueOpts {
+        priority: Some(-1000),
+        hook: Some("message.created".to_string()),
+        schema: Some("summary".to_string()),
+        ..EnqueueOpts::default()
+    };
+    let (a, b) = tokio::join!(
+        queue.enqueue_for_plugin(
+            &descriptor,
+            "summarize",
+            payload.clone(),
+            opts.clone(),
+            Some("!ext:test".to_string()),
+            Some("p-ext".to_string()),
+        ),
+        queue.enqueue_for_plugin(
+            &descriptor,
+            "summarize",
+            payload,
+            opts,
+            Some("!ext:test".to_string()),
+            Some("p-ext".to_string()),
+        )
+    );
+    let a = a.unwrap();
+    let b = b.unwrap();
+    assert_eq!(a.task_id, b.task_id, "concurrent dedup on {driver:?}");
+
+    let task = queue.get_task(&a.task_id).await.unwrap().unwrap();
+    assert_eq!(task.priority, -1000);
+    assert_eq!(task.attempts, 0);
+    assert_eq!(task.window_start, Some(1_700_000_000));
+    assert_eq!(task.status, "pending");
+
+    let claimed = queue
+        .claim_next_task()
+        .await
+        .unwrap()
+        .expect("claim task on external backend");
+    assert_eq!(claimed.task.task_id, a.task_id);
+    assert_eq!(claimed.task.priority, -1000);
+    assert_eq!(claimed.task.window_start, Some(1_700_000_000));
+    assert_eq!(claimed.task.status, "running");
+    assert!(queue.cancel_task(&a.task_id).await.unwrap());
+
+    let cron_hook = r#"handlers:
+  - preprocessor: summarize
+    schema: schemas/summary.yaml
+    mode: cron
+    cron: {interval_s: 3600}
+"#;
+    let cron_name = format!("c{}", &se_memory_core::new_ulid().to_lowercase()[..16]);
+    let (_cron_dir, cron_descriptor) = create_plugin(&root, &cron_name, cron_hook);
+    let queue = Arc::new(AiQueue::from_config(
+        pool.clone(),
+        &config,
+        Some(
+            AiClient::from_config(&config.ai, &|name| {
+                (name == "SE_MEMORY_TEST_QUEUE_SMOKE_KEY").then(|| "smoke-key".to_string())
+            })
+            .unwrap(),
+        ),
+        None,
+    ));
+    queue.register_plugin(&cron_descriptor);
+    let (c1, c2) = tokio::join!(queue.tick_cron(), queue.tick_cron());
+    let c1 = c1.unwrap();
+    let c2 = c2.unwrap();
+    assert_eq!(
+        c1.len() + c2.len(),
+        1,
+        "concurrent cron tick on {driver:?} must create one task"
+    );
+    assert_eq!(
+        pool.fetch(&format!(
+            "SELECT COUNT(*) FROM core_ai_tasks WHERE plugin = '{cron_name}'"
+        ))
+        .await
+        .unwrap(),
+        1
+    );
+
+    for name in [&plugin_name, &cron_name] {
+        pool.execute(&format!(
+            "DELETE FROM core_ai_active_dedup WHERE task_id IN (SELECT task_id FROM core_ai_tasks WHERE plugin = '{name}')"
+        ))
+        .await
+        .unwrap();
+        pool.execute(&format!(
+            "DELETE FROM core_ai_tasks WHERE plugin = '{name}'"
+        ))
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn postgres_queue_smoke_env_gated() {
+    external_queue_smoke(DbDriver::Postgres, "SEMEMORY_TEST_PG_URL").await;
+}
+
+#[tokio::test]
+async fn mysql_queue_smoke_env_gated() {
+    external_queue_smoke(DbDriver::Mysql, "SEMEMORY_TEST_MYSQL_URL").await;
 }

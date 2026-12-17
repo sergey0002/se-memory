@@ -335,6 +335,8 @@ fn serve(config_path: &std::path::Path) -> i32 {
             None
         }
     };
+    #[cfg(feature = "ai")]
+    let ai_ready = ai_client.as_ref().is_some_and(|client| client.is_enabled());
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -430,15 +432,22 @@ fn serve(config_path: &std::path::Path) -> i32 {
     }
     #[cfg(feature = "ai")]
     let ai_workers = {
-        crate::ai_queue::register_declarative_hooks(
-            &hooks,
-            ai_queue.clone(),
-            std::path::Path::new(&config.plugins_dir),
-        );
-        if config.ai.enabled {
+        if config.ai.enabled && ai_ready {
+            crate::ai_queue::register_declarative_hooks(
+                &hooks,
+                ai_queue.clone(),
+                std::path::Path::new(&config.plugins_dir),
+            );
             let _enter = runtime.enter();
             Some(ai_queue.start_workers())
         } else {
+            tracing::info!(
+                plugin = "core",
+                module = "ai",
+                enabled = config.ai.enabled,
+                client_ready = ai_ready,
+                "AI queue workers and declarative hooks not started (AI disabled or client not configured)"
+            );
             None
         }
     };

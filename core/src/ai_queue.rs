@@ -17,7 +17,6 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::Row as _;
-use sqlx::pool::PoolConnection;
 use sqlx::{MySql, Postgres, Sqlite};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
@@ -115,6 +114,7 @@ pub struct AiQueue {
     client: Option<Arc<AiClient>>,
     hooks: Option<HookEngine>,
     descriptors: RwLock<HashMap<String, PluginDescriptor>>,
+    hook_cache: RwLock<HashMap<(String, String), RawHookFile>>,
     limiter: Arc<TokenBucket>,
     notify: Arc<Notify>,
 }
@@ -138,8 +138,84 @@ impl AiQueue {
             client: client.map(Arc::new),
             hooks,
             descriptors: RwLock::new(HashMap::new()),
+            hook_cache: RwLock::new(HashMap::new()),
             limiter: Arc::new(TokenBucket::new(config.ai.queue.rate_limit_rpm)),
             notify: Arc::new(Notify::new()),
+        }
+    }
+
+    /// True only when AI is enabled by config and a usable client (API key
+    /// resolved) is attached. Disabled queues refuse new enqueue and do not
+    /// schedule cron work instead of accumulating permanent pending rows.
+    fn operational(&self) -> Result<(), AiQueueError> {
+        if !self.ai_config.enabled {
+            return Err(AiQueueError::Ai(AiError::Disabled(
+                "ai.enabled=false".to_string(),
+            )));
+        }
+        match &self.client {
+            Some(client) if client.is_enabled() => Ok(()),
+            Some(_) => Err(AiQueueError::Ai(AiError::Disabled(
+                "AI client is disabled (missing API key or ai.enabled=false)".to_string(),
+            ))),
+            None => Err(AiQueueError::Ai(AiError::Disabled(
+                "AI client is not configured".to_string(),
+            ))),
+        }
+    }
+
+    fn is_operational(&self) -> bool {
+        self.operational().is_ok()
+    }
+
+    fn heartbeat_interval(&self) -> Duration {
+        let millis = self.queue_config.claim_timeout_s.saturating_mul(1000) / 3;
+        Duration::from_millis(millis.clamp(50, 60_000))
+    }
+
+    fn cached_hook_file(
+        &self,
+        descriptor: &PluginDescriptor,
+        handler_path: &str,
+    ) -> Result<RawHookFile, AiQueueError> {
+        let key = (descriptor.manifest.name.clone(), handler_path.to_string());
+        if let Some(file) = self
+            .hook_cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return Ok(file);
+        }
+        let file = read_hook_file(descriptor, handler_path)?;
+        self.hook_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, file.clone());
+        Ok(file)
+    }
+
+    async fn lookup_active_dedup_task(
+        &self,
+        prompt_hash: &str,
+    ) -> Result<Option<String>, AiQueueError> {
+        let mut tx = begin_tx(&self.pool).await?;
+        let result = tx
+            .fetch_optional_string(
+                "SELECT task_id FROM core_ai_active_dedup WHERE prompt_hash = ?",
+                &[Bind::Text(prompt_hash.to_string())],
+            )
+            .await;
+        match result {
+            Ok(row) => {
+                commit_tx(tx).await?;
+                Ok(row)
+            }
+            Err(error) => {
+                rollback_tx(tx).await;
+                Err(error.into())
+            }
         }
     }
 
@@ -201,6 +277,7 @@ impl AiQueue {
                 "preprocessor name must not be empty".into(),
             ));
         }
+        self.operational()?;
         let plan = self.enqueue_plan(
             descriptor,
             preprocessor,
@@ -282,6 +359,7 @@ impl AiQueue {
             &config,
             &self.queue_config.batch,
         )?;
+        let cron_key = extra_string(extra, "cron_key");
         let _ = preprocessor;
         Ok(EnqueuePlan {
             priority,
@@ -292,6 +370,7 @@ impl AiQueue {
             project_id,
             mode,
             batch,
+            cron_key,
         })
     }
 
@@ -306,110 +385,295 @@ impl AiQueue {
         let chat_id = plan.chat_id.clone();
         let project_id = plan.project_id.clone();
         let config = effective_plugin_config(descriptor, chat_id.as_deref(), project_id.as_deref());
+        const MAX_TX_RETRIES: usize = 5;
         if plan.mode == "batch" {
-            let batch_key = format!(
-                "{plugin}:{preprocessor}:{}:{}",
-                plan.hook.as_deref().unwrap_or(""),
-                chat_id.as_deref().unwrap_or("")
+            let batch_key = stable_key(
+                "batch",
+                &[
+                    &plugin,
+                    preprocessor,
+                    plan.hook.as_deref().unwrap_or(""),
+                    chat_id.as_deref().unwrap_or(""),
+                ],
             );
-            let now = Utc::now();
-            let now_str = format_ts(now);
-            let mut tx = begin_tx(&self.pool).await?;
-            let tx_result: Result<BatchTxResult, AiQueueError> = async {
-                // Active unexpired persistent batch window for this
-                // plugin/preprocessor/hook/chat. Deadline is persisted in
-                // next_attempt_at (and window start in created_at/window_start).
-                let existing = tx
-                    .fetch_optional_task(
-                        "SELECT task_id, plugin, preprocessor, hook, chat_id, project_id, payload, prompt_hash, priority, status, attempts, next_attempt_at, error, created_at, finished_at, updated_at, claimed_at, claim_token, batch_key, model, result_schema, mode, window_start FROM core_ai_tasks WHERE batch_key = ? AND status = 'pending' AND next_attempt_at > ? ORDER BY created_at DESC LIMIT 1",
+            for attempt in 0..MAX_TX_RETRIES {
+                let now = Utc::now();
+                let now_str = format_ts(now);
+                let mut tx = begin_tx(&self.pool).await?;
+                let tx_result: Result<BatchTxResult, AiQueueError> = async {
+                    // Active unexpired persistent batch window for this
+                    // plugin/preprocessor/hook/chat. Deadline is persisted in
+                    // next_attempt_at (and window start in created_at/window_start).
+                    let lock_suffix = if self.pool.dialect() == Dialect::Sqlite {
+                        ""
+                    } else {
+                        " FOR UPDATE"
+                    };
+                    let select_sql = format!(
+                        "SELECT task_id, plugin, preprocessor, hook, chat_id, project_id, payload, prompt_hash, priority, status, attempts, next_attempt_at, error, created_at, finished_at, updated_at, claimed_at, claim_token, batch_key, model, result_schema, mode, window_start FROM core_ai_tasks WHERE active_batch_key = ? AND status = 'pending' AND next_attempt_at > ? ORDER BY created_at DESC LIMIT 1{lock_suffix}"
+                    );
+                    let existing = tx
+                        .fetch_optional_task(
+                            &select_sql,
+                            &[Bind::Text(batch_key.clone()), Bind::Text(now_str.clone())],
+                        )
+                        .await?;
+                    if let Some(mut task) = existing {
+                        let mut messages: Vec<Value> =
+                            serde_json::from_str(&task.payload).map_err(|error| {
+                                AiQueueError::Json(format!("invalid batch payload: {error}"))
+                            })?;
+                        let duplicate_event = payload_event_id(&payload).is_some_and(|event_id| {
+                            messages
+                                .iter()
+                                .any(|item| payload_event_id(item) == Some(event_id))
+                        });
+                        if duplicate_event {
+                            return Ok(BatchTxResult::Existing(task.task_id, true));
+                        }
+                        messages.push(payload.clone());
+                        let combined = Value::Array(messages);
+                        let model_override = task
+                            .model
+                            .clone()
+                            .filter(|m| !m.trim().is_empty())
+                            .or_else(|| plan.model_override.clone());
+                        let request = self.build_request(
+                            descriptor,
+                            preprocessor,
+                            &combined,
+                            &plan,
+                            model_override.as_deref(),
+                            &config,
+                        )?;
+                        let prompt_hash = request.prompt_hash();
+                        let count = combined.as_array().map_or(0, Vec::len) as u32;
+                        let due_now = count >= plan.batch.max_messages;
+                        let next_attempt_at = if due_now {
+                            now_str.clone()
+                        } else {
+                            task.next_attempt_at
+                                .clone()
+                                .unwrap_or_else(|| now_str.clone())
+                        };
+                        tx.execute(
+                            "UPDATE core_ai_tasks SET payload = ?, prompt_hash = ?, next_attempt_at = ?, updated_at = ? WHERE task_id = ?",
+                            &[
+                                Bind::Text(combined.to_string()),
+                                Bind::Text(prompt_hash.clone()),
+                                Bind::Text(next_attempt_at),
+                                Bind::Text(now_str.clone()),
+                                Bind::Text(task.task_id.clone()),
+                            ],
+                        )
+                        .await?;
+                        // Keep active dedup keyed by the current payload hash.
+                        tx.execute(
+                            "DELETE FROM core_ai_active_dedup WHERE task_id = ? AND prompt_hash <> ?",
+                            &[
+                                Bind::Text(task.task_id.clone()),
+                                Bind::Text(prompt_hash.clone()),
+                            ],
+                        )
+                        .await?;
+                        let dedup_exists = tx
+                            .fetch_optional_string(
+                                "SELECT task_id FROM core_ai_active_dedup WHERE prompt_hash = ?",
+                                &[Bind::Text(prompt_hash.clone())],
+                            )
+                            .await?;
+                        if dedup_exists.is_none() {
+                            let _ = tx
+                                .insert_dedup(&prompt_hash, &task.task_id)
+                                .await?;
+                        }
+                        task.payload = combined.to_string();
+                        task.prompt_hash = prompt_hash;
+                        task.updated_at = Some(now_str);
+                        return Ok(BatchTxResult::Existing(task.task_id, false));
+                    }
+
+                    // The previous window may have expired but not been
+                    // claimed yet; detach its unique lock before opening a new
+                    // window in the same TX.
+                    tx.execute(
+                        "UPDATE core_ai_tasks SET active_batch_key = NULL WHERE active_batch_key = ? AND status = 'pending' AND next_attempt_at <= ?",
                         &[Bind::Text(batch_key.clone()), Bind::Text(now_str.clone())],
                     )
                     .await?;
-                if let Some(mut task) = existing {
-                    let mut messages: Vec<Value> =
-                        serde_json::from_str(&task.payload).map_err(|error| {
-                            AiQueueError::Json(format!("invalid batch payload: {error}"))
-                        })?;
-                    let duplicate_event = payload_event_id(&payload).is_some_and(|event_id| {
-                        messages.iter().any(|item| payload_event_id(item) == Some(event_id))
-                    });
-                    if duplicate_event {
-                        return Ok(BatchTxResult::Existing(task.task_id, true));
-                    }
-                    messages.push(payload.clone());
-                    let combined = Value::Array(messages);
-                    let model_override = task
-                        .model
-                        .clone()
-                        .filter(|m| !m.trim().is_empty())
-                        .or_else(|| plan.model_override.clone());
+
+                    let combined = Value::Array(vec![payload.clone()]);
                     let request = self.build_request(
                         descriptor,
                         preprocessor,
                         &combined,
                         &plan,
-                        model_override.as_deref(),
+                        plan.model_override.as_deref(),
                         &config,
                     )?;
                     let prompt_hash = request.prompt_hash();
-                    let count = combined.as_array().map_or(0, Vec::len) as u32;
-                    let due_now = count >= plan.batch.max_messages;
-                    let next_attempt_at = if due_now {
-                        now_str.clone()
-                    } else {
-                        task.next_attempt_at.clone().unwrap_or_else(|| now_str.clone())
-                    };
-                    tx.execute(
-                        "UPDATE core_ai_tasks SET payload = ?, prompt_hash = ?, next_attempt_at = ?, updated_at = ? WHERE task_id = ?",
-                        &[
-                            Bind::Text(combined.to_string()),
-                            Bind::Text(prompt_hash.clone()),
-                            Bind::Text(next_attempt_at),
-                            Bind::Text(now_str.clone()),
-                            Bind::Text(task.task_id.clone()),
-                        ],
-                    )
-                    .await?;
-                    // Keep active dedup keyed by the current payload hash.
-                    tx.execute(
-                        "DELETE FROM core_ai_active_dedup WHERE task_id = ? AND prompt_hash <> ?",
-                        &[Bind::Text(task.task_id.clone()), Bind::Text(prompt_hash.clone())],
-                    )
-                    .await?;
-                    let dedup_exists = tx
+                    if let Some(cached) =
+                        self.lookup_cache_in_tx(&mut tx, &prompt_hash, now).await?
+                    {
+                        return Ok(BatchTxResult::CacheHit(prompt_hash, cached));
+                    }
+                    if let Some(existing_id) = tx
                         .fetch_optional_string(
                             "SELECT task_id FROM core_ai_active_dedup WHERE prompt_hash = ?",
                             &[Bind::Text(prompt_hash.clone())],
                         )
-                        .await?;
-                    if dedup_exists.is_none() {
-                        tx.execute(
-                            "INSERT INTO core_ai_active_dedup (prompt_hash, task_id) VALUES (?, ?)",
-                            &[
-                                Bind::Text(prompt_hash.clone()),
-                                Bind::Text(task.task_id.clone()),
-                            ],
-                        )
-                        .await?;
+                        .await?
+                    {
+                        return Ok(BatchTxResult::Existing(existing_id, true));
                     }
-                    task.payload = combined.to_string();
-                    task.prompt_hash = prompt_hash;
-                    task.updated_at = Some(now_str);
-                    return Ok(BatchTxResult::Existing(task.task_id, false));
+                    let task_id = crate::new_ulid();
+                    let deadline = if plan.batch.max_messages <= 1
+                        || plan.batch.max_window_seconds == 0
+                    {
+                        now_str.clone()
+                    } else {
+                        format_ts(
+                            now + chrono::Duration::seconds(
+                                plan.batch.max_window_seconds as i64,
+                            ),
+                        )
+                    };
+                    let window_start =
+                        payload_window_start(&payload).unwrap_or_else(|| now.timestamp());
+                    let new_task = NewTask {
+                        task_id: task_id.clone(),
+                        plugin: plugin.clone(),
+                        preprocessor: preprocessor.to_string(),
+                        hook: plan.hook.clone(),
+                        chat_id: chat_id.clone(),
+                        project_id: project_id.clone(),
+                        payload: combined.to_string(),
+                        prompt_hash: prompt_hash.clone(),
+                        priority: plan.priority,
+                        created_at: now_str.clone(),
+                        next_attempt_at: deadline,
+                        batch_key: Some(batch_key.clone()),
+                        active_batch_key: Some(batch_key.clone()),
+                        cron_key: None,
+                        model: Some(request.model.clone()),
+                        result_schema: plan.schema.clone(),
+                        mode: Some("batch".to_string()),
+                        window_start: Some(window_start),
+                    };
+                    insert_task_tx(&mut tx, &new_task).await?;
+                    if !tx
+                        .insert_dedup(&prompt_hash, &task_id)
+                        .await?
+                    {
+                        return Ok(BatchTxResult::DedupConflict(prompt_hash));
+                    }
+                    Ok(BatchTxResult::Created(task_id, request))
                 }
+                .await;
+                match tx_result {
+                    Ok(BatchTxResult::Existing(task_id, dedup)) => {
+                        commit_tx(tx).await?;
+                        return Ok(EnqueueOutcome {
+                            task_id,
+                            cached: false,
+                            deduplicated: dedup,
+                        });
+                    }
+                    Ok(BatchTxResult::CacheHit(prompt_hash, cached)) => {
+                        commit_tx(tx).await?;
+                        let request = self.build_request(
+                            descriptor,
+                            preprocessor,
+                            &Value::Array(vec![payload.clone()]),
+                            &plan,
+                            plan.model_override.as_deref(),
+                            &config,
+                        )?;
+                        return self
+                            .serve_cache_hit(
+                                descriptor,
+                                &plugin,
+                                preprocessor,
+                                &prompt_hash,
+                                &cached,
+                                &request,
+                                plan.chat_id.as_deref(),
+                                plan.project_id.as_deref(),
+                                plan.schema.as_deref(),
+                                plan.hook.as_deref(),
+                                plan.priority,
+                            )
+                            .await;
+                    }
+                    Ok(BatchTxResult::Created(task_id, _request)) => {
+                        commit_tx(tx).await?;
+                        return Ok(EnqueueOutcome {
+                            task_id,
+                            cached: false,
+                            deduplicated: false,
+                        });
+                    }
+                    Ok(BatchTxResult::DedupConflict(prompt_hash)) => {
+                        rollback_tx(tx).await;
+                        if let Some(existing_id) =
+                            self.lookup_active_dedup_task(&prompt_hash).await?
+                        {
+                            return Ok(EnqueueOutcome {
+                                task_id: existing_id,
+                                cached: false,
+                                deduplicated: true,
+                            });
+                        }
+                        if attempt + 1 < MAX_TX_RETRIES {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            continue;
+                        }
+                        return Err(AiQueueError::InvalidParams(
+                            "batch active dedup conflict without winning task".into(),
+                        ));
+                    }
+                    Err(error) => {
+                        rollback_tx(tx).await;
+                        if error_is_unique_violation(&error) && attempt + 1 < MAX_TX_RETRIES {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+            return Err(AiQueueError::InvalidParams(
+                "batch enqueue retry budget exhausted".into(),
+            ));
+        }
 
-                let combined = Value::Array(vec![payload.clone()]);
-                let request = self.build_request(
-                    descriptor,
-                    preprocessor,
-                    &combined,
-                    &plan,
-                    plan.model_override.as_deref(),
-                    &config,
-                )?;
-                let prompt_hash = request.prompt_hash();
+        // per_message and cron tasks: one task row per payload.
+        let request = self.build_request(
+            descriptor,
+            preprocessor,
+            &payload,
+            &plan,
+            plan.model_override.as_deref(),
+            &config,
+        )?;
+        let prompt_hash = request.prompt_hash();
+        for attempt in 0..MAX_TX_RETRIES {
+            let now = Utc::now();
+            let now_str = format_ts(now);
+            let mut tx = begin_tx(&self.pool).await?;
+            let tx_result: Result<PerMessageTxResult, AiQueueError> = async {
+                if let Some(cron_key) = &plan.cron_key
+                    && let Some(existing_id) = tx
+                        .fetch_optional_string(
+                            "SELECT task_id FROM core_ai_tasks WHERE cron_key = ?",
+                            &[Bind::Text(cron_key.clone())],
+                        )
+                        .await?
+                {
+                    return Ok(PerMessageTxResult::Deduplicated(existing_id));
+                }
                 if let Some(cached) = self.lookup_cache_in_tx(&mut tx, &prompt_hash, now).await? {
-                    return Ok(BatchTxResult::CacheHit(prompt_hash, cached));
+                    return Ok(PerMessageTxResult::CacheHit(cached));
                 }
                 if let Some(existing_id) = tx
                     .fetch_optional_string(
@@ -418,15 +682,9 @@ impl AiQueue {
                     )
                     .await?
                 {
-                    return Ok(BatchTxResult::Existing(existing_id, true));
+                    return Ok(PerMessageTxResult::Deduplicated(existing_id));
                 }
                 let task_id = crate::new_ulid();
-                let deadline = if plan.batch.max_messages <= 1 {
-                    now_str.clone()
-                } else {
-                    format_ts(now + chrono::Duration::seconds(plan.batch.max_window_seconds as i64))
-                };
-                let window_start = payload_window_start(&payload).unwrap_or_else(|| now.timestamp());
                 let new_task = NewTask {
                     task_id: task_id.clone(),
                     plugin: plugin.clone(),
@@ -434,46 +692,46 @@ impl AiQueue {
                     hook: plan.hook.clone(),
                     chat_id: chat_id.clone(),
                     project_id: project_id.clone(),
-                    payload: combined.to_string(),
+                    payload: payload.to_string(),
                     prompt_hash: prompt_hash.clone(),
                     priority: plan.priority,
                     created_at: now_str.clone(),
-                    next_attempt_at: deadline,
-                    batch_key: Some(batch_key.clone()),
+                    next_attempt_at: now_str.clone(),
+                    batch_key: None,
+                    active_batch_key: None,
+                    cron_key: plan.cron_key.clone(),
                     model: Some(request.model.clone()),
                     result_schema: plan.schema.clone(),
-                    mode: Some("batch".to_string()),
-                    window_start: Some(window_start),
+                    mode: Some(plan.mode.clone()),
+                    window_start: payload_window_start(&payload).or(Some(now.timestamp())),
                 };
                 insert_task_tx(&mut tx, &new_task).await?;
-                tx.execute(
-                    "INSERT INTO core_ai_active_dedup (prompt_hash, task_id) VALUES (?, ?)",
-                    &[Bind::Text(prompt_hash.clone()), Bind::Text(task_id.clone())],
-                )
-                .await?;
-                Ok(BatchTxResult::Created(task_id, request))
+                if !tx.insert_dedup(&prompt_hash, &task_id).await? {
+                    return Ok(PerMessageTxResult::DedupConflict);
+                }
+                Ok(PerMessageTxResult::Created(task_id))
             }
             .await;
-            return match tx_result {
-                Ok(BatchTxResult::Existing(task_id, dedup)) => {
+            match tx_result {
+                Ok(PerMessageTxResult::Created(task_id)) => {
                     commit_tx(tx).await?;
-                    Ok(EnqueueOutcome {
+                    return Ok(EnqueueOutcome {
                         task_id,
                         cached: false,
-                        deduplicated: dedup,
-                    })
+                        deduplicated: false,
+                    });
                 }
-                Ok(BatchTxResult::CacheHit(prompt_hash, cached)) => {
+                Ok(PerMessageTxResult::Deduplicated(task_id)) => {
                     commit_tx(tx).await?;
-                    let request = self.build_request(
-                        descriptor,
-                        preprocessor,
-                        &Value::Array(vec![payload.clone()]),
-                        &plan,
-                        plan.model_override.as_deref(),
-                        &config,
-                    )?;
-                    let outcome = self
+                    return Ok(EnqueueOutcome {
+                        task_id,
+                        cached: false,
+                        deduplicated: true,
+                    });
+                }
+                Ok(PerMessageTxResult::CacheHit(cached)) => {
+                    commit_tx(tx).await?;
+                    return self
                         .serve_cache_hit(
                             descriptor,
                             &plugin,
@@ -487,121 +745,38 @@ impl AiQueue {
                             plan.hook.as_deref(),
                             plan.priority,
                         )
-                        .await?;
-                    Ok(outcome)
+                        .await;
                 }
-                Ok(BatchTxResult::Created(task_id, _request)) => {
-                    commit_tx(tx).await?;
-                    Ok(EnqueueOutcome {
-                        task_id,
-                        cached: false,
-                        deduplicated: false,
-                    })
+                Ok(PerMessageTxResult::DedupConflict) => {
+                    rollback_tx(tx).await;
+                    if let Some(existing_id) = self.lookup_active_dedup_task(&prompt_hash).await? {
+                        return Ok(EnqueueOutcome {
+                            task_id: existing_id,
+                            cached: false,
+                            deduplicated: true,
+                        });
+                    }
+                    if attempt + 1 < MAX_TX_RETRIES {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
+                    return Err(AiQueueError::InvalidParams(
+                        "active dedup conflict without winning task".into(),
+                    ));
                 }
                 Err(error) => {
                     rollback_tx(tx).await;
-                    Err(error)
+                    if error_is_unique_violation(&error) && attempt + 1 < MAX_TX_RETRIES {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
+                    return Err(error);
                 }
-            };
-        }
-
-        // per_message and cron tasks: one task row per payload.
-        if plan.mode == "cron" {
-            // Allow repeated cron runs with different scheduled_at payloads;
-            // dedup/cache still applies to identical payloads.
-        }
-        let request = self.build_request(
-            descriptor,
-            preprocessor,
-            &payload,
-            &plan,
-            plan.model_override.as_deref(),
-            &config,
-        )?;
-        let prompt_hash = request.prompt_hash();
-        let now = Utc::now();
-        let now_str = format_ts(now);
-        let mut tx = begin_tx(&self.pool).await?;
-        let tx_result: Result<PerMessageTxResult, AiQueueError> = async {
-            if let Some(cached) = self.lookup_cache_in_tx(&mut tx, &prompt_hash, now).await? {
-                return Ok(PerMessageTxResult::CacheHit(cached));
-            }
-            if let Some(existing_id) = tx
-                .fetch_optional_string(
-                    "SELECT task_id FROM core_ai_active_dedup WHERE prompt_hash = ?",
-                    &[Bind::Text(prompt_hash.clone())],
-                )
-                .await?
-            {
-                return Ok(PerMessageTxResult::Deduplicated(existing_id));
-            }
-            let task_id = crate::new_ulid();
-            let new_task = NewTask {
-                task_id: task_id.clone(),
-                plugin: plugin.clone(),
-                preprocessor: preprocessor.to_string(),
-                hook: plan.hook.clone(),
-                chat_id: chat_id.clone(),
-                project_id: project_id.clone(),
-                payload: payload.to_string(),
-                prompt_hash: prompt_hash.clone(),
-                priority: plan.priority,
-                created_at: now_str.clone(),
-                next_attempt_at: now_str.clone(),
-                batch_key: None,
-                model: Some(request.model.clone()),
-                result_schema: plan.schema.clone(),
-                mode: Some(plan.mode.clone()),
-                window_start: payload_window_start(&payload).or(Some(now.timestamp())),
-            };
-            insert_task_tx(&mut tx, &new_task).await?;
-            tx.execute(
-                "INSERT INTO core_ai_active_dedup (prompt_hash, task_id) VALUES (?, ?)",
-                &[Bind::Text(prompt_hash.clone()), Bind::Text(task_id.clone())],
-            )
-            .await?;
-            Ok(PerMessageTxResult::Created(task_id))
-        }
-        .await;
-        match tx_result {
-            Ok(PerMessageTxResult::Created(task_id)) => {
-                commit_tx(tx).await?;
-                Ok(EnqueueOutcome {
-                    task_id,
-                    cached: false,
-                    deduplicated: false,
-                })
-            }
-            Ok(PerMessageTxResult::Deduplicated(task_id)) => {
-                commit_tx(tx).await?;
-                Ok(EnqueueOutcome {
-                    task_id,
-                    cached: false,
-                    deduplicated: true,
-                })
-            }
-            Ok(PerMessageTxResult::CacheHit(cached)) => {
-                commit_tx(tx).await?;
-                self.serve_cache_hit(
-                    descriptor,
-                    &plugin,
-                    preprocessor,
-                    &prompt_hash,
-                    &cached,
-                    &request,
-                    plan.chat_id.as_deref(),
-                    plan.project_id.as_deref(),
-                    plan.schema.as_deref(),
-                    plan.hook.as_deref(),
-                    plan.priority,
-                )
-                .await
-            }
-            Err(error) => {
-                rollback_tx(tx).await;
-                Err(error)
             }
         }
+        Err(AiQueueError::InvalidParams(
+            "enqueue retry budget exhausted".into(),
+        ))
     }
 
     fn build_request(
@@ -724,6 +899,8 @@ impl AiQueue {
                 created_at: now.clone(),
                 next_attempt_at: now.clone(),
                 batch_key: None,
+                active_batch_key: None,
+                cron_key: None,
                 model: Some(cached.model.clone()),
                 result_schema: schema.map(str::to_owned),
                 mode: Some("per_message".to_string()),
@@ -806,24 +983,9 @@ impl AiQueue {
         task_id: &str,
         payload: &Value,
     ) -> Result<(), AiQueueError> {
-        let schema_name = match schema {
-            Some(name) => Some(name.to_string()),
-            None => {
-                let names = plugin_api.schema_names();
-                if names.len() == 1 {
-                    Some(names[0].to_string())
-                } else {
-                    None
-                }
-            }
-        };
-        let Some(schema_name) = schema_name else {
+        let Some((schema_name, table)) = resolve_mapper_target(plugin_api, schema)? else {
             return Ok(());
         };
-        let Some(compiled) = plugin_api.schema(&schema_name) else {
-            return Err(AiQueueError::Api(ApiError::UnknownSchema(schema_name)));
-        };
-        let table = compiled.table().to_string();
         let context = mapper_context(
             chat_id,
             project_id,
@@ -861,7 +1023,7 @@ impl AiQueue {
                 .await?;
             let affected = tx
                 .execute(
-                    "UPDATE core_ai_tasks SET status = 'pending', claim_token = NULL, claimed_at = NULL, next_attempt_at = ?, updated_at = ? WHERE status = 'running' AND (claimed_at IS NULL OR claimed_at < ?)",
+                    "UPDATE core_ai_tasks SET status = 'pending', claim_token = NULL, claimed_at = NULL, active_batch_key = NULL, next_attempt_at = ?, updated_at = ? WHERE status = 'running' AND (claimed_at IS NULL OR claimed_at < ?)",
                     &[
                         Bind::Text(now_str.clone()),
                         Bind::Text(now_str.clone()),
@@ -915,7 +1077,7 @@ impl AiQueue {
             };
             let affected = tx
                 .execute(
-                    "UPDATE core_ai_tasks SET status = 'running', claim_token = ?, claimed_at = ?, updated_at = ? WHERE task_id = ? AND status = 'pending'",
+                    "UPDATE core_ai_tasks SET status = 'running', claim_token = ?, claimed_at = ?, updated_at = ?, active_batch_key = NULL WHERE task_id = ? AND status = 'pending'",
                     &[
                         Bind::Text(claim_token.clone()),
                         Bind::Text(now_str.clone()),
@@ -975,7 +1137,7 @@ impl AiQueue {
             }
             let affected = tx
                 .execute(
-                    "UPDATE core_ai_tasks SET status = 'cancelled', finished_at = ?, updated_at = ?, claim_token = NULL, claimed_at = NULL WHERE task_id = ? AND status IN ('pending', 'running')",
+                    "UPDATE core_ai_tasks SET status = 'cancelled', finished_at = ?, updated_at = ?, claim_token = NULL, claimed_at = NULL, active_batch_key = NULL WHERE task_id = ? AND status IN ('pending', 'running')",
                     &[
                         Bind::Text(now.clone()),
                         Bind::Text(now.clone()),
@@ -1050,36 +1212,88 @@ impl AiQueue {
         };
         let task_id = claimed.task.task_id.clone();
         let claim_token = claimed.claim_token.clone();
-        let shutdown_triggered = if let Some(rx) = shutdown {
-            let limiter = self.limiter.clone();
-            let queue = self;
-            let execute_fut = async {
-                limiter.acquire().await;
-                queue.execute_claimed_task(claimed).await
-            };
-            tokio::pin!(execute_fut);
+        let limiter = self.limiter.clone();
+        let execute_fut = async {
+            limiter.acquire().await;
+            self.execute_claimed_task(claimed).await
+        };
+        tokio::pin!(execute_fut);
+
+        // Lease heartbeat: extends claimed_at while the worker waits for a
+        // rate-limit token or a slow HTTP/mapper operation completes.
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let (lost_tx, mut lost_rx) = watch::channel(false);
+        let hb_pool = self.pool.clone();
+        let hb_task_id = task_id.clone();
+        let hb_token = claim_token.clone();
+        let hb_every = self.heartbeat_interval();
+        let hb_handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    change = stop_rx.changed() => {
+                        let _ = change;
+                        break;
+                    }
+                    _ = tokio::time::sleep(hb_every) => {
+                        match extend_claim_with_pool(&hb_pool, &hb_task_id, &hb_token).await {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                let _ = lost_tx.send(true);
+                                break;
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    plugin = "core",
+                                    module = "ai_queue",
+                                    task_id = %hb_task_id,
+                                    error = %error,
+                                    "failed to extend AI task claim heartbeat"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut shutdown_triggered = false;
+        let mut claim_lost = false;
+        if let Some(rx) = shutdown {
             tokio::select! {
                 biased;
-                _ = rx.changed() => true,
+                change = rx.changed() => {
+                    let _ = change;
+                    shutdown_triggered = true;
+                }
+                change = lost_rx.changed() => {
+                    let _ = change;
+                    claim_lost = true;
+                }
                 result = &mut execute_fut => {
                     if let Err(error) = result {
                         tracing::error!(plugin = "core", module = "ai_queue", task_id = %task_id, error = %error, "AI task execution failed; requeueing");
                         self.requeue_claim(&task_id, &claim_token).await.ok();
                     }
-                    false
                 }
             }
         } else {
-            self.limiter.acquire().await;
-            match self.execute_claimed_task(claimed).await {
-                Ok(()) => false,
-                Err(error) => {
-                    tracing::error!(plugin = "core", module = "ai_queue", task_id = %task_id, error = %error, "AI task execution failed; requeueing");
-                    self.requeue_claim(&task_id, &claim_token).await.ok();
-                    false
+            tokio::select! {
+                biased;
+                change = lost_rx.changed() => {
+                    let _ = change;
+                    claim_lost = true;
+                }
+                result = &mut execute_fut => {
+                    if let Err(error) = result {
+                        tracing::error!(plugin = "core", module = "ai_queue", task_id = %task_id, error = %error, "AI task execution failed; requeueing");
+                        self.requeue_claim(&task_id, &claim_token).await.ok();
+                    }
                 }
             }
-        };
+        }
+        let _ = stop_tx.send(true);
+        let _ = hb_handle.await;
         if shutdown_triggered {
             self.requeue_claim(&task_id, &claim_token).await?;
             tracing::info!(
@@ -1087,6 +1301,14 @@ impl AiQueue {
                 module = "ai_queue",
                 task_id = %task_id,
                 "AI task returned to pending on graceful shutdown"
+            );
+        }
+        if claim_lost {
+            tracing::debug!(
+                plugin = "core",
+                module = "ai_queue",
+                task_id = %task_id,
+                "AI task claim lost/cancelled during execution; result discarded"
             );
         }
         Ok(true)
@@ -1097,7 +1319,7 @@ impl AiQueue {
         let mut tx = begin_tx(&self.pool).await?;
         let result = tx
             .execute(
-                "UPDATE core_ai_tasks SET status = 'pending', claim_token = NULL, claimed_at = NULL, next_attempt_at = ?, updated_at = ? WHERE task_id = ? AND status = 'running' AND claim_token = ?",
+                "UPDATE core_ai_tasks SET status = 'pending', claim_token = NULL, claimed_at = NULL, active_batch_key = NULL, next_attempt_at = ?, updated_at = ? WHERE task_id = ? AND status = 'running' AND claim_token = ?",
                 &[
                     Bind::Text(now_str.clone()),
                     Bind::Text(now_str.clone()),
@@ -1149,6 +1371,7 @@ impl AiQueue {
                     max_messages: self.queue_config.batch.max_messages,
                     max_window_seconds: self.queue_config.batch.max_window_seconds,
                 },
+                cron_key: None,
             };
             let plugin_config = effective_plugin_config(
                 &descriptor,
@@ -1202,6 +1425,15 @@ impl AiQueue {
                 self.emit_plugin_result(&plugin_api, event_payload).await;
                 Ok(())
             }
+            Err(QueueTaskError::ClaimLost) => {
+                tracing::debug!(
+                    plugin = %plugin,
+                    module = "ai_queue",
+                    task_id = %task.task_id,
+                    "AI task claim lost/cancelled before completion; result discarded"
+                );
+                Ok(())
+            }
             Err(error) => {
                 self.handle_task_failure(&task, &claim_token, &error, max_attempts)
                     .await
@@ -1223,22 +1455,20 @@ impl AiQueue {
                 .map(|d| d.timestamp())
                 .unwrap_or_else(|_| Utc::now().timestamp())
         });
-        self.apply_mapped_result(
-            &plugin_api,
-            &task.plugin,
-            &task.preprocessor,
-            task.result_schema.as_deref(),
-            &response.json,
+        let mapper_target = resolve_mapper_target(&plugin_api, task.result_schema.as_deref())
+            .map_err(|error| QueueTaskError::Queue(AiQueueError::Api(error)))?;
+        let context = mapper_context(
             task.chat_id.as_deref(),
             task.project_id.as_deref(),
             &response.model,
             window_start,
+            Some(&task.task_id),
+            &task.plugin,
+            &task.preprocessor,
             task.hook.as_deref(),
-            &task.task_id,
             payload,
-        )
-        .await
-        .map_err(QueueTaskError::Queue)?;
+        );
+        let api = plugin_api.with_context(context);
         let now = format_ts(Utc::now());
         let response_text = serde_json::to_string(&response.json)
             .map_err(|error| QueueTaskError::Json(error.to_string()))?;
@@ -1246,9 +1476,23 @@ impl AiQueue {
             .await
             .map_err(|error| QueueTaskError::Queue(error.into()))?;
         let result: Result<(), QueueTaskError> = async {
+            // Lock/verify the claim BEFORE any mapper write; mapper write,
+            // done transition, dedup cleanup and cache update share one TX.
+            if !tx
+                .lock_claim(&task.task_id, claim_token)
+                .await
+                .map_err(|error| QueueTaskError::Queue(error.into()))?
+            {
+                return Err(QueueTaskError::ClaimLost);
+            }
+            if let Some((schema_name, table)) = &mapper_target {
+                tx.insert_mapped_in_tx(&api, schema_name, table, &response.json)
+                    .await
+                    .map_err(|error| QueueTaskError::Queue(AiQueueError::Api(error)))?;
+            }
             let affected = tx
                 .execute(
-                    "UPDATE core_ai_tasks SET status = 'done', error = NULL, finished_at = ?, updated_at = ?, claim_token = NULL, claimed_at = NULL WHERE task_id = ? AND status = 'running' AND claim_token = ?",
+                    "UPDATE core_ai_tasks SET status = 'done', error = NULL, finished_at = ?, updated_at = ?, claim_token = NULL, claimed_at = NULL, active_batch_key = NULL WHERE task_id = ? AND status = 'running' AND claim_token = ?",
                     &[
                         Bind::Text(now.clone()),
                         Bind::Text(now.clone()),
@@ -1259,9 +1503,7 @@ impl AiQueue {
                 .await
                 .map_err(|error| QueueTaskError::Queue(error.into()))?;
             if affected == 0 {
-                return Err(QueueTaskError::Queue(AiQueueError::InvalidParams(
-                    "task claim lost before completion".into(),
-                )));
+                return Err(QueueTaskError::ClaimLost);
             }
             tx.execute(
                 "DELETE FROM core_ai_active_dedup WHERE prompt_hash = ? AND task_id = ?",
@@ -1322,13 +1564,13 @@ impl AiQueue {
         let now_str = format_ts(now);
         let error_text = error.to_string();
         let mut tx = begin_tx(&self.pool).await?;
-        let result: Result<(), AiQueueError> = async {
+        let result: Result<bool, AiQueueError> = async {
             if exhausted {
                 let affected = tx
                     .execute(
-                        "UPDATE core_ai_tasks SET status = 'failed', attempts = ?, error = ?, finished_at = ?, updated_at = ?, claim_token = NULL, claimed_at = NULL WHERE task_id = ? AND status = 'running' AND claim_token = ?",
+                        "UPDATE core_ai_tasks SET status = 'failed', attempts = ?, error = ?, finished_at = ?, updated_at = ?, claim_token = NULL, claimed_at = NULL, active_batch_key = NULL WHERE task_id = ? AND status = 'running' AND claim_token = ?",
                         &[
-                            Bind::Int(attempts),
+                            Bind::Int32(i32::try_from(attempts).unwrap_or(i32::MAX)),
                             Bind::Text(error_text.clone()),
                             Bind::Text(now_str.clone()),
                             Bind::Text(now_str.clone()),
@@ -1338,9 +1580,7 @@ impl AiQueue {
                     )
                     .await?;
                 if affected == 0 {
-                    return Err(AiQueueError::InvalidParams(
-                        "task claim lost before failure update".into(),
-                    ));
+                    return Ok(false);
                 }
                 tx.execute(
                     "DELETE FROM core_ai_active_dedup WHERE prompt_hash = ? AND task_id = ?",
@@ -1370,12 +1610,15 @@ impl AiQueue {
                 }
             } else {
                 let delay = self.backoff_delay(attempts as u32);
-                let next_attempt_at = format_ts(now + chrono::Duration::from_std(delay).unwrap_or_else(|_| chrono::Duration::seconds(0)));
+                let next_attempt_at = format_ts(
+                    now + chrono::Duration::from_std(delay)
+                        .unwrap_or_else(|_| chrono::Duration::seconds(0)),
+                );
                 let affected = tx
                     .execute(
-                        "UPDATE core_ai_tasks SET status = 'pending', attempts = ?, error = ?, next_attempt_at = ?, updated_at = ?, claim_token = NULL, claimed_at = NULL WHERE task_id = ? AND status = 'running' AND claim_token = ?",
+                        "UPDATE core_ai_tasks SET status = 'pending', attempts = ?, error = ?, next_attempt_at = ?, updated_at = ?, claim_token = NULL, claimed_at = NULL, active_batch_key = NULL WHERE task_id = ? AND status = 'running' AND claim_token = ?",
                         &[
-                            Bind::Int(attempts),
+                            Bind::Int32(i32::try_from(attempts).unwrap_or(i32::MAX)),
                             Bind::Text(error_text.clone()),
                             Bind::Text(next_attempt_at),
                             Bind::Text(now_str.clone()),
@@ -1385,16 +1628,14 @@ impl AiQueue {
                     )
                     .await?;
                 if affected == 0 {
-                    return Err(AiQueueError::InvalidParams(
-                        "task claim lost before retry update".into(),
-                    ));
+                    return Ok(false);
                 }
             }
-            Ok(())
+            Ok(true)
         }
         .await;
         match result {
-            Ok(()) => {
+            Ok(true) => {
                 commit_tx(tx).await?;
                 if exhausted {
                     tracing::error!(
@@ -1419,6 +1660,16 @@ impl AiQueue {
                         "AI task failed; scheduled retry"
                     );
                 }
+                Ok(())
+            }
+            Ok(false) => {
+                rollback_tx(tx).await;
+                tracing::debug!(
+                    plugin = %task.plugin,
+                    module = "ai_queue",
+                    task_id = %task.task_id,
+                    "AI task claim lost/cancelled before failure update; task not modified"
+                );
                 Ok(())
             }
             Err(error) => {
@@ -1446,6 +1697,9 @@ impl AiQueue {
     /// stored cron task for that plugin/preprocessor/hook is older than the
     /// configured interval. Restart-safe because the anchor is read from DB.
     pub async fn tick_cron(&self) -> Result<Vec<TaskId>, AiQueueError> {
+        if !self.is_operational() {
+            return Ok(Vec::new());
+        }
         let descriptors: Vec<PluginDescriptor> = self
             .descriptors
             .read()
@@ -1459,7 +1713,7 @@ impl AiQueue {
                 if hook.handler == "internal" {
                     continue;
                 }
-                let Ok(file) = read_hook_file(&descriptor, &hook.handler) else {
+                let Ok(file) = self.cached_hook_file(&descriptor, &hook.handler) else {
                     continue;
                 };
                 for handler in hook_handlers(&file) {
@@ -1483,25 +1737,29 @@ impl AiQueue {
                     }
                     let interval = cron_interval_from(handler.cron.as_ref(), &config).unwrap_or(60);
                     let now = Utc::now();
-                    let mut tx = begin_tx(&self.pool).await?;
-                    let last = tx
-                        .fetch_optional_string(
-                            "SELECT created_at FROM core_ai_tasks WHERE plugin = ? AND preprocessor = ? AND hook = ? AND mode = 'cron' ORDER BY created_at DESC LIMIT 1",
-                            &[
-                                Bind::Text(descriptor.manifest.name.clone()),
-                                Bind::Text(preprocessor.clone()),
-                                Bind::Text(hook.event.clone()),
-                            ],
-                        )
-                        .await;
-                    let last = match last {
-                        Ok(value) => value,
-                        Err(error) => {
-                            rollback_tx(tx).await;
-                            return Err(error.into());
+                    let last = {
+                        let mut tx = begin_tx(&self.pool).await?;
+                        let last = tx
+                            .fetch_optional_string(
+                                "SELECT created_at FROM core_ai_tasks WHERE plugin = ? AND preprocessor = ? AND hook = ? AND mode = 'cron' ORDER BY created_at DESC LIMIT 1",
+                                &[
+                                    Bind::Text(descriptor.manifest.name.clone()),
+                                    Bind::Text(preprocessor.clone()),
+                                    Bind::Text(hook.event.clone()),
+                                ],
+                            )
+                            .await;
+                        match last {
+                            Ok(value) => {
+                                commit_tx(tx).await?;
+                                value
+                            }
+                            Err(error) => {
+                                rollback_tx(tx).await;
+                                return Err(error.into());
+                            }
                         }
                     };
-                    commit_tx(tx).await.ok();
                     let due = match last
                         .as_deref()
                         .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
@@ -1515,6 +1773,15 @@ impl AiQueue {
                     if !due {
                         continue;
                     }
+                    let cron_key = stable_key(
+                        "cron",
+                        &[
+                            &descriptor.manifest.name,
+                            &preprocessor,
+                            &hook.event,
+                            last.as_deref().unwrap_or("initial"),
+                        ],
+                    );
                     let mut opts = EnqueueOpts {
                         priority: handler.priority,
                         model: handler.model.clone(),
@@ -1525,6 +1792,7 @@ impl AiQueue {
                     opts.extra = Some(json!({
                         "mode": "cron",
                         "cron": {"interval_s": interval},
+                        "cron_key": cron_key,
                     }));
                     let outcome = self
                         .enqueue_for_plugin(
@@ -1552,8 +1820,9 @@ impl AiQueue {
         handler_path: &str,
         event: &HookEvent,
     ) -> Result<Vec<EnqueueOutcome>, AiQueueError> {
+        self.operational()?;
         let descriptor = self.ensure_descriptor(plugin)?;
-        let file = read_hook_file(&descriptor, handler_path)?;
+        let file = self.cached_hook_file(&descriptor, handler_path)?;
         let mut payload = event.payload.clone();
         if let Some(object) = payload.as_object_mut() {
             let chat_id = object
@@ -1720,18 +1989,23 @@ impl AiQueue {
 
     async fn worker_loop(self: Arc<Self>, worker_id: u32, mut shutdown: watch::Receiver<bool>) {
         let poll = Duration::from_millis(self.queue_config.poll_interval_ms.max(1));
+        let cron_every = Duration::from_secs(1);
+        let mut last_cron_tick: Option<Instant> = None;
         loop {
-            if *shutdown.borrow() {
+            if *shutdown.borrow() || shutdown.has_changed().is_err() {
                 break;
             }
-            if let Err(error) = self.tick_cron().await {
-                tracing::warn!(
-                    plugin = "core",
-                    module = "ai_queue",
-                    worker = worker_id,
-                    error = %error,
-                    "AI queue cron tick failed"
-                );
+            if last_cron_tick.is_none_or(|at| at.elapsed() >= cron_every) {
+                last_cron_tick = Some(Instant::now());
+                if let Err(error) = self.tick_cron().await {
+                    tracing::warn!(
+                        plugin = "core",
+                        module = "ai_queue",
+                        worker = worker_id,
+                        error = %error,
+                        "AI queue cron tick failed"
+                    );
+                }
             }
             let processed = self.run_once_inner(Some(&mut shutdown)).await;
             match processed {
@@ -1775,6 +2049,15 @@ impl WorkerHandle {
         for task in self.tasks.drain(..) {
             let _ = task.await;
         }
+    }
+}
+
+impl Drop for WorkerHandle {
+    fn drop(&mut self) {
+        // Dropping the handle without calling shutdown must still stop the
+        // workers (and return in-flight tasks to pending), not leave them in a
+        // closed-channel busy loop.
+        let _ = self.shutdown_tx.send(true);
     }
 }
 
@@ -1914,6 +2197,7 @@ struct EnqueuePlan {
     project_id: Option<String>,
     mode: String,
     batch: BatchSpec,
+    cron_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1926,12 +2210,14 @@ enum BatchTxResult {
     Existing(String, bool),
     CacheHit(String, CachedResponse),
     Created(String, AiRequest),
+    DedupConflict(String),
 }
 
 enum PerMessageTxResult {
     Created(String),
     Deduplicated(String),
     CacheHit(CachedResponse),
+    DedupConflict,
 }
 
 struct CachedResponse {
@@ -1952,6 +2238,8 @@ struct NewTask {
     created_at: String,
     next_attempt_at: String,
     batch_key: Option<String>,
+    active_batch_key: Option<String>,
+    cron_key: Option<String>,
     model: Option<String>,
     result_schema: Option<String>,
     mode: Option<String>,
@@ -1963,6 +2251,9 @@ enum QueueTaskError {
     Ai(AiError),
     Queue(AiQueueError),
     Json(String),
+    /// The running claim was cancelled/reassigned; result must be discarded
+    /// without writing mapper/cache/failure state.
+    ClaimLost,
 }
 
 impl std::fmt::Display for QueueTaskError {
@@ -1971,6 +2262,7 @@ impl std::fmt::Display for QueueTaskError {
             QueueTaskError::Ai(error) => write!(f, "{error}"),
             QueueTaskError::Queue(error) => write!(f, "{error}"),
             QueueTaskError::Json(error) => write!(f, "JSON error: {error}"),
+            QueueTaskError::ClaimLost => write!(f, "task claim lost"),
         }
     }
 }
@@ -1996,7 +2288,7 @@ impl QueueTaskError {
                 ),
                 _ => false,
             },
-            QueueTaskError::Json(_) => false,
+            QueueTaskError::Json(_) | QueueTaskError::ClaimLost => false,
         }
     }
 }
@@ -2341,6 +2633,92 @@ fn now_iso() -> String {
     format_ts(Utc::now())
 }
 
+fn resolve_mapper_target(
+    plugin_api: &PluginApi,
+    schema: Option<&str>,
+) -> Result<Option<(String, String)>, ApiError> {
+    let schema_name = match schema {
+        Some(name) => Some(name.to_string()),
+        None => {
+            let names = plugin_api.schema_names();
+            if names.len() == 1 {
+                Some(names[0].to_string())
+            } else {
+                None
+            }
+        }
+    };
+    let Some(schema_name) = schema_name else {
+        return Ok(None);
+    };
+    let Some(compiled) = plugin_api.schema(&schema_name) else {
+        return Err(ApiError::UnknownSchema(schema_name));
+    };
+    Ok(Some((schema_name, compiled.table().to_string())))
+}
+
+fn stable_key(prefix: &str, parts: &[&str]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(prefix.as_bytes());
+    for part in parts {
+        hasher.update([0]);
+        hasher.update(part.as_bytes());
+    }
+    format!("{prefix}:{}", hex::encode(hasher.finalize()))
+}
+
+fn is_sqlx_unique_violation(error: &sqlx::Error) -> bool {
+    match error {
+        sqlx::Error::Database(database) => {
+            let code = database.code().unwrap_or_default();
+            matches!(code.as_ref(), "23505" | "23000" | "1062" | "1555" | "2067")
+                || database.message().to_ascii_lowercase().contains("unique")
+                || database
+                    .message()
+                    .to_ascii_lowercase()
+                    .contains("duplicate")
+        }
+        _ => false,
+    }
+}
+
+fn error_is_unique_violation(error: &AiQueueError) -> bool {
+    match error {
+        AiQueueError::Db(error) => is_sqlx_unique_violation(error),
+        _ => false,
+    }
+}
+
+async fn extend_claim_with_pool(
+    pool: &DbPool,
+    task_id: &str,
+    claim_token: &str,
+) -> Result<bool, AiQueueError> {
+    let now = format_ts(Utc::now());
+    let mut tx = begin_tx(pool).await?;
+    let result = tx
+        .execute(
+            "UPDATE core_ai_tasks SET claimed_at = ?, updated_at = ? WHERE task_id = ? AND status = 'running' AND claim_token = ?",
+            &[
+                Bind::Text(now.clone()),
+                Bind::Text(now),
+                Bind::Text(task_id.to_string()),
+                Bind::Text(claim_token.to_string()),
+            ],
+        )
+        .await;
+    match result {
+        Ok(affected) => {
+            commit_tx(tx).await?;
+            Ok(affected == 1)
+        }
+        Err(error) => {
+            rollback_tx(tx).await;
+            Err(error.into())
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Dialect-unified SQL transaction helper (single place for placeholders/binds)
 // ---------------------------------------------------------------------------
@@ -2348,8 +2726,8 @@ fn now_iso() -> String {
 enum Bind {
     Text(String),
     OptText(Option<String>),
-    Int(i64),
-    OptInt(Option<i64>),
+    Int32(i32),
+    OptInt64(Option<i64>),
     Bool(bool),
 }
 
@@ -2378,8 +2756,8 @@ macro_rules! apply_binds {
             query = match bind {
                 Bind::Text(value) => query.bind(value.as_str()),
                 Bind::OptText(value) => query.bind(value.as_deref()),
-                Bind::Int(value) => query.bind(*value),
-                Bind::OptInt(value) => query.bind(*value),
+                Bind::Int32(value) => query.bind(*value),
+                Bind::OptInt64(value) => query.bind(*value),
                 Bind::Bool(value) => query.bind(*value),
             };
         }
@@ -2388,7 +2766,7 @@ macro_rules! apply_binds {
 }
 
 macro_rules! task_from_row {
-    ($row:expr, $int:ty) => {{
+    ($row:expr, $int:ty, $big:ty) => {{
         Ok::<TaskRow, sqlx::Error>(TaskRow {
             task_id: $row.try_get("task_id")?,
             plugin: $row.try_get("plugin")?,
@@ -2413,16 +2791,16 @@ macro_rules! task_from_row {
             result_schema: $row.try_get("result_schema")?,
             mode: $row.try_get("mode")?,
             window_start: $row
-                .try_get::<Option<$int>, _>("window_start")?
+                .try_get::<Option<$big>, _>("window_start")?
                 .map(|value| value as i64),
         })
     }};
 }
 
 enum Tx {
-    Sqlite(PoolConnection<Sqlite>),
-    Postgres(PoolConnection<Postgres>),
-    MySql(PoolConnection<MySql>),
+    Sqlite(sqlx::Transaction<'static, Sqlite>),
+    Postgres(sqlx::Transaction<'static, Postgres>),
+    MySql(sqlx::Transaction<'static, MySql>),
 }
 
 impl Tx {
@@ -2510,17 +2888,17 @@ impl Tx {
             Tx::Sqlite(conn) => {
                 let query = apply_binds!(sqlx::query(&sql), binds);
                 let row = query.fetch_optional(&mut **conn).await?;
-                row.map(|row| task_from_row!(row, i64)).transpose()
+                row.map(|row| task_from_row!(row, i64, i64)).transpose()
             }
             Tx::Postgres(conn) => {
                 let query = apply_binds!(sqlx::query(&sql), binds);
                 let row = query.fetch_optional(&mut **conn).await?;
-                row.map(|row| task_from_row!(row, i32)).transpose()
+                row.map(|row| task_from_row!(row, i32, i64)).transpose()
             }
             Tx::MySql(conn) => {
                 let query = apply_binds!(sqlx::query(&sql), binds);
                 let row = query.fetch_optional(&mut **conn).await?;
-                row.map(|row| task_from_row!(row, i64)).transpose()
+                row.map(|row| task_from_row!(row, i32, i64)).transpose()
             }
         }
     }
@@ -2595,6 +2973,79 @@ impl Tx {
             }
         }
     }
+
+    async fn insert_dedup(
+        &mut self,
+        prompt_hash: &str,
+        task_id: &str,
+    ) -> Result<bool, sqlx::Error> {
+        let sql = match self.dialect() {
+            Dialect::Sqlite | Dialect::Postgres => {
+                "INSERT INTO core_ai_active_dedup (prompt_hash, task_id) VALUES (?, ?) ON CONFLICT (prompt_hash) DO NOTHING"
+            }
+            Dialect::MySql => {
+                "INSERT IGNORE INTO core_ai_active_dedup (prompt_hash, task_id) VALUES (?, ?)"
+            }
+        };
+        let affected = self
+            .execute(
+                sql,
+                &[
+                    Bind::Text(prompt_hash.to_string()),
+                    Bind::Text(task_id.to_string()),
+                ],
+            )
+            .await?;
+        Ok(affected == 1)
+    }
+
+    async fn lock_claim(&mut self, task_id: &str, claim_token: &str) -> Result<bool, sqlx::Error> {
+        let sql = match self.dialect() {
+            Dialect::Sqlite => {
+                "SELECT task_id FROM core_ai_tasks WHERE task_id = ? AND status = 'running' AND claim_token = ?"
+            }
+            Dialect::Postgres | Dialect::MySql => {
+                "SELECT task_id FROM core_ai_tasks WHERE task_id = ? AND status = 'running' AND claim_token = ? FOR UPDATE"
+            }
+        };
+        Ok(self
+            .fetch_optional_string(
+                sql,
+                &[
+                    Bind::Text(task_id.to_string()),
+                    Bind::Text(claim_token.to_string()),
+                ],
+            )
+            .await?
+            .is_some())
+    }
+
+    async fn insert_mapped_in_tx(
+        &mut self,
+        api: &PluginApi,
+        schema: &str,
+        table: &str,
+        json: &Value,
+    ) -> Result<(), ApiError> {
+        match self {
+            Tx::Sqlite(tx) => {
+                let mut hook_tx = crate::ingest::HookTx::Sqlite(tx);
+                api.insert_mapped_in_tx(&mut hook_tx, schema, table, json)
+                    .await?;
+            }
+            Tx::Postgres(tx) => {
+                let mut hook_tx = crate::ingest::HookTx::Postgres(tx);
+                api.insert_mapped_in_tx(&mut hook_tx, schema, table, json)
+                    .await?;
+            }
+            Tx::MySql(tx) => {
+                let mut hook_tx = crate::ingest::HookTx::MySql(tx);
+                api.insert_mapped_in_tx(&mut hook_tx, schema, table, json)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
 }
 
 struct CachedRow {
@@ -2606,43 +3057,33 @@ struct CachedRow {
 }
 
 async fn begin_tx(pool: &DbPool) -> Result<Tx, sqlx::Error> {
+    // sqlx Transaction owns rollback-on-drop, so cancellation of a future
+    // holding Tx never returns a connection with a leaked open transaction.
     match pool {
-        DbPool::Sqlite(pool) => {
-            let mut conn = pool.acquire().await?;
-            sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
-            Ok(Tx::Sqlite(conn))
-        }
-        DbPool::Postgres(pool) => {
-            let mut conn = pool.acquire().await?;
-            sqlx::query("BEGIN").execute(&mut *conn).await?;
-            Ok(Tx::Postgres(conn))
-        }
-        DbPool::MySql(pool) => {
-            let mut conn = pool.acquire().await?;
-            sqlx::query("START TRANSACTION").execute(&mut *conn).await?;
-            Ok(Tx::MySql(conn))
-        }
+        DbPool::Sqlite(pool) => Ok(Tx::Sqlite(pool.begin_with("BEGIN IMMEDIATE").await?)),
+        DbPool::Postgres(pool) => Ok(Tx::Postgres(pool.begin().await?)),
+        DbPool::MySql(pool) => Ok(Tx::MySql(pool.begin().await?)),
     }
 }
 
 async fn commit_tx(tx: Tx) -> Result<(), sqlx::Error> {
     match tx {
-        Tx::Sqlite(mut conn) => sqlx::query("COMMIT").execute(&mut *conn).await.map(|_| ()),
-        Tx::Postgres(mut conn) => sqlx::query("COMMIT").execute(&mut *conn).await.map(|_| ()),
-        Tx::MySql(mut conn) => sqlx::query("COMMIT").execute(&mut *conn).await.map(|_| ()),
+        Tx::Sqlite(tx) => tx.commit().await,
+        Tx::Postgres(tx) => tx.commit().await,
+        Tx::MySql(tx) => tx.commit().await,
     }
 }
 
 async fn rollback_tx(tx: Tx) {
     match tx {
-        Tx::Sqlite(mut conn) => {
-            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+        Tx::Sqlite(tx) => {
+            let _ = tx.rollback().await;
         }
-        Tx::Postgres(mut conn) => {
-            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+        Tx::Postgres(tx) => {
+            let _ = tx.rollback().await;
         }
-        Tx::MySql(mut conn) => {
-            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+        Tx::MySql(tx) => {
+            let _ = tx.rollback().await;
         }
     }
 }
@@ -2650,7 +3091,7 @@ async fn rollback_tx(tx: Tx) {
 async fn insert_task_tx(tx: &mut Tx, task: &NewTask) -> Result<(), AiQueueError> {
     let now = now_iso();
     tx.execute(
-        "INSERT INTO core_ai_tasks (task_id, plugin, preprocessor, hook, chat_id, project_id, payload, prompt_hash, priority, status, attempts, next_attempt_at, error, created_at, finished_at, updated_at, claimed_at, claim_token, batch_key, model, result_schema, mode, window_start) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL, ?, NULL, ?, NULL, NULL, ?, ?, ?, ?, ?)",
+        "INSERT INTO core_ai_tasks (task_id, plugin, preprocessor, hook, chat_id, project_id, payload, prompt_hash, priority, status, attempts, next_attempt_at, error, created_at, finished_at, updated_at, claimed_at, claim_token, batch_key, model, result_schema, mode, window_start, active_batch_key, cron_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL, ?, NULL, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?)",
         &[
             Bind::Text(task.task_id.clone()),
             Bind::Text(task.plugin.clone()),
@@ -2660,7 +3101,7 @@ async fn insert_task_tx(tx: &mut Tx, task: &NewTask) -> Result<(), AiQueueError>
             Bind::OptText(task.project_id.clone()),
             Bind::Text(task.payload.clone()),
             Bind::Text(task.prompt_hash.clone()),
-            Bind::Int(task.priority),
+            Bind::Int32(i32::try_from(task.priority).unwrap_or(i32::MAX)),
             Bind::Text(task.next_attempt_at.clone()),
             Bind::Text(task.created_at.clone()),
             Bind::Text(now.clone()),
@@ -2668,7 +3109,9 @@ async fn insert_task_tx(tx: &mut Tx, task: &NewTask) -> Result<(), AiQueueError>
             Bind::OptText(task.model.clone()),
             Bind::OptText(task.result_schema.clone()),
             Bind::OptText(task.mode.clone()),
-            Bind::OptInt(task.window_start),
+            Bind::OptInt64(task.window_start),
+            Bind::OptText(task.active_batch_key.clone()),
+            Bind::OptText(task.cron_key.clone()),
         ],
     )
     .await?;
@@ -3014,4 +3457,78 @@ fn eval_condition(condition: &str, payload: &Value, config: &Value) -> Result<bo
 pub fn hash_json(value: &Value) -> String {
     let payload = serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
     hex::encode(Sha256::digest(payload.as_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dropped_transaction_rolls_back_and_connection_is_reusable() {
+        let dir = std::env::temp_dir().join(format!(
+            "se-memory-ai-tx-drop-{}",
+            crate::new_ulid().to_lowercase()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = AppConfig::default();
+        config.db.sqlite.path = dir.join("db.sqlite").display().to_string();
+        let pool = crate::db::init(
+            &config,
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations"),
+        )
+        .await
+        .unwrap();
+        let queue = AiQueue::from_config(pool.clone(), &config, None, None);
+
+        // Simulate cancellation/shutdown while a DB operation holds a Tx:
+        // sqlx Transaction must roll back on drop and not leak an open tx.
+        {
+            let mut tx = begin_tx(&queue.pool).await.unwrap();
+            tx.execute(
+                "INSERT INTO core_ai_cache (prompt_hash, model, response, created_at) VALUES (?, ?, ?, ?)",
+                &[
+                    Bind::Text("dropped-hash".into()),
+                    Bind::Text("model".into()),
+                    Bind::Text("{}".into()),
+                    Bind::Text(now_iso()),
+                ],
+            )
+            .await
+            .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            queue
+                .pool
+                .fetch("SELECT COUNT(*) FROM core_ai_cache")
+                .await
+                .unwrap(),
+            0
+        );
+
+        // The pool/connection is still usable for a fresh committed tx.
+        let mut tx = begin_tx(&queue.pool).await.unwrap();
+        tx.execute(
+            "INSERT INTO core_ai_cache (prompt_hash, model, response, created_at) VALUES (?, ?, ?, ?)",
+            &[
+                Bind::Text("committed-hash".into()),
+                Bind::Text("model".into()),
+                Bind::Text("{}".into()),
+                Bind::Text(now_iso()),
+            ],
+        )
+        .await
+        .unwrap();
+        commit_tx(tx).await.unwrap();
+        assert_eq!(
+            queue
+                .pool
+                .fetch("SELECT COUNT(*) FROM core_ai_cache")
+                .await
+                .unwrap(),
+            1
+        );
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
