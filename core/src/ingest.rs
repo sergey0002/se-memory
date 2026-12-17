@@ -278,7 +278,7 @@ impl<'a, H: HookDispatcher> Ingestor<'a, H> {
     ) -> Result<IngestReport, IngestError> {
         let (report, attachments) = match self.pool {
             DbPool::Sqlite(pool) => {
-                let mut tx = pool.begin().await?;
+                let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
                 let (report, attachments) =
                     write_batch_sqlite(&mut tx, self.pool.dialect(), source_id, provenance, events)
                         .await?;
@@ -364,7 +364,7 @@ impl<'a, H: HookDispatcher> Ingestor<'a, H> {
 
         match self.pool {
             DbPool::Sqlite(pool) => {
-                let mut tx = pool.begin().await?;
+                let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
                 if let Some(existing) = reserve_send_sqlite(&mut tx, send).await? {
                     tx.rollback().await?;
                     return Ok(existing);

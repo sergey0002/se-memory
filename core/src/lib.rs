@@ -36,6 +36,7 @@ pub mod plugin_tools;
 pub mod plugins;
 pub mod projects;
 pub mod repo;
+pub mod session_mcp;
 pub mod session_protocol;
 pub mod sessions;
 pub mod sink;
@@ -72,9 +73,13 @@ pub use repo::{
     Hit, MessageFilters, Repository, SearchFilters, SearchMatch, SearchOutcome, SearchProvider,
 };
 
+pub use session_mcp::{
+    SessionMcpError, project_brief, project_recall, rebuild_brief, rebuild_summary_nodes,
+    session_brief, session_expand, session_note, session_recall, session_status, session_timeline,
+};
 pub use session_protocol::{
-    CompactionInput, ProtocolError, create_pre_compact_checkpoint, list_compactions,
-    post_compact_context_json, rebuild_session_state, record_compaction,
+    CompactionInput, ProtocolError, create_agent_checkpoint, create_pre_compact_checkpoint,
+    list_compactions, post_compact_context_json, rebuild_session_state, record_compaction,
 };
 pub use tailer::{FileCursor, ScanReport, Tailer, TailerError};
 pub use tokens::{HeuristicTokenEstimator, TokenEstimator, salience_for};

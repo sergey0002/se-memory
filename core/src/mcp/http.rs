@@ -22,6 +22,7 @@ use rmcp::transport::streamable_http_server::session::local::LocalSessionManager
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::json;
 
+use crate::config::SessionToolsConfig;
 use crate::db::DbPool;
 use crate::mcp::server::ChatSinkMcp;
 use crate::plugin_tools::PluginToolRegistry;
@@ -149,15 +150,44 @@ pub fn router_with_registry(
     bearer_token: impl Into<String>,
     registry: PluginToolRegistry,
 ) -> Router {
+    router_with_registry_and_session_tools(
+        pool,
+        bearer_token,
+        registry,
+        SessionToolsConfig::default(),
+    )
+}
+
+/// Same as [`router_with_registry`] with explicit session-tool budgets/caps
+/// from `config.session_tools` (task 20).
+pub fn router_with_registry_and_session_tools(
+    pool: Arc<DbPool>,
+    bearer_token: impl Into<String>,
+    registry: PluginToolRegistry,
+    session_tools: SessionToolsConfig,
+) -> Router {
+    router_with_registry_session_tools_and_ai(pool, bearer_token, registry, session_tools, None)
+}
+
+/// Full variant with session tools config and optional AI summary context
+/// (task 20 lifecycle wiring).
+pub fn router_with_registry_session_tools_and_ai(
+    pool: Arc<DbPool>,
+    bearer_token: impl Into<String>,
+    registry: PluginToolRegistry,
+    session_tools: SessionToolsConfig,
+    ai_summary: Option<crate::session_mcp::SummaryAiContext>,
+) -> Router {
     let expected: Arc<str> = Arc::from(bearer_token.into());
     let config = StreamableHttpServerConfig::default().with_json_response(true);
     let service_pool = pool.clone();
     let service: McpHttpService = StreamableHttpService::new(
         move || {
-            Ok(ChatSinkMcp::with_registry(
-                service_pool.clone(),
-                registry.clone(),
-            ))
+            Ok(
+                ChatSinkMcp::with_registry(service_pool.clone(), registry.clone())
+                    .with_session_tools_config(session_tools.clone())
+                    .with_ai_summary_context(ai_summary.clone()),
+            )
         },
         Arc::new(LocalSessionManager::default()),
         config,

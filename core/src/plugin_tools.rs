@@ -39,6 +39,16 @@ const CORE_TOOL_NAMES: &[&str] = &[
     "list_participants",
     "get_chat_info",
     "session_whoami",
+    "session_brief",
+    "session_recall",
+    "session_timeline",
+    "session_expand",
+    "session_note",
+    "session_checkpoint",
+    "session_resume",
+    "session_status",
+    "project_recall",
+    "project_brief",
 ];
 
 #[derive(Debug, Deserialize)]

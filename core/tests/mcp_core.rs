@@ -1490,12 +1490,27 @@ async fn http_transport_requires_bearer_and_serves_mcp_core_tools() {
             "list_participants",
             "list_projects",
             "list_sources",
+            "project_brief",
+            "project_recall",
             "search_messages",
+            "session_brief",
+            "session_checkpoint",
+            "session_expand",
+            "session_note",
+            "session_recall",
+            "session_resume",
+            "session_status",
+            "session_timeline",
             "session_whoami",
         ]
     );
     for tool in tools_list {
-        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        let name = tool["name"].as_str().unwrap();
+        let expected_read_only = !matches!(name, "session_note" | "session_checkpoint");
+        assert_eq!(
+            tool["annotations"]["readOnlyHint"], expected_read_only,
+            "tool={name}"
+        );
         assert!(!tool["description"].as_str().unwrap().is_empty());
         assert!(tool["inputSchema"].is_object());
     }

@@ -20,14 +20,14 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-static SCAN_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+pub(crate) static SCAN_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 use chrono::Utc;
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
-use crate::config::TailerConfig;
+use crate::config::{SessionToolsConfig, TailerConfig};
 use crate::db::{DbError, DbPool, Dialect};
 use crate::ingest::{IngestError, Ingestor};
 use crate::sessions::{AgentSession, RegisterSession, SessionError, SessionRegistry};
@@ -129,6 +129,8 @@ pub struct FileCursor {
 pub struct Tailer {
     pool: DbPool,
     config: TailerConfig,
+    session_tools: SessionToolsConfig,
+    ai_summary: Option<crate::session_mcp::SummaryAiContext>,
 }
 
 struct BlockingFileOutcome {
@@ -395,7 +397,24 @@ fn read_file_blocking(
 
 impl Tailer {
     pub fn new(pool: DbPool, config: TailerConfig) -> Self {
-        Self { pool, config }
+        Self {
+            pool,
+            config,
+            session_tools: SessionToolsConfig::default(),
+            ai_summary: None,
+        }
+    }
+
+    /// Attach runtime session-tool config and optional AI summary context so
+    /// fallback compaction rebuilds use the real config and AI lifecycle.
+    pub fn with_session_context(
+        mut self,
+        session_tools: SessionToolsConfig,
+        ai_summary: Option<crate::session_mcp::SummaryAiContext>,
+    ) -> Self {
+        self.session_tools = session_tools;
+        self.ai_summary = ai_summary;
+        self
     }
 
     pub fn pool(&self) -> &DbPool {
@@ -853,7 +872,16 @@ impl Tailer {
         session: &AgentSession,
         marker: &CompactionRecord,
     ) -> Result<bool, TailerError> {
-        record_fallback_compaction_for(&self.pool, session, marker).await
+        let affected = record_fallback_compaction_for(&self.pool, session, marker).await?;
+        if affected {
+            crate::session_mcp::spawn_background_rebuild_with_context(
+                self.pool.clone(),
+                session.session_id.clone(),
+                self.session_tools.clone(),
+                self.ai_summary.clone(),
+            );
+        }
+        Ok(affected)
     }
 
     async fn save_cursor(

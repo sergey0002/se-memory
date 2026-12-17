@@ -661,7 +661,7 @@ impl<'a> Repository<'a> {
 
         match self.pool {
             DbPool::Sqlite(pool) => {
-                let mut tx = pool.begin().await?;
+                let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
                 if !insert_event_tx!(dialect, &mut tx, event) {
                     tx.rollback().await?;
                     return Ok(false);
@@ -915,7 +915,7 @@ impl<'a> Repository<'a> {
 
         match self.pool {
             DbPool::Sqlite(pool) => {
-                let mut tx = pool.begin().await?;
+                let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
                 sqlx::query("DELETE FROM core_appservices")
                     .execute(&mut *tx)
                     .await?;

@@ -240,6 +240,154 @@ pub struct GetProjectStatsParams {
     pub to: Option<i64>,
 }
 
+// ---------------------------------------------------------------------------
+// Session memory tools parameters (task 20)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct SessionBriefParams {
+    /// Token budget; clamped to the configured brief cap (1500-2500 target).
+    #[serde(default)]
+    pub budget_tokens: Option<u32>,
+    /// Ignored hint; scope always comes from the server binding token.
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct SessionRecallParams {
+    /// Natural-language or keyword query over the session archive.
+    pub query: String,
+    /// Token budget; default 6000, clamped to min(requested, 25000).
+    #[serde(default)]
+    pub budget_tokens: Option<u32>,
+    /// session|subtree|project|global|auto (default session; subtree for subagents).
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// Optional kind/role filter (e.g. ["decision", "user", "tool_result"]).
+    #[serde(default)]
+    pub kinds: Option<Vec<String>>,
+    #[serde(default, alias = "from")]
+    pub from_ts: Option<i64>,
+    #[serde(default, alias = "to")]
+    pub to_ts: Option<i64>,
+    /// Ignored hint; scope always comes from the server binding token.
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct SessionTimelineParams {
+    /// Cursor from the previous page: "<ts>:<event_id>".
+    #[serde(default)]
+    pub cursor: Option<String>,
+    /// Max messages in the page (clamped to the configured limit, default 50).
+    #[serde(default)]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    pub budget_tokens: Option<u32>,
+    #[serde(default, alias = "from")]
+    pub from_ts: Option<i64>,
+    #[serde(default, alias = "to")]
+    pub to_ts: Option<i64>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct SessionExpandParams {
+    /// Event ID of the hit to expand (must belong to the bound session).
+    pub event_id: String,
+    /// Messages before the anchor; clamped to 0..20 (default 3).
+    #[serde(default)]
+    pub before: Option<i64>,
+    /// Messages after the anchor; clamped to 0..20 (default 3).
+    #[serde(default)]
+    pub after: Option<i64>,
+    #[serde(default)]
+    pub budget_tokens: Option<u32>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct SessionNoteParams {
+    /// Note body; append-only, stored in the bound session only.
+    pub text: String,
+    /// decision|constraint|todo|artifact|warning.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// Optional event IDs from this session corroborating the note.
+    #[serde(default, alias = "evidence")]
+    pub evidence_event_ids: Option<Vec<String>>,
+    /// Optional earlier note_id superseded by this note.
+    #[serde(default)]
+    pub supersedes: Option<String>,
+    /// Pin into the deterministic brief (default true for decision/constraint).
+    #[serde(default)]
+    pub pinned: Option<bool>,
+    /// agent|hook|user|plugin (default agent).
+    #[serde(default)]
+    pub created_by: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct SessionCheckpointParams {
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Agent-supplied state: task/plan/active_files/decisions/
+    /// rejected_hypotheses/pending_actions/artifacts.
+    #[serde(default)]
+    pub state: Option<Value>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct SessionResumeParams {
+    /// Optional checkpoint id; defaults to the latest checkpoint of this session.
+    #[serde(default)]
+    pub checkpoint_id: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct SessionStatusParams {
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct ProjectRecallParams {
+    /// Project id; with a session-bound token it must match the session project.
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub query: String,
+    #[serde(default)]
+    pub budget_tokens: Option<u32>,
+    #[serde(default)]
+    pub kinds: Option<Vec<String>>,
+    #[serde(default, alias = "from")]
+    pub from_ts: Option<i64>,
+    #[serde(default, alias = "to")]
+    pub to_ts: Option<i64>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct ProjectBriefParams {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub budget_tokens: Option<u32>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
 pub fn clamp_limit(limit: Option<i64>, default: i64, max: i64) -> i64 {
     limit.unwrap_or(default).clamp(1, max)
 }

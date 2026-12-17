@@ -671,7 +671,11 @@ async fn codex_tailer_links_parent_and_detects_compaction_fallback_gap() {
     // Replay the whole file via inode change/truncation: duplicate events and
     // the fallback compaction marker are idempotent (ON CONFLICT branch runs).
     let full_content = std::fs::read(&parent_path).unwrap();
-    std::fs::remove_file(&parent_path).unwrap();
+    // Truncate explicitly so the cursor reset does not depend on whether the
+    // filesystem reuses the inode after remove+create (some tmpfs setups do).
+    std::fs::write(&parent_path, "").unwrap();
+    let truncate_report = tailer.scan_once().await.unwrap();
+    assert_eq!(truncate_report.errors, 0);
     std::fs::write(&parent_path, &full_content).unwrap();
     let replay_report = tailer.scan_once().await.unwrap();
     assert!(

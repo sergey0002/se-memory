@@ -424,10 +424,11 @@ fn mcp_stdio_with_session_env(
                 .map_err(|error| format!("invalid stdio session binding: {error}"))?;
             Some(stdio_session)
         };
-        crate::mcp::ChatSinkMcp::run_stdio_with_registry_and_stdio(
+        crate::mcp::ChatSinkMcp::run_stdio_with_registry_stdio_and_config(
             Arc::new(pool),
             registry,
             stdio_session,
+            config.session_tools.clone(),
         )
         .await
     });
@@ -622,6 +623,13 @@ fn serve(config_path: &std::path::Path) -> i32 {
         ai_client,
         Some(hooks.clone()),
     ));
+    #[cfg(feature = "ai")]
+    let ai_summary_context = Some(crate::session_mcp::SummaryAiContext::new(
+        ai_queue.clone(),
+        config.plugins_dir.clone(),
+    ));
+    #[cfg(not(feature = "ai"))]
+    let ai_summary_context: Option<crate::session_mcp::SummaryAiContext> = None;
     let mut plugin_loader = crate::plugins::PluginLoader::new(pool.clone(), Some(hooks.clone()));
     #[cfg(feature = "ai")]
     {
@@ -843,16 +851,24 @@ fn serve(config_path: &std::path::Path) -> i32 {
     );
     #[cfg(feature = "mcp")]
     let mcp_app = mcp_bearer.map(|token| {
-        crate::mcp::http::router_with_registry(
+        crate::mcp::http::router_with_registry_session_tools_and_ai(
             shared_pool.clone(),
             token,
             plugin_tool_registry.clone(),
+            config.session_tools.clone(),
+            ai_summary_context.clone(),
         )
     });
     let tailer_config = config.tailer.clone();
     let tailer_enabled = tailer_config.enabled;
     let api_app = crate::backfill::api::router(orchestrator.clone(), bearer_token.clone()).merge(
-        crate::session_protocol::router(shared_pool.clone(), bearer_token, tailer_config.clone()),
+        crate::session_protocol::router_with_context(
+            shared_pool.clone(),
+            bearer_token,
+            tailer_config.clone(),
+            config.session_tools.clone(),
+            ai_summary_context.clone(),
+        ),
     );
 
     tracing::info!(
@@ -900,7 +916,8 @@ fn serve(config_path: &std::path::Path) -> i32 {
                 .await
         });
         let tailer_task = if tailer_enabled {
-            let tailer = crate::tailer::Tailer::new((*shared_pool).clone(), tailer_config.clone());
+            let tailer = crate::tailer::Tailer::new((*shared_pool).clone(), tailer_config.clone())
+                .with_session_context(config.session_tools.clone(), ai_summary_context.clone());
             Some(tailer.spawn(shutdown_rx.clone()))
         } else {
             None

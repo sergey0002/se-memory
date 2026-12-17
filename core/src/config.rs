@@ -45,6 +45,7 @@ pub enum ConfigError {
     InvalidVectorizer(String),
     /// A `tailer.*` field has an invalid value.
     InvalidTailer(String),
+    InvalidSessionTools(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -94,6 +95,9 @@ impl fmt::Display for ConfigError {
             ConfigError::InvalidTailer(message) => {
                 write!(f, "invalid config: {message}")
             }
+            ConfigError::InvalidSessionTools(message) => {
+                write!(f, "invalid config: {message}")
+            }
         }
     }
 }
@@ -136,6 +140,7 @@ impl PartialEq for ConfigError {
             (ConfigError::InvalidKv(a), ConfigError::InvalidKv(b)) => a == b,
             (ConfigError::InvalidVectorizer(a), ConfigError::InvalidVectorizer(b)) => a == b,
             (ConfigError::InvalidTailer(a), ConfigError::InvalidTailer(b)) => a == b,
+            (ConfigError::InvalidSessionTools(a), ConfigError::InvalidSessionTools(b)) => a == b,
             _ => false,
         }
     }
@@ -181,6 +186,8 @@ pub struct AppConfig {
     pub hooks: HooksConfig,
     pub backfill: BackfillConfig,
     pub tailer: TailerConfig,
+    /// Session MCP tools budgets, caps and defaults (task 20).
+    pub session_tools: SessionToolsConfig,
     pub logging: LoggingConfig,
     pub plugins_dir: String,
     /// Builtin plugins explicitly enabled by runtime configuration. A name
@@ -209,6 +216,7 @@ impl Default for AppConfig {
             hooks: HooksConfig::default(),
             backfill: BackfillConfig::default(),
             tailer: TailerConfig::default(),
+            session_tools: SessionToolsConfig::default(),
             logging: LoggingConfig::default(),
             plugins_dir: "plugins".to_string(),
             builtin_plugins: Vec::new(),
@@ -741,6 +749,59 @@ impl Default for TailerConfig {
     }
 }
 
+/// Session MCP tools defaults/caps (task 20). `harness_mcp_output_cap` is
+/// the verified Claude Code `MAX_MCP_OUTPUT_TOKENS` default (25000, task 17);
+/// every recall/timeline/expand budget is clamped to
+/// `min(requested, harness_mcp_output_cap)`. Brief is a deterministic
+/// summary block bounded by `max_brief_tokens` (source target 1500-2500).
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct SessionToolsConfig {
+    pub default_recall_budget_tokens: u32,
+    pub default_timeline_budget_tokens: u32,
+    pub default_expand_budget_tokens: u32,
+    pub default_brief_budget_tokens: u32,
+    pub default_project_brief_budget_tokens: u32,
+    pub harness_mcp_output_cap: u32,
+    pub max_brief_tokens: u32,
+    pub max_snippet_chars: u32,
+    pub max_expand_snippet_chars: u32,
+    pub auto_project_fallback_min_hits: u32,
+    pub summary_window_messages: u32,
+    pub recall_candidate_limit: u32,
+    pub timeline_max_items: u32,
+    pub expand_max_before_after: u32,
+}
+
+impl Default for SessionToolsConfig {
+    fn default() -> Self {
+        SessionToolsConfig {
+            default_recall_budget_tokens: 6000,
+            default_timeline_budget_tokens: 4000,
+            default_expand_budget_tokens: 4000,
+            default_brief_budget_tokens: 1500,
+            default_project_brief_budget_tokens: 2000,
+            harness_mcp_output_cap: 25_000,
+            max_brief_tokens: 2000,
+            max_snippet_chars: 500,
+            max_expand_snippet_chars: 1200,
+            auto_project_fallback_min_hits: 3,
+            summary_window_messages: 40,
+            recall_candidate_limit: 200,
+            timeline_max_items: 100,
+            expand_max_before_after: 20,
+        }
+    }
+}
+
+impl SessionToolsConfig {
+    /// Effective token budget: requested (>0 validated by callers) clamped to
+    /// the harness MCP output cap.
+    pub fn effective_budget(&self, requested: u32) -> u32 {
+        requested.min(self.harness_mcp_output_cap.max(1))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct NormalizationConfig {
@@ -866,6 +927,7 @@ impl AppConfig {
         self.validate_kv()?;
         self.validate_vectorizer()?;
         self.validate_tailer()?;
+        self.validate_session_tools()?;
         Ok((driver, bind))
     }
 
@@ -1038,6 +1100,134 @@ impl AppConfig {
         if norm.repeated_min_chars == 0 {
             return Err(ConfigError::InvalidTailer(
                 "tailer.normalization.repeated_min_chars must be greater than zero".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_session_tools(&self) -> Result<(), ConfigError> {
+        let cfg = &self.session_tools;
+        let fields = [
+            (
+                "session_tools.default_recall_budget_tokens",
+                cfg.default_recall_budget_tokens,
+            ),
+            (
+                "session_tools.default_timeline_budget_tokens",
+                cfg.default_timeline_budget_tokens,
+            ),
+            (
+                "session_tools.default_expand_budget_tokens",
+                cfg.default_expand_budget_tokens,
+            ),
+            (
+                "session_tools.default_brief_budget_tokens",
+                cfg.default_brief_budget_tokens,
+            ),
+            (
+                "session_tools.default_project_brief_budget_tokens",
+                cfg.default_project_brief_budget_tokens,
+            ),
+            (
+                "session_tools.harness_mcp_output_cap",
+                cfg.harness_mcp_output_cap,
+            ),
+            ("session_tools.max_brief_tokens", cfg.max_brief_tokens),
+            ("session_tools.max_snippet_chars", cfg.max_snippet_chars),
+            (
+                "session_tools.max_expand_snippet_chars",
+                cfg.max_expand_snippet_chars,
+            ),
+            (
+                "session_tools.auto_project_fallback_min_hits",
+                cfg.auto_project_fallback_min_hits,
+            ),
+            (
+                "session_tools.summary_window_messages",
+                cfg.summary_window_messages,
+            ),
+            (
+                "session_tools.recall_candidate_limit",
+                cfg.recall_candidate_limit,
+            ),
+            ("session_tools.timeline_max_items", cfg.timeline_max_items),
+            (
+                "session_tools.expand_max_before_after",
+                cfg.expand_max_before_after,
+            ),
+        ];
+        for (name, value) in fields {
+            if value == 0 {
+                return Err(ConfigError::InvalidSessionTools(format!(
+                    "{name} must be greater than zero"
+                )));
+            }
+        }
+        for (name, value) in fields {
+            if value > 100_000_000 {
+                return Err(ConfigError::InvalidSessionTools(format!(
+                    "{name} exceeds 100000000"
+                )));
+            }
+        }
+        if !(2..=500).contains(&cfg.summary_window_messages) {
+            return Err(ConfigError::InvalidSessionTools(
+                "session_tools.summary_window_messages must be in 2..=500".to_string(),
+            ));
+        }
+        if cfg.max_snippet_chars > 10_000 {
+            return Err(ConfigError::InvalidSessionTools(
+                "session_tools.max_snippet_chars must be <= 10000".to_string(),
+            ));
+        }
+        if cfg.max_expand_snippet_chars > 50_000 {
+            return Err(ConfigError::InvalidSessionTools(
+                "session_tools.max_expand_snippet_chars must be <= 50000".to_string(),
+            ));
+        }
+        if cfg.expand_max_before_after > 1_000 {
+            return Err(ConfigError::InvalidSessionTools(
+                "session_tools.expand_max_before_after must be <= 1000".to_string(),
+            ));
+        }
+        if cfg.auto_project_fallback_min_hits > 1_000 {
+            return Err(ConfigError::InvalidSessionTools(
+                "session_tools.auto_project_fallback_min_hits must be <= 1000".to_string(),
+            ));
+        }
+        if cfg.default_recall_budget_tokens > cfg.harness_mcp_output_cap {
+            return Err(ConfigError::InvalidSessionTools(
+                "session_tools.default_recall_budget_tokens must not exceed harness_mcp_output_cap"
+                    .to_string(),
+            ));
+        }
+        if cfg.default_timeline_budget_tokens > cfg.harness_mcp_output_cap {
+            return Err(ConfigError::InvalidSessionTools(
+                "session_tools.default_timeline_budget_tokens must not exceed harness_mcp_output_cap"
+                    .to_string(),
+            ));
+        }
+        if cfg.default_expand_budget_tokens > cfg.harness_mcp_output_cap {
+            return Err(ConfigError::InvalidSessionTools(
+                "session_tools.default_expand_budget_tokens must not exceed harness_mcp_output_cap"
+                    .to_string(),
+            ));
+        }
+        if cfg.default_project_brief_budget_tokens > cfg.harness_mcp_output_cap {
+            return Err(ConfigError::InvalidSessionTools(
+                "session_tools.default_project_brief_budget_tokens must not exceed harness_mcp_output_cap"
+                    .to_string(),
+            ));
+        }
+        if cfg.max_brief_tokens > cfg.harness_mcp_output_cap {
+            return Err(ConfigError::InvalidSessionTools(
+                "session_tools.max_brief_tokens must not exceed harness_mcp_output_cap".to_string(),
+            ));
+        }
+        if cfg.default_brief_budget_tokens > cfg.max_brief_tokens {
+            return Err(ConfigError::InvalidSessionTools(
+                "session_tools.default_brief_budget_tokens must not exceed max_brief_tokens"
+                    .to_string(),
             ));
         }
         Ok(())
@@ -1902,5 +2092,66 @@ files_dir: data/files
 
         let err = AppConfig::load_from_str("ai: {json_mode: bogus}\n").unwrap_err();
         assert!(matches!(err, ConfigError::Parse(_)), "{err:?}");
+    }
+    #[test]
+    fn session_tools_validation_rejects_zero_above_max_and_bad_caps() {
+        let mut cfg = AppConfig::default();
+        cfg.session_tools.default_recall_budget_tokens = 0;
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            matches!(err, ConfigError::InvalidSessionTools(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("default_recall_budget_tokens"));
+
+        let mut cfg = AppConfig::default();
+        cfg.session_tools.summary_window_messages = 1;
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InvalidSessionTools(_))
+        ));
+
+        let mut cfg = AppConfig::default();
+        cfg.session_tools.summary_window_messages = 501;
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InvalidSessionTools(_))
+        ));
+
+        let mut cfg = AppConfig::default();
+        cfg.session_tools.default_timeline_budget_tokens = 100_000_001;
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("exceeds"));
+
+        let mut cfg = AppConfig::default();
+        cfg.session_tools.harness_mcp_output_cap = 5_000;
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            matches!(err, ConfigError::InvalidSessionTools(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("harness_mcp_output_cap"));
+
+        let mut cfg = AppConfig::default();
+        cfg.session_tools.max_brief_tokens = 1_000;
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("max_brief_tokens"));
+
+        let mut cfg = AppConfig::default();
+        cfg.session_tools.max_expand_snippet_chars = 50_001;
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InvalidSessionTools(_))
+        ));
+
+        let mut cfg = AppConfig::default();
+        cfg.session_tools.max_snippet_chars = 10_001;
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InvalidSessionTools(_))
+        ));
+
+        let valid = AppConfig::default();
+        assert!(valid.validate().is_ok());
     }
 }

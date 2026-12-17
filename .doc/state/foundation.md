@@ -251,17 +251,17 @@ api_port=8085 mcp_port=8090`), SIGINT → строка shutdown, код 0.
 
 ## Тесты
 
-Всего **409** при дефолтных фичах (`ai`+`mcp`+`jira`) после merge main 23:
-180 unit в `core` (включая `ai_queue::tests`, `backfill::cron`, `jira::tests`,
+Всего **431** при дефолтных фичах (`ai`+`mcp`+`jira`) после merge main 22/23:
+181 unit в `core` (включая `ai_queue::tests`, `backfill::cron`, `jira::tests`,
 tool_noise/tailer unit и `cli::tests` fail-closed stdio-env) + 12 `tests/cli.rs`
-+ 217 интеграционных в `core/tests` (15 `importers`, 15 `ai_client`,
++ 238 интеграционных в `core/tests` (15 `importers`, 15 `ai_client`,
 28 `ai_queue`, 5 `ai_summarizer`, 16 `backfill_jobs`, 8 `cs_ingest`,
 2 env-gated DB smoke, 6 `demo_plugin`, 17 `hooks`, 4 `hs_shim`, 4 `ingest`,
 15 `jira_connector`, 10 `jsonl_tailer`, 1 `logging_init`, 7 `mcp_core`,
 7 `mcp_plugin_tools`, 6 `mcp_projects`, 15 `plugin_mapper`, 24 `plugins_lifecycle`,
-3 `schema`, 9 `sessions_registry`; `modules_kv_vector` — 0 без фич
-kv/vectorizer). Doc-тестов нет.
-`cargo test --features media` — **429** (189 unit + 12 root CLI + 228
+3 `schema`, 9 `sessions_registry`, 21 `session_mcp` (+2 ignored бенча);
+`modules_kv_vector` — 0 без фич kv/vectorizer). Doc-тестов нет.
+`cargo test --features media` — **451** (190 unit + 12 root CLI + 249
 интеграционных в `core`, включая 11 `media_module`). `--no-default-features`
 отключает `mcp`-unit/`mcp_core`/`mcp_*`, CLI-тест stdio и cfg-тесты `ai`/`mcp`;
 `--all-features` проверяется CI. cfg-тесты `compiled_modules` проверяют
@@ -356,8 +356,9 @@ Ctrl-C/shutdown) покрыты интеграционным smoke с реаль
   pipeline задачи 12 и персистентная очередь/воркеры задачи 13
   ([ai.md](ai.md));
   `mcp` реализован в задаче 15 (feature `mcp`, rmcp), core tools 11 +
-  declarative plugin-tools и проектные фильтры/статистика — в задаче 16
-  (session/semantic tools отложены); `media` реализован в задаче 25 при
+  declarative plugin-tools и проектные фильтры/статистика — в задаче 16,
+  session/project MCP-tools (brief/recall/status/notes/checkpoints/summary) —
+  задача 20 ([session-mcp.md](session-mcp.md)), semantic — задача 24; `media` реализован в задаче 25 при
   `--features media` и `modules.media=true` (см. [media.md](media.md));
   остальные (`kv`, `vectorizer`, `semantic`, `graph`) — пока feature-флаги
   и runtime-тогглы конфига (задачи 23/24…).
@@ -392,6 +393,32 @@ cron). Проверено: `cargo test --offline --locked --test backfill_jobs`
 ## Задача 26: Jira-коннектор
 
 Подробности — в [jira.md](jira.md). Кратко: `plugins/jira_connector/` — data-only declarative-плагин (`jira_connector_issues`/`jira_connector_comments`, mapper-схемы, tool `get_issue(issue_key, source_id?, limit?)`), `core/src/jira.rs` (feature `jira`, default) — builtin polling `ConnectorDriver`: Cloud v3 `/search/jql` (`nextPageToken`/`isLast`, fallback legacy `/search` на 404/410) Basic (`JIRA_EMAIL`+`JIRA_API_TOKEN`) / Server-DC v2 `/search` Bearer (`JIRA_PAT`), HTTPS через `reqwest/rustls-no-provider`+`rustls/ring`, env-креды не логируются, `sprint_field` custom field, JQL-пагинация, per-issue курсор `chats.backfill_cursor`, детерминированные `event_id` с hash для правок, `m.replace`/очистка описания, вложения issue в CAS (ошибка вложения не валит poll), auth только на точный origin/без редиректов/bounded stream, `project_bindings` через `project_chats` с перепривязкой, `get_messages(project_id)` смешивает TG+Jira, `run_polling`/`stop` согласованы. Проверено: `--test jira_connector` (15/15), `--lib jira::tests` (4/4), `--test mcp_projects --test mcp_plugin_tools --test backfill_jobs --test cli` (6/7/16/12), `--lib config::tests` (40/40), `--test plugins_lifecycle --test demo_plugin` (24/6), fmt/clippy/check `--no-default-features`/check `--features media`/check `--no-default-features --features jira`. Живой Jira/HTTPS-стенд не проверялся; webhook и вложения комментариев не входят; полный workspace/coverage не запускались.
+
+## Задача 20: session MCP tools и recall
+
+Подробности — в [session-mcp.md](session-mcp.md). Кратко:
+`core/src/session_mcp.rs` (детерминированный brief, notes, checkpoints,
+`session_status`/gaps, recall/ranking v1/RRF/diversity, strict budget packing,
+timeline/expand, project_recall/project_brief, `summary_nodes` с AI-lifecycle),
+MCP-регистрация 10 новых tools в `mcp/server.rs` (итого 22 core tool, write
+tools с `readOnlyHint=false`), `AppConfig.session_tools` + валидация и
+корневой `config.yaml`; `session_protocol::{create_agent_checkpoint_with_context,
+rebuild_session_state_with_context, router_with_context}` и tailer fallback
+compaction пересобирают brief/summary_nodes с реальным конфигом и
+`SummaryAiContext`; при `ai.enabled`+ключе задача `ai_summarizer/summarize`
+(mode batch/prepared_batch) сохраняет `summary_nodes` (`model`/`prompt_hash`/
+`from/to`), при disabled/ошибке — детерминированный `model=NULL`; конфиг
+`session_tools` проброшен в stdio/HTTP. Проверено после merge main `e92ca57`
+(задача 23): `--test session_mcp` (21 passed + 2 ignored-бенча, включая 3
+AI-lifecycle теста), ignored latency bench p95 ≈ 32.9 ms на 3000 сообщениях
+(debug/SQLite, без vector rerank), 10k сообщений RSS delta ≈ 3.5 MB;
+`--test sessions_registry --test jsonl_tailer --test mcp_core --test
+mcp_projects --test mcp_plugin_tools --test ai_queue --test cli --test schema`
+(9/10/7/6/7/28/12/3), `--lib` (181), `--test modules_kv_vector --features
+kv,vectorizer` (13) — зелёные; fmt/clippy/`--no-default-features`/
+`--no-default-features --features media`/`--features kv,vectorizer`
+проверены. Живые PG/MySQL не запускались; leases P2 не реализованы (честно
+в [session-mcp.md](session-mcp.md)).
 
 ## Сборка Cargo и обслуживание диска
 
