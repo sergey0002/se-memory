@@ -21,7 +21,15 @@ ai:
   model: qwen4-35b-a3b
   request_timeout_s: 120
   json_mode: auto                     # auto | json_object | json_schema | prompt_only
-  queue: {workers: 2, rate_limit_rpm: 30, max_attempts: 3}
+  queue:
+    workers: 2
+    sqlite_workers: 1                 # SQLite claim is serialized; default 1 worker
+    rate_limit_rpm: 30
+    max_attempts: 3
+    backoff: {base_s: 5, max_s: 300}
+    claim_timeout_s: 60
+    poll_interval_ms: 100
+    batch: {max_messages: 50, max_window_seconds: 30}
   cache: {enabled: true, ttl_days: 30}
 
 modules:

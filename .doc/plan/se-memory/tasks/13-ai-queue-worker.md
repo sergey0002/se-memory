@@ -12,14 +12,27 @@
 
 ## Работы
 
-- [ ] `ai_enqueue(preprocessor, payload, opts)`: `prompt_hash = sha256(rendered_prompt + payload + model)`, проверка кэша `core_ai_cache` (hit → сразу `insert_mapped` без API), дедуп активных задач по таблице `core_ai_active_dedup` (аудит A3): в той же TX ставится строка `(prompt_hash, task_id)`, дубль pending/running с тем же хэшем не создаётся; строка удаляется при переходе задачи в терминальный статус; `UNIQUE(prompt_hash,status)` из ТЗ §7.2 не используем
-- [ ] Вставка в `core_ai_tasks` (persistent): priority, hook, chat_id/project_id из контекста, status=pending
-- [ ] Воркеры и атомарный захват (аудит A4): выборка кандидатов `WHERE status='pending' AND next_attempt_at<=now ORDER BY priority, created_at`, затем claim одной атомарной операцией по диалекту (dialect-стратегия внешней ревизии X-S4: PG/MySQL — `SELECT … FOR UPDATE SKIP LOCKED` внутри TX захвата; SQLite — захват внутри `BEGIN IMMEDIATE`-транзакции (single-writer сериализует claim) и **workers=1 по умолчанию в конфиге для SQLite** (больше воркеров — только если тест захвата докажет безопасность на SQLite); возврат строк — `RETURNING`/rowcount по диалекту) — одна задача не может уйти двум воркерам; зависший claim (процесс умер) возвращается в pending по таймауту claim’а; число воркеров из конфига (default 2)
-- [ ] Rate limiting: governor token-bucket по `rate_limit_rpm` конфига; лимит не блокирует post_commit хуки (задачи уже в очереди)
-- [ ] Исполнение: render prompt → вызов клиента (12) → mapper-конвейер (10) → status=done + запись в кэш → `emit plugin.<name>.result`
-- [ ] Ошибки: `attempts++`, backoff (`base_s/max_s` из конфига), после `max_attempts` → status=failed + лог + (для hook-инициированных) запись в `core_hook_failures` где применимо
-- [ ] Батчинг: режимы `per_message` / `batch` (N сообщений или T секунд per-chat, параметры из `hook/*.yaml` плагина) / `cron`; окно батча **персистентно, не в памяти** (аудит A4): начало окна выводится из БД (последняя задача этого препроцессора/чата или хвост `messages` по курсору), рестарт процесса окно не теряет и не дублирует
-- [ ] Graceful shutdown: running-задача на завершении возвращается в pending, а не теряется
+- [x] `ai_enqueue(preprocessor, payload, opts)`: `prompt_hash = sha256(rendered_prompt + payload + model)`, проверка кэша `core_ai_cache` (hit → сразу `insert_mapped` без API), дедуп активных задач по таблице `core_ai_active_dedup` (аудит A3): в той же TX ставится строка `(prompt_hash, task_id)`, дубль pending/running с тем же хэшем не создаётся; строка удаляется при переходе задачи в терминальный статус; `UNIQUE(prompt_hash,status)` из ТЗ §7.2 не используем
+- [x] Вставка в `core_ai_tasks` (persistent): priority, hook, chat_id/project_id из контекста, status=pending
+- [x] Воркеры и атомарный захват (аудит A4): выборка кандидатов `WHERE status='pending' AND next_attempt_at<=now ORDER BY priority, created_at`, затем claim одной атомарной операцией по диалекту (dialect-стратегия внешней ревизии X-S4: PG/MySQL — `SELECT … FOR UPDATE SKIP LOCKED` внутри TX захвата; SQLite — захват внутри `BEGIN IMMEDIATE`-транзакции (single-writer сериализует claim) и **workers=1 по умолчанию в конфиге для SQLite** (больше воркеров — только если тест захвата докажет безопасность на SQLite); возврат строк — `RETURNING`/rowcount по диалекту) — одна задача не может уйти двум воркерам; зависший claim (процесс умер) возвращается в pending по таймауту claim’а; число воркеров из конфига (default 2)
+- [x] Rate limiting: governor token-bucket по `rate_limit_rpm` конфига; лимит не блокирует post_commit хуки (задачи уже в очереди)
+- [x] Исполнение: render prompt → вызов клиента (12) → mapper-конвейер (10) → status=done + запись в кэш → `emit plugin.<name>.result`
+- [x] Ошибки: `attempts++`, backoff (`base_s/max_s` из конфига), после `max_attempts` → status=failed + лог + (для hook-инициированных) запись в `core_hook_failures` где применимо
+- [x] Батчинг: режимы `per_message` / `batch` (N сообщений или T секунд per-chat, параметры из `hook/*.yaml` плагина) / `cron`; окно батча **персистентно, не в памяти** (аудит A4): начало окна выводится из БД (последняя задача этого препроцессора/чата или хвост `messages` по курсору), рестарт процесса окно не теряет и не дублирует
+- [x] Graceful shutdown: running-задача на завершении возвращается в pending, а не теряется
+
+## Итог реализации (2026-12-17)
+
+Реализовано в `core/src/ai_queue.rs` + миграция
+`core/migrations/common/0003_common_ai_queue_queue_fields.sql`; `PluginApi::ai_enqueue`
+подключён через `AiQueue`/`PluginLoader::with_ai_queue`, `serve` регистрирует
+declarative post-commit hooks и graceful shutdown воркеров. Token bucket —
+собственный async (без зависимости `governor`); cron — persistent-интервал по
+последней cron-задаче в БД (без внешнего scheduler); batch-окно хранится в
+pending-строке `core_ai_tasks` (`batch_key`, payload-массив, `window_start`,
+`next_attempt_at`). Тесты: `core/tests/ai_queue.rs` — 15 passed; `ai_client` 15,
+`plugin_mapper` 15, `plugins_lifecycle` 24, `hooks` 17; `config::tests` 39;
+clippy/fmt/no-default-features — ок. Детали — `.doc/state/ai.md`.
 
 ## Не входит
 
@@ -27,9 +40,9 @@
 
 ## Приёмка
 
-- [ ] Рестарт процесса с pending-задачами: после старта задачи довыполняются, потерянных нет
-- [ ] Дублирующий enqueue того же payload+prompt+model создаёт одну задачу; повторный вызов после done берётся из кэша без HTTP (метрика мока)
-- [ ] Битый JSON от мока → retry по backoff → failed, в логе видна задача и причина
+- [x] Рестарт процесса с pending-задачами: после старта задачи довыполняются, потерянных нет
+- [x] Дублирующий enqueue того же payload+prompt+model создаёт одну задачу; повторный вызов после done берётся из кэша без HTTP (метрика мока)
+- [x] Битый JSON от мока → retry по backoff → failed, в логе видна задача и причина
 
 ## Проверка
 

@@ -108,11 +108,14 @@ resolver features); схема должна описывать и структу
   регистрации и может прочитать validated config плагина (используется
   `demo_echo`); `register_builtin_handler` сохранён для фиксированных
   обработчиков.
-- `PluginLoader` регистрирует declarative handlers как `PreprocessorBinding`
-  (метаданные для будущего AI queue), а builtin `handler: internal` только
-  связывается с Rust handler, ранее зарегистрированным кодом. `HookEngine`
-  получил `unregister_plugin`; `serve` поднимает HookEngine и регистрирует
-  persisted enabled plugins. Отключение снимает подписки.
+- `PluginLoader` регистрирует declarative handlers как `PreprocessorBinding`,
+  а builtin `handler: internal` только связывается с Rust handler, ранее
+  зарегистрированным кодом. `HookEngine` получил `unregister_plugin`; `serve`
+  поднимает HookEngine и регистрирует persisted enabled plugins. Отключение
+  снимает подписки. `PluginLoader::with_ai_queue` подключает
+  `AiQueue` к `PluginLoader::plugin_api`; declarative
+  `preprocessors/hook/*.yaml` исполняются post-commit обработчиком задачи 13
+  ([ai.md](ai.md)).
 - MCP tools: `PluginLoader` держит `PluginToolRegistry` (общий с MCP-сервером,
   `PluginLoader::tool_registry()`/`with_tool_registry`); `install`/`enable`/
   `load_enabled`/`upgrade` компилируют `mcp_tools` и регистрируют в

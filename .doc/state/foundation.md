@@ -31,6 +31,7 @@
 | `core/src/ingest.rs` | Matrix-нормализация, единый пакетный ingest и hook seam задачи 04; см. [ingest.md](ingest.md). |
 | `core/src/plugins.rs` | Manifest loader, semver/module checks, SQL AST prefix guard, config и lifecycle задачи 09; см. [plugins.md](plugins.md). |
 | `core/src/plugin_api.rs` | Plugin API, declarative mapper `schemas/*.yaml`, template query engine `TemplateQuery` задачи 10; см. [plugin-api.md](plugin-api.md). |
+| `core/src/ai_queue.rs` | Персистентная AI-очередь и воркеры задачи 13 (`ai_enqueue`, дедуп/кэш, dialect claim, token bucket, retry/backoff, persistent batch/cron, declarative hooks); см. [ai.md](ai.md). |
 | `core/src/plugin_tools.rs` | Declarative plugin MCP-tools (`mcp/*.yaml`, exact `LIMIT :limit`, обязательный bounded limit), preflight дублей/core-tool имён и общий `PluginToolRegistry` задачи 16; см. [mcp.md](mcp.md). |
 | `core/src/projects.rs` | Привязки проектов (`ProjectRepository`) и пересчёт `messages.project_id`/hook `project.assigned` задачи 16; см. [mcp.md](mcp.md). |
 | `core/src/mcp/` | rmcp-сервер (stdio + Streamable HTTP с bearer), read-only core tools v1 (11 шт.), `get_project_stats`, динамические plugin-tools, read-side SQL/SearchProvider-интеграция задач 15–16; см. [mcp.md](mcp.md). |
@@ -69,10 +70,11 @@ Builtin-плагины по аудиту A1 будут жить модулями
   код модуля — `#[cfg(feature = "media")] pub mod media;`, регистрация хука в
   `serve` также под `cfg`; при выключенном флаге зависимостей модуля в
   бинаре нет (подробности — [media.md](media.md)).
-- `ai` (задача 12) гейтит `core/src/ai.rs` и optional-зависимость `reqwest`
-  (`default-features = false`, `features = ["json"]`, без TLS/ML): конфиг
-  `ai.*`, клиент OpenAI-compatible и prompt pipeline; при выключенной фиче
-  модуль и зависимость не компилируются (см. [ai.md](ai.md)).
+- `ai` (задачи 12–13) гейтит `core/src/ai.rs`, `core/src/ai_queue.rs` и
+  optional-зависимость `reqwest` (`default-features = false`,
+  `features = ["json"]`, без TLS/ML): конфиг `ai.*`, клиент
+  OpenAI-compatible, prompt pipeline и персистентная очередь/воркеры; при
+  выключенной фиче модули и зависимость не компилируются (см. [ai.md](ai.md)).
 - `mcp` гейтит `rmcp` и `core/src/mcp/` (задача 15): CLI `mcp`, HTTP MCP в
   `serve`. Остальные бэкенд-крейты (redb и т.д.) подключают их владельцы-задачи (23 и др.).
 
@@ -108,7 +110,9 @@ Builtin-плагины по аудиту A1 будут жить модулями
   порты 8080/8085/8090,
   sqlite `data/chatsink.db` wal pool 3, pg/my pool 5, AI
   `http://127.0.0.1:8081/v1` модель `qwen4-35b-a3b`, `request_timeout_s=120`,
-  `json_mode=auto` (workers 2, 30 rpm, 3 попытки; кеш 30 дней), модули:
+  `json_mode=auto` (workers 2, sqlite_workers 1, 30 rpm, 3 попытки,
+  backoff 5/300 с, claim_timeout_s 60, poll_interval_ms 100,
+  batch 50 сообщений/30 с; кеш 30 дней), модули:
   media=true, остальные false,
   hooks 100 мс / rollback, backfill cron `0 4 * * *` пауза 500 мс,
   лог `logs/app.log` info 50 МБ keep 7, `plugins`, `matrix_connectors`.
@@ -223,8 +227,8 @@ api_port=8085 mcp_port=8090`), SIGINT → строка shutdown, код 0.
 
 ## Тесты
 
-Всего **292** при дефолтных фичах (`ai`+`mcp`): 161 unit в `core` + 131
-интеграционный (12 `tests/cli.rs`, 15 `ai_client`, 8 `cs_ingest`, 2 env-gated
+Всего **307** при дефолтных фичах (`ai`+`mcp`): 161 unit в `core` + 146
+интеграционный (12 `tests/cli.rs`, 15 `ai_client`, 15 `ai_queue`, 8 `cs_ingest`, 2 env-gated
 DB smoke, 6 `demo_plugin`, 17 `hooks`, 4 `hs_shim`, 4 `ingest`,
 1 `logging_init`, 7 `mcp_core`, 7 `mcp_plugin_tools`, 6 `mcp_projects`,
 15 `plugin_mapper`, 24 `plugins_lifecycle`, 3 `schema`). Doc-тестов нет.
@@ -297,7 +301,8 @@ Ctrl-C/shutdown) покрыты интеграционным smoke с реаль
   и не роняет старт.
 - Runtime/compile module validation and plugin lifecycle are implemented in
   task 09; Plugin API/mapper is implemented in task 10 ([plugin-api.md](plugin-api.md));
-  AI queue execution remains deferred to task 13.
+  персистентная AI-очередь/воркеры и `ai_enqueue` реализованы в задаче 13
+  ([ai.md](ai.md)).
 
 ## Что НЕ реализовано (не выдавать за сделанное)
 
@@ -311,10 +316,12 @@ Ctrl-C/shutdown) покрыты интеграционным smoke с реаль
   API/mapper — задача 10 ([plugin-api.md](plugin-api.md)); builtin-демо
   `demo_echo` — задача 11 (data-only каталог `plugins/demo_echo/` и
   Rust-хендлеры в `core/src/builtin_plugins.rs`; в задаче 16 добавлен
-  declarative tool `demo_echo_get_seen`). AI preprocessor execution —
-  задача 13. `matrix_connectors/` не содержит bundled process code.
+  declarative tool `demo_echo_get_seen`). AI preprocessor execution
+  (declarative post-commit bindings -> AI-очередь) — задача 13
+  ([ai.md](ai.md)). `matrix_connectors/` не содержит bundled process code.
 - **Модули ai/mcp/kv/vectorizer/semantic/graph**: `ai` — клиент и prompt
-  pipeline задачи 12 ([ai.md](ai.md); очередь/воркеры — задача 13);
+  pipeline задачи 12 и персистентная очередь/воркеры задачи 13
+  ([ai.md](ai.md));
   `mcp` реализован в задаче 15 (feature `mcp`, rmcp), core tools 11 +
   declarative plugin-tools и проектные фильтры/статистика — в задаче 16
   (session/semantic tools отложены); `media` реализован в задаче 25 при

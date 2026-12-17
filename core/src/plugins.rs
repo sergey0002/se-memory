@@ -944,6 +944,8 @@ pub struct PluginLoader {
     hooks: Option<HookEngine>,
     builtins: HashMap<String, Vec<BuiltinHook>>,
     tool_registry: crate::plugin_tools::PluginToolRegistry,
+    #[cfg(feature = "ai")]
+    ai_queue: Option<Arc<crate::ai_queue::AiQueue>>,
 }
 
 impl PluginLoader {
@@ -953,7 +955,17 @@ impl PluginLoader {
             hooks,
             builtins: HashMap::new(),
             tool_registry: crate::plugin_tools::PluginToolRegistry::new(),
+            #[cfg(feature = "ai")]
+            ai_queue: None,
         }
+    }
+
+    /// Attach the persistent AI queue so plugin API handles built by this
+    /// loader can call `ai_enqueue` in production.
+    #[cfg(feature = "ai")]
+    pub fn with_ai_queue(mut self, queue: Arc<crate::ai_queue::AiQueue>) -> Self {
+        self.ai_queue = Some(queue);
+        self
     }
 
     /// Share an existing tool registry with the MCP server so install,
@@ -1020,11 +1032,17 @@ impl PluginLoader {
         &self,
         descriptor: &PluginDescriptor,
     ) -> Result<crate::plugin_api::PluginApi, crate::plugin_api::ApiError> {
-        crate::plugin_api::PluginApi::from_descriptor(
+        let api = crate::plugin_api::PluginApi::from_descriptor(
             descriptor,
             self.pool.clone(),
             self.hooks.clone(),
-        )
+        )?;
+        #[cfg(feature = "ai")]
+        let api = match &self.ai_queue {
+            Some(queue) => api.with_ai_queue(queue.clone()),
+            None => api,
+        };
+        Ok(api)
     }
 
     pub async fn install(

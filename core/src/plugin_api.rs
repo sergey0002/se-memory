@@ -25,6 +25,8 @@ use sqlx::sqlite::{SqliteArguments, SqliteRow};
 use sqlx::{Column, Executor, MySql, Postgres, Row as SqlxRow, Sqlite};
 use tracing::Level;
 
+#[cfg(feature = "ai")]
+use crate::ai_queue::ai_queue_error_to_api;
 use crate::db::{DbPool, Dialect};
 use crate::hooks::HookEngine;
 use crate::plugins::{PluginDescriptor, config_get as plugin_config_get};
@@ -211,6 +213,11 @@ pub struct EnqueueOpts {
     pub chat_id: Option<String>,
     pub project_id: Option<String>,
     pub extra: Option<Value>,
+    /// Originating hook event (stored in `core_ai_tasks.hook` and used for
+    /// hook failure auditing).
+    pub hook: Option<String>,
+    /// Declarative mapper schema file stem (for example `summaries`).
+    pub schema: Option<String>,
 }
 
 /// Optional key-value module boundary (task 23). Not implemented yet.
@@ -2197,6 +2204,8 @@ pub struct PluginApi {
     context: TaskContext,
     kv: Option<Arc<dyn KvStore>>,
     graph: Option<Arc<dyn GraphStore>>,
+    #[cfg(feature = "ai")]
+    ai_queue: Option<Arc<crate::ai_queue::AiQueue>>,
 }
 
 impl PluginApi {
@@ -2212,7 +2221,16 @@ impl PluginApi {
             context: TaskContext::default(),
             kv: None,
             graph: None,
+            #[cfg(feature = "ai")]
+            ai_queue: None,
         }
+    }
+
+    /// Attach the persistent AI queue used by [`PluginApi::ai_enqueue`].
+    #[cfg(feature = "ai")]
+    pub fn with_ai_queue(mut self, queue: Arc<crate::ai_queue::AiQueue>) -> Self {
+        self.ai_queue = Some(queue);
+        self
     }
 
     /// Construct a plugin API handle with config and `schemas/*.yaml`
@@ -2236,6 +2254,8 @@ impl PluginApi {
             context: TaskContext::default(),
             kv: None,
             graph: None,
+            #[cfg(feature = "ai")]
+            ai_queue: None,
         })
     }
 
@@ -2404,9 +2424,45 @@ impl PluginApi {
         Ok(Value::Object(map))
     }
 
-    /// AI enqueue point only (never synchronous HTTP). The persistent queue
-    /// and worker are task 13; until then this returns a typed `NotImplemented`
-    /// error and writes nothing to `core_ai_tasks`.
+    /// Enqueue a persistent AI task (never synchronous HTTP; a cache hit is
+    /// mapped/written through `insert_mapped` without calling the model).
+    #[cfg(feature = "ai")]
+    pub async fn ai_enqueue(
+        &self,
+        preprocessor: &str,
+        input: &Value,
+        opts: EnqueueOpts,
+    ) -> Result<TaskId, ApiError> {
+        if preprocessor.trim().is_empty() {
+            return Err(ApiError::InvalidParams(
+                "preprocessor name must not be empty".into(),
+            ));
+        }
+        let descriptor = self.descriptor.as_ref().ok_or_else(|| {
+            ApiError::Config("PluginApi has no plugin descriptor for AI enqueue".into())
+        })?;
+        let queue = self
+            .ai_queue
+            .as_ref()
+            .ok_or_else(|| ApiError::Config("AI queue is not attached to this PluginApi".into()))?;
+        let chat_id = self.context.chat_id().map(str::to_owned);
+        let project_id = self.context.project_id().map(str::to_owned);
+        let outcome = queue
+            .enqueue_for_plugin(
+                descriptor,
+                preprocessor,
+                input.clone(),
+                opts,
+                chat_id,
+                project_id,
+            )
+            .await
+            .map_err(ai_queue_error_to_api)?;
+        Ok(outcome.task_id)
+    }
+
+    /// Without the `ai` feature, AI queue enqueue is unavailable.
+    #[cfg(not(feature = "ai"))]
     pub async fn ai_enqueue(
         &self,
         preprocessor: &str,
@@ -2418,8 +2474,8 @@ impl PluginApi {
                 "preprocessor name must not be empty".into(),
             ));
         }
-        Err(ApiError::NotImplemented(
-            "AI queue is implemented in task 13".into(),
+        Err(ApiError::Config(
+            "AI module is not compiled into this binary".into(),
         ))
     }
 

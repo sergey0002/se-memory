@@ -15,7 +15,10 @@
 - `PreCommit` получает только `HookTx` и `HookEvent`: быстрые DB-операции
   разрешены, API AI/очереди нет. `PostCommit` получает событие без транзакции.
 - `register_preprocessor` хранит декларативные bindings (config ref + event)
-  как метаданные. Их исполнение/постановка в AI-очередь не реализована.
+  как метаданные. Задача 13 (`ai_queue::register_declarative_hooks`, вызов в
+  `serve`) регистрирует для post-commit bindings реальный обработчик,
+  читающий `preprocessors/hook/*.yaml` и ставящий задачи в AI-очередь
+  (pre-commit declarative AI-хуки отклоняются warn-логом); см. [ai.md](ai.md).
 - Задача 09 добавила `unregister_plugin(name)` для удаления всех подписок и
   preprocessor bindings владельца. `PluginLoader` использует его при disable,
   uninstall и перед повторной регистрацией включённых manifest hooks.
