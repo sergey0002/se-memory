@@ -58,7 +58,7 @@ Builtin-плагины по аудиту A1 будут жить модулями
   не перечисляет (это проверено тестом).
 - **Настоящие feature flags — только не-SQL модули:**
   `ai`, `mcp`, `jira`, `kv`, `vectorizer`, `semantic` (зависит от `vectorizer`), `graph`, `media`.
-  Default в обоих пакетах: **`ai` + `mcp` + `jira`**; `jira` (задача 26) делит закэшированный optional `reqwest` с `ai` (`json`+`query`, без TLS) и не компилируется при `--no-default-features`.
+  Default в обоих пакетах: **`ai` + `mcp` + `jira`**; `jira` (задача 26) делит optional `reqwest` с `ai` (`json`+`query`) и добавляет `reqwest/rustls-no-provider` + `rustls` (провайдер `ring`) только для Jira; `--no-default-features` не компилирует модуль и не тянет reqwest/rustls.
 - Корневой пакет пробрасывает флаги в core (`ai = ["se-memory-core/ai"]` и т.д.),
   зависимость объявлена с `default-features = false`, поэтому набор бинаря
   управляется именно корневыми флагами:
@@ -74,7 +74,8 @@ Builtin-плагины по аудиту A1 будут жить модулями
   бинаре нет (подробности — [media.md](media.md)).
 - `ai` (задачи 12–14) гейтит `core/src/ai.rs`, `core/src/ai_queue.rs` и
   optional-зависимость `reqwest` (`default-features = false`,
-  `features = ["json"]`, без TLS/ML): конфиг `ai.*`, клиент
+  `features = ["json", "query"]`; TLS-фича подключается только feature `jira`,
+  в AI-only сборке без TLS/ML): конфиг `ai.*`, клиент
   OpenAI-compatible, prompt pipeline, персистентная очередь/воркеры и
   declarative плагин `plugins/ai_summarizer/` (`requires_modules: [ai]`;
   тесты `core/tests/ai_summarizer.rs` под `#![cfg(feature = "ai")]`); при
@@ -367,7 +368,7 @@ cron). Проверено: `cargo test --offline --locked --test backfill_jobs`
 
 ## Задача 26: Jira-коннектор
 
-Подробности — в [jira.md](jira.md). Кратко: `plugins/jira_connector/` — data-only declarative-плагин (`jira_connector_issues`/`jira_connector_comments`, mapper-схемы, tool `get_issue`), `core/src/jira.rs` (feature `jira`, default) — builtin polling `ConnectorDriver`: Cloud v3 Basic (`JIRA_EMAIL`+`JIRA_API_TOKEN`) / Server-DC v2 Bearer (`JIRA_PAT`), env-креды не логируются, JQL+`startAt/maxResults`/`nextPageToken`, per-issue курсор `chats.backfill_cursor`, детерминированные `event_id`, `m.replace` для правок, вложения в CAS, `project_bindings` через `project_chats`, `get_messages(project_id)` смешивает TG+Jira. Проверено: `--test jira_connector` (9/9), `--test mcp_projects --test mcp_plugin_tools --test backfill_jobs --test cli` (6/7/16/12), `--lib config::tests` (40/40), `--test plugins_lifecycle --test demo_plugin` (24/6), fmt/clippy/check `--no-default-features`/check `--features media`. Живой Jira-стенд, webhook и TLS/HTTPS не проверялись/не входят; полный workspace/coverage не запускались.
+Подробности — в [jira.md](jira.md). Кратко: `plugins/jira_connector/` — data-only declarative-плагин (`jira_connector_issues`/`jira_connector_comments`, mapper-схемы, tool `get_issue(issue_key, source_id?, limit?)`), `core/src/jira.rs` (feature `jira`, default) — builtin polling `ConnectorDriver`: Cloud v3 `/search/jql` (`nextPageToken`/`isLast`, fallback legacy `/search` на 404/410) Basic (`JIRA_EMAIL`+`JIRA_API_TOKEN`) / Server-DC v2 `/search` Bearer (`JIRA_PAT`), HTTPS через `reqwest/rustls-no-provider`+`rustls/ring`, env-креды не логируются, `sprint_field` custom field, JQL-пагинация, per-issue курсор `chats.backfill_cursor`, детерминированные `event_id` с hash для правок, `m.replace`/очистка описания, вложения issue в CAS (ошибка вложения не валит poll), auth только на точный origin/без редиректов/bounded stream, `project_bindings` через `project_chats` с перепривязкой, `get_messages(project_id)` смешивает TG+Jira, `run_polling`/`stop` согласованы. Проверено: `--test jira_connector` (15/15), `--lib jira::tests` (4/4), `--test mcp_projects --test mcp_plugin_tools --test backfill_jobs --test cli` (6/7/16/12), `--lib config::tests` (40/40), `--test plugins_lifecycle --test demo_plugin` (24/6), fmt/clippy/check `--no-default-features`/check `--features media`/check `--no-default-features --features jira`. Живой Jira/HTTPS-стенд не проверялся; webhook и вложения комментариев не входят; полный workspace/coverage не запускались.
 
 ## Сборка Cargo и обслуживание диска
 

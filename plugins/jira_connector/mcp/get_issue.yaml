@@ -2,6 +2,7 @@ name: get_issue
 description: Get Jira issue properties and its compact chronological comment feed (one row per comment, issue properties on every row; bounded by limit).
 sql: |
   SELECT
+    i.source_id,
     i.issue_key,
     i.project_key,
     i.summary,
@@ -24,6 +25,7 @@ sql: |
   LEFT JOIN jira_connector_comments c
     ON c.source_id = i.source_id AND c.issue_key = i.issue_key
   WHERE i.issue_key = :issue_key
+    AND (:source_id IS NULL OR i.source_id = :source_id)
   ORDER BY c.created_ts ASC, c.comment_id ASC
   LIMIT :limit
 params:
@@ -31,6 +33,10 @@ params:
     type: string
     required: true
     description: Jira issue key, for example PROJ-123.
+  source_id:
+    type: string
+    required: false
+    description: Optional Jira source id filter when several instances share an issue key.
   limit:
     type: integer
     default: 50
@@ -41,6 +47,7 @@ response:
   items:
     type: object
     required:
+      - source_id
       - issue_key
       - project_key
       - summary
@@ -60,6 +67,7 @@ response:
       - comment_created_ts
       - comment_updated_ts
     properties:
+      source_id: {type: string}
       issue_key: {type: string}
       project_key: {type: [string, "null"]}
       summary: {type: [string, "null"]}

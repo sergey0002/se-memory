@@ -29,6 +29,10 @@
           "type": "string",
           "minLength": 1
         },
+        "sprint_field": {
+          "type": ["string", "null"],
+          "minLength": 1
+        },
         "poll_interval_s": {
           "type": "integer",
           "minimum": 1

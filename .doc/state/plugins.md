@@ -239,11 +239,12 @@ resolver features); схема должна описывать и структу
   data-only плагин: manifest (`kind: declarative`, таблицы
   `jira_connector_issues`/`jira_connector_comments`, `mcp_tools: get_issue`,
   hooks пустые), defaults-only `config.yaml` + `config.schema.json` (инстанс
-  Jira, только имена env-кредов, JQL, polling/page/attachment лимиты,
+  Jira, только имена env-кредов, JQL, `sprint_field`, polling/page/attachment лимиты,
   `project_bindings`), миграции install/uninstall только своих таблиц,
   mapper-схемы `schemas/issue.yaml` и `schemas/comment.yaml`,
   `mcp/get_issue.yaml` (один `TemplateQuery` SELECT `LEFT JOIN` свойства +
-  компактная лента комментариев, `limit` 1..200), `README.md`.
+  компактная лента комментариев, опциональный фильтр `source_id`, `limit`
+  1..200), `README.md`.
 - HTTP/расписание в плагине отсутствуют (X-S5): builtin polling-драйвер
   скомпилирован в `core/src/jira.rs` (feature `jira`, default), включается
   `connectors.jira` в конфиге ядра и реализует `ConnectorDriver`; подробности,

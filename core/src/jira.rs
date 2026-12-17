@@ -40,7 +40,23 @@ use crate::repo::{Chat, FileRecord, Repository, Source};
 const EVENT_SOURCE_TYPE: &str = "jira";
 const EVENT_PROVENANCE: &str = "live";
 const RESPONSE_EXCERPT_LIMIT: usize = 400;
-const JIRA_FIELDS: &str = "summary,description,status,assignee,priority,sprint,issuetype,reporter,created,updated,attachment,project";
+const BASE_JIRA_FIELDS: &str = "summary,description,status,assignee,priority,issuetype,reporter,created,updated,attachment,project";
+
+fn default_sprint_field() -> Option<String> {
+    Some("customfield_10020".to_string())
+}
+
+fn search_fields(settings: &JiraSettings) -> String {
+    match settings
+        .sprint_field
+        .as_deref()
+        .map(str::trim)
+        .filter(|field| !field.is_empty())
+    {
+        Some(field) => format!("{BASE_JIRA_FIELDS},{field}"),
+        None => BASE_JIRA_FIELDS.to_string(),
+    }
+}
 
 /// Which Jira deployment API/auth style is configured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +88,9 @@ pub struct JiraSettings {
     pub api_token_env: String,
     pub personal_access_token_env: String,
     pub jql: String,
+    /// Jira custom field id holding sprint(s); `None` disables sprint mapping.
+    #[serde(default = "default_sprint_field")]
+    pub sprint_field: Option<String>,
     pub poll_interval_s: u64,
     pub request_timeout_s: u64,
     pub page_size: u32,
@@ -97,6 +116,13 @@ impl JiraSettings {
         validate_base_url(&self.base_url)?;
         if self.jql.trim().is_empty() {
             return Err(JiraError::Config("jql must not be empty".into()));
+        }
+        if let Some(field) = &self.sprint_field
+            && field.trim().is_empty()
+        {
+            return Err(JiraError::Config(
+                "sprint_field must not be empty when set".into(),
+            ));
         }
         if self.poll_interval_s == 0 {
             return Err(JiraError::Config(
@@ -147,23 +173,29 @@ impl JiraSettings {
 
 fn validate_base_url(base_url: &str) -> Result<(), JiraError> {
     let trimmed = base_url.trim();
-    let rest = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .ok_or_else(|| JiraError::Config("base_url must start with http:// or https://".into()))?;
-    if rest.is_empty()
-        || rest.chars().any(char::is_whitespace)
-        || rest.contains('@')
-        || rest.contains('?')
-        || rest.contains('#')
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(JiraError::Config(
+            "base_url must not contain whitespace".into(),
+        ));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| JiraError::Config("base_url must be a valid http(s) URL".into()))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(JiraError::Config(
+            "base_url must start with http:// or https://".into(),
+        ));
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(JiraError::Config("base_url is missing a host".into()));
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
     {
         return Err(JiraError::Config(
             "base_url must be a plain http(s) URL without credentials, query or fragment".into(),
         ));
-    }
-    let authority = rest.split('/').next().unwrap_or_default();
-    if authority.is_empty() {
-        return Err(JiraError::Config("base_url is missing a host".into()));
     }
     Ok(())
 }
@@ -275,18 +307,19 @@ fn map_io(context: &str, error: std::io::Error) -> JiraError {
 }
 
 fn sanitize_diagnostic(input: &str, secrets: &[&str]) -> String {
-    let mut sanitized = input.to_string();
+    // Redact URLs first (using a real URL parser) so secret placeholders such
+    // as `[REDACTED]` cannot truncate URL parsing and leave query/userinfo.
+    let url_re = Regex::new(r#"https?://[^\s<>"']+"#).expect("static URL regex");
+    let mut sanitized = url_re
+        .replace_all(input, |captures: &regex::Captures<'_>| {
+            sanitize_url(&captures[0])
+        })
+        .into_owned();
     for secret in secrets {
         if !secret.is_empty() {
             sanitized = sanitized.replace(secret, "[REDACTED]");
         }
     }
-    let url_re = Regex::new(r"https?://[^\s\)\]]+").expect("static URL regex");
-    sanitized = url_re
-        .replace_all(&sanitized, |captures: &regex::Captures<'_>| {
-            sanitize_url(&captures[0])
-        })
-        .into_owned();
     let redact_re =
         Regex::new(r"(?i)(bearer|basic)\s+[A-Za-z0-9_\-\.=+/]+").expect("static auth regex");
     sanitized = redact_re
@@ -300,21 +333,59 @@ fn sanitize_diagnostic(input: &str, secrets: &[&str]) -> String {
 }
 
 fn sanitize_url(raw: &str) -> String {
-    let Some((scheme, rest)) = raw.split_once("://") else {
-        return raw.to_string();
-    };
-    let authority_end = rest.find('/').unwrap_or(rest.len());
-    let (authority, path) = rest.split_at(authority_end);
-    let host = authority
-        .rsplit_once('@')
-        .map(|(_, host)| host)
-        .unwrap_or(authority);
-    let path = path
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(path)
-        .trim_end_matches(['.', ',', ';']);
-    format!("{scheme}://{host}{path}")
+    let trimmed = raw.trim_end_matches(['.', ',', ';']);
+    match reqwest::Url::parse(trimmed) {
+        Ok(mut url) => {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.set_query(None);
+            url.set_fragment(None);
+            url.to_string()
+        }
+        Err(_) => {
+            if let Some((scheme, rest)) = trimmed.split_once("://") {
+                let authority_end = rest.find('/').unwrap_or(rest.len());
+                let (authority, path) = rest.split_at(authority_end);
+                let host = authority
+                    .rsplit_once('@')
+                    .map(|(_, host)| host)
+                    .unwrap_or(authority);
+                let path = path.split(['?', '#']).next().unwrap_or(path);
+                format!("{scheme}://{host}{path}")
+            } else {
+                trimmed
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or(trimmed)
+                    .to_string()
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Origin {
+    scheme: String,
+    host: String,
+    port: Option<u16>,
+}
+
+fn origin_of(url: &reqwest::Url) -> Option<Origin> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    Some(Origin {
+        scheme: url.scheme().to_ascii_lowercase(),
+        host,
+        port: url.port_or_known_default(),
+    })
+}
+
+fn same_origin(base: &Origin, target: &reqwest::Url) -> bool {
+    origin_of(target).as_ref() == Some(base)
+}
+
+#[allow(deprecated)] // ring is used to avoid the aws-lc/cmake build dependency
+fn install_rustls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 /// One search page (supports `startAt`/`maxResults` and Cloud
@@ -323,7 +394,6 @@ fn sanitize_url(raw: &str) -> String {
 struct JiraSearchPage {
     issues: Vec<Value>,
     start_at: usize,
-    max_results: usize,
     total: Option<i64>,
     next_page_token: Option<String>,
     is_last: Option<bool>,
@@ -333,12 +403,14 @@ struct JiraSearchPage {
 #[derive(Clone)]
 pub struct JiraClient {
     base_url: String,
+    base_origin: Origin,
     instance_type: JiraInstanceType,
     auth: JiraAuth,
     http: reqwest::Client,
     timeout_s: u64,
     page_size: usize,
     max_attachment_bytes: u64,
+    fields: String,
 }
 
 impl fmt::Debug for JiraClient {
@@ -354,8 +426,20 @@ impl fmt::Debug for JiraClient {
 impl JiraClient {
     pub fn new(settings: &JiraSettings, auth: JiraAuth) -> Result<Self, JiraError> {
         settings.validate()?;
+        let base_url = settings.base_url.trim().trim_end_matches('/').to_string();
+        let base = reqwest::Url::parse(&base_url)
+            .map_err(|error| JiraError::Config(format!("invalid base_url: {error}")))?;
+        let base_origin = origin_of(&base)
+            .ok_or_else(|| JiraError::Config("base_url is missing a host".into()))?;
+        // rustls-no-provider requires an installed CryptoProvider; the `jira`
+        // feature enables rustls with the ring provider.
+        install_rustls_provider();
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(settings.request_timeout_s))
+            // Do not follow redirects: this guarantees Authorization is never
+            // forwarded to a redirect target (and Jira API normally answers
+            // directly or redirects same-origin for browsers only).
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| {
                 JiraError::Config(format!(
@@ -364,13 +448,15 @@ impl JiraClient {
                 ))
             })?;
         Ok(Self {
-            base_url: settings.base_url.trim().trim_end_matches('/').to_string(),
+            base_url,
+            base_origin,
             instance_type: settings.instance_type,
             auth,
             http,
             timeout_s: settings.request_timeout_s,
             page_size: settings.page_size as usize,
             max_attachment_bytes: settings.max_attachment_bytes,
+            fields: search_fields(settings),
         })
     }
 
@@ -414,23 +500,53 @@ impl JiraClient {
             .map_err(|error| JiraError::InvalidResponse(format!("invalid JSON: {error}")))
     }
 
-    async fn search_page(
+    async fn search_page_cloud_jql(
         &self,
         jql: &str,
-        start_at: usize,
         max_results: usize,
         next_page_token: Option<&str>,
     ) -> Result<JiraSearchPage, JiraError> {
         let mut query = vec![
             ("jql", jql.to_string()),
             ("maxResults", max_results.to_string()),
-            ("fields", JIRA_FIELDS.to_string()),
+            ("fields", self.fields.clone()),
         ];
         if let Some(token) = next_page_token {
             query.push(("nextPageToken", token.to_string()));
-        } else {
-            query.push(("startAt", start_at.to_string()));
         }
+        let value = self.get_json(&self.api_url("search/jql"), &query).await?;
+        let issues = value
+            .get("issues")
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| {
+                JiraError::InvalidResponse("search response is missing 'issues' array".into())
+            })?;
+        Ok(JiraSearchPage {
+            issues,
+            start_at: 0,
+            total: None,
+            next_page_token: value
+                .get("nextPageToken")
+                .and_then(Value::as_str)
+                .filter(|token| !token.is_empty())
+                .map(str::to_owned),
+            is_last: value.get("isLast").and_then(Value::as_bool),
+        })
+    }
+
+    async fn search_page_legacy(
+        &self,
+        jql: &str,
+        start_at: usize,
+        max_results: usize,
+    ) -> Result<JiraSearchPage, JiraError> {
+        let query = vec![
+            ("jql", jql.to_string()),
+            ("startAt", start_at.to_string()),
+            ("maxResults", max_results.to_string()),
+            ("fields", self.fields.clone()),
+        ];
         let value = self.get_json(&self.api_url("search"), &query).await?;
         let issues = value
             .get("issues")
@@ -444,16 +560,9 @@ impl JiraClient {
             .and_then(Value::as_u64)
             .map(|n| n as usize)
             .unwrap_or(start_at);
-        let response_max = value
-            .get("maxResults")
-            .and_then(Value::as_u64)
-            .map(|n| n as usize)
-            .filter(|n| *n > 0)
-            .unwrap_or(max_results);
         Ok(JiraSearchPage {
             issues,
             start_at: response_start,
-            max_results: response_max,
             total: value.get("total").and_then(Value::as_i64),
             next_page_token: value
                 .get("nextPageToken")
@@ -464,44 +573,76 @@ impl JiraClient {
         })
     }
 
-    /// Fetch all issues matching the configured JQL, following
-    /// `startAt`/`maxResults` pagination and Cloud `nextPageToken` if the
-    /// deployment returns it.
-    pub async fn search_all_issues(&self, jql: &str) -> Result<Vec<Value>, JiraError> {
+    async fn search_all_cloud_jql(&self, jql: &str) -> Result<Vec<Value>, JiraError> {
         let mut issues = Vec::new();
-        let mut start_at = 0usize;
         let mut token: Option<String> = None;
         for _ in 0..1000 {
             let page = self
-                .search_page(jql, start_at, self.page_size, token.as_deref())
+                .search_page_cloud_jql(jql, self.page_size, token.as_deref())
+                .await?;
+            let count = page.issues.len();
+            issues.extend(page.issues);
+            if count == 0 || page.is_last == Some(true) {
+                break;
+            }
+            match page.next_page_token {
+                Some(next) if token.as_deref() != Some(next.as_str()) => token = Some(next),
+                _ => break,
+            }
+        }
+        Ok(issues)
+    }
+
+    async fn search_all_legacy(&self, jql: &str) -> Result<Vec<Value>, JiraError> {
+        let mut issues = Vec::new();
+        let mut start_at = 0usize;
+        for _ in 0..1000 {
+            let page = self
+                .search_page_legacy(jql, start_at, self.page_size)
                 .await?;
             let count = page.issues.len();
             issues.extend(page.issues);
             if count == 0 {
                 break;
             }
-            if let Some(next_token) = page.next_page_token.clone()
-                && page.is_last != Some(true)
+            let Some(next_start) = page.start_at.checked_add(count) else {
+                break;
+            };
+            if let Some(total) = page.total
+                && next_start as i64 >= total
             {
-                if token.as_deref() == Some(next_token.as_str()) {
-                    break;
-                }
-                token = Some(next_token);
-                start_at = page.start_at + count;
-                continue;
-            }
-            let next_start = page.start_at + count;
-            if let Some(total) = page.total {
-                if next_start as i64 >= total {
-                    break;
-                }
-            } else if count < page.max_results {
                 break;
             }
-            token = None;
+            // Without a total (and possibly without maxResults in the
+            // response) a truncated page is not proof of the end; keep
+            // requesting startAt until an empty page is returned.
+            if next_start <= start_at {
+                break;
+            }
             start_at = next_start;
         }
         Ok(issues)
+    }
+
+    /// Fetch all issues matching the configured JQL. Cloud uses the new
+    /// `/rest/api/3/search/jql` endpoint (`nextPageToken`/`isLast`) with a
+    /// fallback to legacy `/rest/api/3/search` on 404/410; Server/DC uses
+    /// `/rest/api/2/search` with `startAt`/`maxResults`.
+    pub async fn search_all_issues(&self, jql: &str) -> Result<Vec<Value>, JiraError> {
+        if self.instance_type == JiraInstanceType::Cloud {
+            match self.search_all_cloud_jql(jql).await {
+                Ok(issues) => return Ok(issues),
+                Err(JiraError::HttpStatus { status }) if status == 404 || status == 410 => {
+                    tracing::warn!(
+                        plugin = "jira_connector",
+                        status,
+                        "Jira Cloud /search/jql unavailable; falling back to legacy /search"
+                    );
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.search_all_legacy(jql).await
     }
 
     /// Fetch all comments of one issue (`/rest/api/{v}/issue/{key}/comment`).
@@ -552,21 +693,32 @@ impl JiraClient {
         Ok(comments)
     }
 
-    /// Download an attachment (same-origin attachments receive auth headers).
+    /// Download an attachment. Authorization is sent only to the exact
+    /// configured origin (scheme/host/effective port); cross-origin URLs and
+    /// redirects never receive credentials. The body is streamed with a hard
+    /// `max_attachment_bytes` ceiling.
     pub async fn download_attachment(
         &self,
         url: &str,
     ) -> Result<(Vec<u8>, Option<String>), JiraError> {
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
+        let parsed = reqwest::Url::parse(url).map_err(|error| {
+            JiraError::InvalidResponse(format!("invalid attachment content URL: {error}"))
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https") {
             return Err(JiraError::InvalidResponse(
                 "attachment content URL must be http(s)".into(),
             ));
         }
-        let mut builder = self.http.get(url);
-        if url.starts_with(&self.base_url) {
+        let mut target = parsed;
+        let _ = target.set_username("");
+        let _ = target.set_password(None);
+        target.set_fragment(None);
+        let send_auth = same_origin(&self.base_origin, &target);
+        let mut builder = self.http.get(target);
+        if send_auth {
             builder = self.auth.apply(builder);
         }
-        let response = builder
+        let mut response = builder
             .send()
             .await
             .map_err(|error| self.map_transport(error))?;
@@ -588,17 +740,21 @@ impl JiraClient {
                 self.max_attachment_bytes
             )));
         }
-        let bytes = response
-            .bytes()
+        let mut bytes: Vec<u8> = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|error| self.map_transport(error))?;
-        if bytes.len() as u64 > self.max_attachment_bytes {
-            return Err(JiraError::InvalidResponse(format!(
-                "attachment exceeds max_attachment_bytes ({})",
-                self.max_attachment_bytes
-            )));
+            .map_err(|error| self.map_transport(error))?
+        {
+            if bytes.len() as u64 + chunk.len() as u64 > self.max_attachment_bytes {
+                return Err(JiraError::InvalidResponse(format!(
+                    "attachment exceeds max_attachment_bytes ({})",
+                    self.max_attachment_bytes
+                )));
+            }
+            bytes.extend_from_slice(&chunk);
         }
-        Ok((bytes.to_vec(), content_type))
+        Ok((bytes, content_type))
     }
 }
 
@@ -626,6 +782,7 @@ pub struct JiraPollStats {
     pub events_inserted: usize,
     pub messages_projected: usize,
     pub comments_upserted: usize,
+    pub attachments_skipped: usize,
 }
 
 /// Construction parameters for [`JiraConnectorDriver`].
@@ -682,6 +839,7 @@ pub struct JiraConnectorDriver {
     hooks: Option<HookEngine>,
     plugin_api: PluginApi,
     started: AtomicBool,
+    stop_tx: watch::Sender<bool>,
 }
 
 impl fmt::Debug for JiraConnectorDriver {
@@ -702,6 +860,7 @@ impl JiraConnectorDriver {
             PluginApi::from_descriptor(&ctx.descriptor, ctx.pool.clone(), ctx.hooks.clone())
                 .map_err(|error| JiraError::Plugin(error.to_string()))?
                 .with_context(TaskContext::new().insert("source_id", ctx.source_id.clone()));
+        let (stop_tx, _) = watch::channel(false);
         Ok(Self {
             source_id: ctx.source_id,
             settings: ctx.settings,
@@ -712,6 +871,7 @@ impl JiraConnectorDriver {
             hooks: ctx.hooks,
             plugin_api,
             started: AtomicBool::new(false),
+            stop_tx,
         })
     }
 
@@ -741,10 +901,16 @@ impl JiraConnectorDriver {
                 .and_then(|(_, cursor)| cursor.as_deref())
                 .and_then(|raw| raw.trim().parse::<i64>().ok());
             let existing_issue = self.load_existing_issue(&issue.key).await?;
-            if let Some(existing) = &existing_issue
-                && cursor.is_some_and(|cursor| cursor >= issue.updated_ms)
-                && existing.updated_ts >= issue.updated_ms
-            {
+            let will_skip = existing_issue.as_ref().is_some_and(|existing| {
+                cursor.is_some_and(|cursor| cursor >= issue.updated_ms)
+                    && existing.updated_ts >= issue.updated_ms
+            });
+            if will_skip {
+                // Project bindings can change in config without a Jira
+                // `updated` bump; keep existing issue chats re-bound.
+                if let Some((chat_id, _)) = &existing_chat {
+                    self.bind_project(chat_id, &issue).await?;
+                }
                 stats.issues_skipped += 1;
                 continue;
             }
@@ -779,47 +945,69 @@ impl JiraConnectorDriver {
             let mut comment_upserts: Vec<Value> = Vec::new();
             let mut attachment_jobs: Vec<AttachmentJob> = Vec::new();
 
-            // Description (comment message; edits via m.replace edit path).
-            if let Some(description) = issue.description.as_deref()
-                && !description.trim().is_empty()
-            {
-                let base_event_id = format!("jira:{}:{}:desc", self.source_id, issue.key);
-                let old_description = existing_issue
-                    .as_ref()
-                    .and_then(|existing| existing.description.as_deref())
-                    .unwrap_or_default();
-                if old_description.trim().is_empty() {
+            // Description (comment message; edits and clears via m.replace).
+            let desc_base_event_id = format!("jira:{}:{}:desc", self.source_id, issue.key);
+            let old_description = existing_issue
+                .as_ref()
+                .and_then(|existing| existing.description.clone())
+                .unwrap_or_default();
+            let new_description = issue.description.as_deref().unwrap_or("");
+            if existing_issue.is_none() {
+                if !new_description.trim().is_empty() {
                     let ts = issue.created_ms.unwrap_or(issue.updated_ms).max(0);
                     envelopes.push(envelope(
-                        &base_event_id,
+                        &desc_base_event_id,
                         &issue.key,
                         &issue.reporter_sender,
                         "m.room.message",
                         ts,
                         json!({
                             "msgtype": "comment",
-                            "body": description,
+                            "body": new_description,
                             "jira_issue": issue.key,
                             "jira_kind": "description",
                         }),
                     ));
-                } else if old_description != description {
+                }
+            } else if old_description != new_description {
+                let base_exists = self.event_exists(&desc_base_event_id).await?;
+                if !base_exists {
+                    if !new_description.trim().is_empty() {
+                        let ts = issue.created_ms.unwrap_or(issue.updated_ms).max(0);
+                        envelopes.push(envelope(
+                            &desc_base_event_id,
+                            &issue.key,
+                            &issue.reporter_sender,
+                            "m.room.message",
+                            ts,
+                            json!({
+                                "msgtype": "comment",
+                                "body": new_description,
+                                "jira_issue": issue.key,
+                                "jira_kind": "description",
+                            }),
+                        ));
+                    }
+                } else {
                     let edit_id = format!(
-                        "jira:{}:{}:desc:edit:{}",
-                        self.source_id, issue.key, issue.updated_ms
+                        "jira:{}:{}:desc:edit:{}:{}",
+                        self.source_id,
+                        issue.key,
+                        issue.updated_ms,
+                        content_hash(new_description)
                     );
                     envelopes.push(replacement_envelope(
                         &edit_id,
                         &issue.key,
                         &issue.reporter_sender,
                         issue.updated_ms.max(0),
-                        &base_event_id,
-                        description,
+                        &desc_base_event_id,
+                        new_description,
                     ));
                 }
             }
 
-            // Comments and optional per-comment attachments.
+            // Comments (Jira REST comment model has no attachments field).
             for comment in &comments {
                 let comment_id = match value_string(comment.get("id")) {
                     Some(id) => id,
@@ -857,7 +1045,12 @@ impl JiraConnectorDriver {
                         ));
                     }
                     Some(existing) if existing.updated_ts < updated_ms || existing.body != body => {
-                        let edit_id = format!("{}:edit:{}", base_event_id, updated_ms);
+                        let edit_id = format!(
+                            "{}:edit:{}:{}",
+                            base_event_id,
+                            updated_ms,
+                            content_hash(&body)
+                        );
                         envelopes.push(replacement_envelope(
                             &edit_id,
                             &issue.key,
@@ -878,27 +1071,6 @@ impl JiraConnectorDriver {
                     "updated_ts": updated_ms,
                     "event_id": base_event_id,
                 }));
-                if let Some(attachments) = comment.get("attachments").and_then(Value::as_array) {
-                    for attachment in attachments {
-                        let att_id = value_string(attachment.get("id"))
-                            .unwrap_or_else(|| format!("{}", attachment_jobs.len()));
-                        let event_id = format!(
-                            "jira:{}:{}:comment:{}:attachment:{}",
-                            self.source_id, issue.key, comment_id, att_id
-                        );
-                        attachment_jobs.push(AttachmentJob {
-                            event_id,
-                            issue_key: issue.key.clone(),
-                            attachment: attachment.clone(),
-                            sender: sender.clone(),
-                            fallback_ts: updated_ms,
-                            extra_content: json!({
-                                "jira_comment_id": comment_id,
-                                "jira_attachment_id": att_id,
-                            }),
-                        });
-                    }
-                }
             }
 
             // Status transition system message.
@@ -917,8 +1089,11 @@ impl JiraConnectorDriver {
                         _ => format!("Issue status: {status}"),
                     };
                     let event_id = format!(
-                        "jira:{}:{}:status:{}",
-                        self.source_id, issue.key, issue.updated_ms
+                        "jira:{}:{}:status:{}:{}",
+                        self.source_id,
+                        issue.key,
+                        issue.updated_ms,
+                        content_hash(&body)
                     );
                     envelopes.push(envelope(
                         &event_id,
@@ -962,8 +1137,24 @@ impl JiraConnectorDriver {
                 if self.event_exists(&job.event_id).await? {
                     continue;
                 }
-                if let Some(envelope) = self.build_attachment_envelope(&job).await? {
-                    envelopes.push(envelope);
+                match self.build_attachment_envelope(&job).await {
+                    Ok(Some(envelope)) => envelopes.push(envelope),
+                    Ok(None) => {
+                        stats.attachments_skipped += 1;
+                    }
+                    Err(error) => {
+                        // A broken/missing/oversized attachment must not block
+                        // the issue, other attachments/issues or the cursor.
+                        stats.attachments_skipped += 1;
+                        tracing::warn!(
+                            plugin = "jira_connector",
+                            source_id = %self.source_id,
+                            issue_key = %job.issue_key,
+                            event_id = %job.event_id,
+                            error = %error,
+                            "Jira attachment skipped"
+                        );
+                    }
                 }
             }
 
@@ -1049,15 +1240,17 @@ impl JiraConnectorDriver {
     /// Polling loop with graceful shutdown and retryable-error backoff. The
     /// loop never logs credentials; each error is sanitized upstream.
     pub async fn run_polling(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
+        self.started.store(true, Ordering::SeqCst);
+        let mut stop_rx = self.stop_tx.subscribe();
         let base_interval = Duration::from_secs(self.settings.poll_interval_s.max(1));
         let mut backoff = base_interval;
         loop {
-            if *shutdown.borrow() {
+            if *shutdown.borrow() || *stop_rx.borrow() {
                 break;
             }
             let result = tokio::select! {
                 result = self.poll_once() => result,
-                _ = wait_for_shutdown(&mut shutdown) => break,
+                _ = wait_for_any_stop(&mut shutdown, &mut stop_rx) => break,
             };
             match result {
                 Ok(stats) => {
@@ -1068,6 +1261,7 @@ impl JiraConnectorDriver {
                         issues_processed = stats.issues_processed,
                         issues_skipped = stats.issues_skipped,
                         events_generated = stats.events_generated,
+                        attachments_skipped = stats.attachments_skipped,
                         "Jira poll completed"
                     );
                     backoff = base_interval;
@@ -1091,7 +1285,7 @@ impl JiraConnectorDriver {
             }
             tokio::select! {
                 _ = tokio::time::sleep(backoff) => {}
-                _ = wait_for_shutdown(&mut shutdown) => break,
+                _ = wait_for_any_stop(&mut shutdown, &mut stop_rx) => break,
             }
         }
         self.started.store(false, Ordering::SeqCst);
@@ -1251,6 +1445,21 @@ impl JiraConnectorDriver {
         Ok(chat_id)
     }
 
+    async fn current_chat_projects(&self, chat_id: &str) -> Result<Vec<String>, JiraError> {
+        let dialect = self.pool.dialect();
+        let sql = format!(
+            "SELECT project_id FROM project_chats WHERE chat_id = {} ORDER BY project_id",
+            dialect.placeholder(1)
+        );
+        let rows: Vec<String> = match &self.pool {
+            DbPool::Sqlite(pool) => sqlx::query_scalar(&sql).bind(chat_id).fetch_all(pool).await,
+            DbPool::Postgres(pool) => sqlx::query_scalar(&sql).bind(chat_id).fetch_all(pool).await,
+            DbPool::MySql(pool) => sqlx::query_scalar(&sql).bind(chat_id).fetch_all(pool).await,
+        }
+        .map_err(|error| JiraError::Storage(error.to_string()))?;
+        Ok(rows)
+    }
+
     async fn bind_project(&self, chat_id: &str, issue: &ParsedIssue) -> Result<(), JiraError> {
         let Some(project_key) = issue.project_key.as_deref() else {
             return Ok(());
@@ -1272,7 +1481,21 @@ impl JiraConnectorDriver {
             );
             return Ok(());
         }
-        ProjectRepository::new(&self.pool)
+        let current = self.current_chat_projects(chat_id).await?;
+        if current.len() == 1 && current[0] == local_project_id {
+            return Ok(());
+        }
+        let repository = ProjectRepository::new(&self.pool);
+        for existing in current
+            .iter()
+            .filter(|project_id| project_id.as_str() != local_project_id)
+        {
+            repository
+                .unassign_chat(existing, chat_id, self.hooks.as_ref())
+                .await
+                .map_err(|error| JiraError::Storage(error.to_string()))?;
+        }
+        repository
             .assign_chat(local_project_id, chat_id, "primary", self.hooks.as_ref())
             .await
             .map_err(|error| JiraError::Storage(error.to_string()))?;
@@ -1435,6 +1658,7 @@ impl ConnectorDriver for JiraConnectorDriver {
     }
 
     async fn start(&self) -> Result<DriverStatus, DriverError> {
+        let _ = self.stop_tx.send(false);
         self.started.store(true, Ordering::SeqCst);
         self.status().await
     }
@@ -1453,6 +1677,7 @@ impl ConnectorDriver for JiraConnectorDriver {
 
     async fn stop(&self) -> Result<(), DriverError> {
         self.started.store(false, Ordering::SeqCst);
+        let _ = self.stop_tx.send(true);
         Ok(())
     }
 }
@@ -1525,7 +1750,13 @@ fn parse_issue(value: &Value, settings: &JiraSettings) -> Result<ParsedIssue, Ji
             .and_then(|priority| priority.get("name"))
             .and_then(Value::as_str)
             .map(str::to_owned),
-        sprint: fields.get("sprint").and_then(display_or_name),
+        sprint: settings
+            .sprint_field
+            .as_deref()
+            .map(str::trim)
+            .filter(|field| !field.is_empty())
+            .and_then(|field| fields.get(field))
+            .and_then(normalize_sprint),
         issue_type: fields
             .get("issuetype")
             .and_then(|issue_type| issue_type.get("name"))
@@ -1565,6 +1796,26 @@ fn display_or_name(value: &Value) -> Option<String> {
                     .map(str::trim)
                     .map(str::to_owned)
             }),
+        _ => None,
+    }
+}
+
+fn normalize_sprint(value: &Value) -> Option<String> {
+    match value {
+        Value::Array(items) => {
+            let mut names = Vec::new();
+            for item in items {
+                if let Some(name) = normalize_sprint(item)
+                    && !names.iter().any(|existing| existing == &name)
+                {
+                    names.push(name);
+                }
+            }
+            (!names.is_empty()).then(|| names.join(", "))
+        }
+        Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_string()),
+        Value::Object(_) => display_or_name(value),
+        Value::Number(number) => Some(number.to_string()),
         _ => None,
     }
 }
@@ -1703,6 +1954,11 @@ fn replacement_envelope(
     )
 }
 
+fn content_hash(value: &str) -> String {
+    let digest = Sha256::digest(value.as_bytes());
+    hex::encode(&digest[..8])
+}
+
 fn row_string(row: &Row, key: &str) -> Option<String> {
     match row.get(key)? {
         Value::String(text) => Some(text.clone()),
@@ -1768,6 +2024,16 @@ async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
     let _ = shutdown.wait_for(|value| *value).await;
 }
 
+async fn wait_for_any_stop(shutdown: &mut watch::Receiver<bool>, stop: &mut watch::Receiver<bool>) {
+    if *shutdown.borrow() || *stop.borrow() {
+        return;
+    }
+    tokio::select! {
+        _ = wait_for_shutdown(shutdown) => {}
+        _ = wait_for_shutdown(stop) => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1781,6 +2047,7 @@ mod tests {
             api_token_env: "JIRA_API_TOKEN".into(),
             personal_access_token_env: "JIRA_PAT".into(),
             jql: "project = PROJ".into(),
+            sprint_field: Some("customfield_10020".into()),
             poll_interval_s: 60,
             request_timeout_s: 30,
             page_size: 50,
@@ -1797,9 +2064,84 @@ mod tests {
             "request to https://user:secret@example.test/path?token=abc failed Bearer xyz",
             &["secret"],
         );
-        assert!(!sanitized.contains("secret"));
-        assert!(!sanitized.contains("token=abc"));
-        assert!(!sanitized.contains("xyz"));
+        assert!(!sanitized.contains("secret"), "{sanitized}");
+        assert!(!sanitized.contains("user:"), "{sanitized}");
+        assert!(!sanitized.contains("token=abc"), "{sanitized}");
+        assert!(!sanitized.contains("xyz"), "{sanitized}");
+        assert!(
+            sanitized.contains("https://example.test/path"),
+            "{sanitized}"
+        );
+        let ipv6 = sanitize_diagnostic(
+            "connect to https://user:secret@[2001:db8::1]:8443/jira/path?q=1#frag failed",
+            &["secret"],
+        );
+        assert!(!ipv6.contains("secret"), "{ipv6}");
+        assert!(!ipv6.contains("user"), "{ipv6}");
+        assert!(!ipv6.contains('?'), "{ipv6}");
+        assert!(!ipv6.contains("#frag"), "{ipv6}");
+        assert!(
+            ipv6.contains("https://[2001:db8::1]:8443/jira/path"),
+            "{ipv6}"
+        );
+        let token_in_url = sanitize_diagnostic(
+            "GET https://jira.example/secret-path?token=token-secret-123",
+            &["token-secret-123"],
+        );
+        assert!(!token_in_url.contains("token-secret-123"), "{token_in_url}");
+        assert!(!token_in_url.contains('?'), "{token_in_url}");
+    }
+
+    #[test]
+    fn origins_are_compared_strictly_and_https_validates() {
+        let base = reqwest::Url::parse("http://127.0.0.1:8080").unwrap();
+        let base_origin = origin_of(&base).unwrap();
+        assert!(same_origin(
+            &base_origin,
+            &reqwest::Url::parse("http://127.0.0.1:8080/path").unwrap()
+        ));
+        assert!(!same_origin(
+            &base_origin,
+            &reqwest::Url::parse("http://127.0.0.1:8080.evil/path").unwrap_or(
+                reqwest::Url::parse("http://127.0.0.1:8080@127.0.0.1:9090/path").unwrap()
+            )
+        ));
+        assert!(!same_origin(
+            &base_origin,
+            &reqwest::Url::parse("http://127.0.0.1:8080@evil.example/path").unwrap()
+        ));
+        assert!(!same_origin(
+            &base_origin,
+            &reqwest::Url::parse("http://127.0.0.1:808080/path")
+                .unwrap_or(reqwest::Url::parse("http://127.0.0.1:8081/path").unwrap())
+        ));
+        assert!(!same_origin(
+            &base_origin,
+            &reqwest::Url::parse("https://127.0.0.1:8080/path").unwrap()
+        ));
+        let cloud = JiraSettings {
+            instance_type: JiraInstanceType::Cloud,
+            base_url: "https://example.atlassian.net".into(),
+            email_env: "JIRA_EMAIL".into(),
+            api_token_env: "JIRA_API_TOKEN".into(),
+            personal_access_token_env: "JIRA_PAT".into(),
+            jql: "project = PROJ".into(),
+            sprint_field: Some("customfield_10020".into()),
+            poll_interval_s: 60,
+            request_timeout_s: 30,
+            page_size: 50,
+            max_attachment_bytes: 1024,
+            project_bindings: BTreeMap::new(),
+        };
+        assert!(cloud.validate().is_ok());
+        let auth = JiraAuth::Cloud {
+            email: "user@example.test".into(),
+            api_token: "token".into(),
+        };
+        assert!(JiraClient::new(&cloud, auth).is_ok());
+        let mut empty_sprint = cloud.clone();
+        empty_sprint.sprint_field = Some("  ".into());
+        assert!(empty_sprint.validate().is_err());
     }
 
     #[test]
@@ -1831,6 +2173,7 @@ mod tests {
             api_token_env: "JIRA_API_TOKEN".into(),
             personal_access_token_env: "JIRA_PAT".into(),
             jql: "project = PROJ".into(),
+            sprint_field: Some("customfield_10020".into()),
             poll_interval_s: 60,
             request_timeout_s: 30,
             page_size: 50,

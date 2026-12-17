@@ -10,6 +10,9 @@ defaults:
   api_token_env: JIRA_API_TOKEN
   personal_access_token_env: JIRA_PAT
   jql: "project = PROJ ORDER BY updated ASC"
+  # Jira sprint is a custom field; the configured field id is requested in
+  # `fields=` and normalized (string / array of objects or strings).
+  sprint_field: customfield_10020
   poll_interval_s: 60
   request_timeout_s: 30
   page_size: 50

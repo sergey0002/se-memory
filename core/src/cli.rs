@@ -523,6 +523,23 @@ fn serve(config_path: &std::path::Path) -> i32 {
     } else {
         None
     };
+    #[cfg(feature = "jira")]
+    if let Some(driver) = &jira_driver {
+        match runtime.block_on(crate::backfill::ConnectorDriver::start(driver.as_ref())) {
+            Ok(status) => tracing::info!(
+                plugin = "jira_connector",
+                source_id = %status.source_id,
+                running = status.running,
+                "Jira polling connector started"
+            ),
+            Err(error) => tracing::warn!(
+                plugin = "jira_connector",
+                source_id = %driver.source_id(),
+                error = %error,
+                "Jira polling connector start failed"
+            ),
+        }
+    }
     // Task 25: optional media module subscribes to post-commit
     // `attachment.stored` and derives thumbnails/metadata asynchronously.
     // Compiled out entirely without `--features media`; runtime config can

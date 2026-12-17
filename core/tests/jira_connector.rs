@@ -189,18 +189,75 @@ fn base64_encode(input: &[u8]) -> String {
 #[derive(Clone)]
 struct MockState {
     expected_auth: String,
+    require_auth: bool,
     issues: Vec<Value>,
     comments: HashMap<String, Vec<Value>>,
     attachments: HashMap<String, (String, Vec<u8>)>,
+    attachment_status: HashMap<String, u16>,
+    attachment_redirects: HashMap<String, String>,
     search_requests: usize,
+    search_jql_requests: usize,
+    search_legacy_requests: usize,
+    search_dc_requests: usize,
     comment_requests: usize,
     attachment_requests: usize,
     auth_headers: Vec<String>,
+    search_paths: Vec<String>,
+    search_queries: Vec<(String, HashMap<String, String>)>,
+    comment_paths: Vec<String>,
+    comment_queries: Vec<(String, HashMap<String, String>)>,
+    cloud_jql_status: Option<u16>,
+    legacy_omit_total: bool,
+    legacy_page_cap: Option<usize>,
     force_status: Option<u16>,
     delay_ms: u64,
 }
 
+impl MockState {
+    fn new(
+        expected_auth: String,
+        issues: Vec<Value>,
+        comments: HashMap<String, Vec<Value>>,
+        attachments: HashMap<String, (String, Vec<u8>)>,
+    ) -> Self {
+        Self {
+            expected_auth,
+            require_auth: true,
+            issues,
+            comments,
+            attachments,
+            attachment_status: HashMap::new(),
+            attachment_redirects: HashMap::new(),
+            search_requests: 0,
+            search_jql_requests: 0,
+            search_legacy_requests: 0,
+            search_dc_requests: 0,
+            comment_requests: 0,
+            attachment_requests: 0,
+            auth_headers: Vec::new(),
+            search_paths: Vec::new(),
+            search_queries: Vec::new(),
+            comment_paths: Vec::new(),
+            comment_queries: Vec::new(),
+            cloud_jql_status: None,
+            legacy_omit_total: false,
+            legacy_page_cap: None,
+            force_status: None,
+            delay_ms: 0,
+        }
+    }
+}
+
 type SharedMock = Arc<Mutex<MockState>>;
+
+fn record_auth(headers: &HeaderMap, state: &mut MockState) {
+    if let Some(header) = headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+    {
+        state.auth_headers.push(header.to_string());
+    }
+}
 
 fn check_auth(state: &MockState, headers: &HeaderMap) -> Result<String, StatusCode> {
     let provided = headers
@@ -208,32 +265,121 @@ fn check_auth(state: &MockState, headers: &HeaderMap) -> Result<String, StatusCo
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_string();
-    if provided == state.expected_auth {
+    if !state.require_auth || provided == state.expected_auth {
         Ok(provided)
     } else {
         Err(StatusCode::UNAUTHORIZED)
     }
 }
 
-async fn mock_search(
+fn validate_search_query(query: &HashMap<String, String>) -> Result<(), StatusCode> {
+    if query.get("jql").is_none_or(|jql| jql.trim().is_empty()) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let fields = query.get("fields").ok_or(StatusCode::BAD_REQUEST)?;
+    for required in ["summary", "description", "updated", "attachment"] {
+        if !fields.split(',').any(|field| field.trim() == required) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    Ok(())
+}
+
+async fn mock_search_jql(
     State(state): State<SharedMock>,
+    AxumPath(version): AxumPath<String>,
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
+    if version != "3" {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let path = format!("/rest/api/{version}/search/jql");
     let delay;
     {
         let mut guard = state.lock().unwrap();
         guard.search_requests += 1;
-        if let Some(header) = headers
-            .get(AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-        {
-            guard.auth_headers.push(header.to_string());
+        guard.search_jql_requests += 1;
+        guard.search_paths.push(path.clone());
+        guard.search_queries.push((path, query.clone()));
+        record_auth(&headers, &mut guard);
+        if let Some(status) = guard.force_status.or(guard.cloud_jql_status) {
+            return StatusCode::from_u16(status).unwrap().into_response();
         }
+        if let Err(status) = check_auth(&guard, &headers) {
+            return status.into_response();
+        }
+        if let Err(status) = validate_search_query(&query) {
+            return status.into_response();
+        }
+        delay = guard.delay_ms;
+    }
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+    let guard = state.lock().unwrap();
+    if let Some(status) = guard.force_status.or(guard.cloud_jql_status) {
+        return StatusCode::from_u16(status).unwrap().into_response();
+    }
+    let offset = match query.get("nextPageToken") {
+        None => 0,
+        Some(token) => match token
+            .strip_prefix("page:")
+            .and_then(|value| value.parse::<usize>().ok())
+        {
+            Some(offset) => offset,
+            None => return StatusCode::BAD_REQUEST.into_response(),
+        },
+    };
+    let max_results = query
+        .get("maxResults")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(50)
+        .max(1);
+    let total = guard.issues.len();
+    let end = (offset + max_results).min(total);
+    let page = if offset >= total {
+        Vec::new()
+    } else {
+        guard.issues[offset..end].to_vec()
+    };
+    let is_last = end >= total;
+    let mut body = json!({"issues": page, "isLast": is_last});
+    if !is_last {
+        body["nextPageToken"] = json!(format!("page:{end}"));
+    }
+    Json(body).into_response()
+}
+
+async fn mock_search_legacy(
+    State(state): State<SharedMock>,
+    AxumPath(version): AxumPath<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if version != "2" && version != "3" {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let path = format!("/rest/api/{version}/search");
+    let delay;
+    {
+        let mut guard = state.lock().unwrap();
+        guard.search_requests += 1;
+        if version == "2" {
+            guard.search_dc_requests += 1;
+        } else {
+            guard.search_legacy_requests += 1;
+        }
+        guard.search_paths.push(path.clone());
+        guard.search_queries.push((path, query.clone()));
+        record_auth(&headers, &mut guard);
         if let Some(status) = guard.force_status {
             return StatusCode::from_u16(status).unwrap().into_response();
         }
         if let Err(status) = check_auth(&guard, &headers) {
+            return status.into_response();
+        }
+        if let Err(status) = validate_search_query(&query) {
             return status.into_response();
         }
         delay = guard.delay_ms;
@@ -249,11 +395,15 @@ async fn mock_search(
         .get("startAt")
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(0);
-    let max_results = query
+    let requested_max = query
         .get("maxResults")
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(50)
         .max(1);
+    let max_results = match guard.legacy_page_cap {
+        Some(cap) => requested_max.min(cap.max(1)),
+        None => requested_max,
+    };
     let total = guard.issues.len();
     let end = (start_at + max_results).min(total);
     let page = if start_at >= total {
@@ -261,29 +411,30 @@ async fn mock_search(
     } else {
         guard.issues[start_at..end].to_vec()
     };
-    Json(json!({
-        "startAt": start_at,
-        "maxResults": max_results,
-        "total": total,
-        "issues": page,
-    }))
-    .into_response()
+    let mut body = json!({"issues": page});
+    if !guard.legacy_omit_total {
+        body["startAt"] = json!(start_at);
+        body["maxResults"] = json!(max_results);
+        body["total"] = json!(total);
+    }
+    Json(body).into_response()
 }
 
 async fn mock_comments(
     State(state): State<SharedMock>,
-    AxumPath(key): AxumPath<String>,
+    AxumPath((version, key)): AxumPath<(String, String)>,
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
+    if version != "2" && version != "3" {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let path = format!("/rest/api/{version}/issue/{key}/comment");
     let mut guard = state.lock().unwrap();
     guard.comment_requests += 1;
-    if let Some(header) = headers
-        .get(AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-    {
-        guard.auth_headers.push(header.to_string());
-    }
+    guard.comment_paths.push(path.clone());
+    guard.comment_queries.push((path, query.clone()));
+    record_auth(&headers, &mut guard);
     if let Some(status) = guard.force_status {
         return StatusCode::from_u16(status).unwrap().into_response();
     }
@@ -323,12 +474,7 @@ async fn mock_attachment(
 ) -> Response {
     let mut guard = state.lock().unwrap();
     guard.attachment_requests += 1;
-    if let Some(header) = headers
-        .get(AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-    {
-        guard.auth_headers.push(header.to_string());
-    }
+    record_auth(&headers, &mut guard);
     if let Some(status) = guard.force_status {
         return StatusCode::from_u16(status).unwrap().into_response();
     }
@@ -336,6 +482,12 @@ async fn mock_attachment(
         return status.into_response();
     }
     let key = format!("{id}/{filename}");
+    if let Some(status) = guard.attachment_status.get(&key).copied() {
+        return StatusCode::from_u16(status).unwrap().into_response();
+    }
+    if let Some(target) = guard.attachment_redirects.get(&key).cloned() {
+        return axum::response::Redirect::temporary(&target).into_response();
+    }
     match guard.attachments.get(&key).cloned() {
         Some((mime, bytes)) => ([(CONTENT_TYPE, mime)], bytes).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
@@ -344,10 +496,12 @@ async fn mock_attachment(
 
 fn mock_router(state: SharedMock) -> Router {
     Router::new()
-        .route("/rest/api/3/search", get(mock_search))
-        .route("/rest/api/2/search", get(mock_search))
-        .route("/rest/api/3/issue/{key}/comment", get(mock_comments))
-        .route("/rest/api/2/issue/{key}/comment", get(mock_comments))
+        .route("/rest/api/{version}/search/jql", get(mock_search_jql))
+        .route("/rest/api/{version}/search", get(mock_search_legacy))
+        .route(
+            "/rest/api/{version}/issue/{key}/comment",
+            get(mock_comments),
+        )
         .route("/secure/attachment/{id}/{filename}", get(mock_attachment))
         .with_state(state)
 }
@@ -373,7 +527,7 @@ fn issue_fixture(
             "status": {"name": status, "statusCategory": {"key": "new", "name": "To Do"}},
             "assignee": {"displayName": "Alice", "accountId": "alice"},
             "priority": {"name": "High"},
-            "sprint": {"name": "Sprint 1"},
+            "customfield_10020": [{"id": 1, "name": "Sprint 1", "state": "active"}],
             "issuetype": {"name": "Bug"},
             "reporter": {"displayName": "Bob", "accountId": "bob"},
             "created": "2026-01-01T00:00:00.000+0000",
@@ -407,6 +561,7 @@ fn settings_for(
         api_token_env: "JIRA_API_TOKEN".into(),
         personal_access_token_env: "JIRA_PAT".into(),
         jql: "project = PROJ ORDER BY updated ASC".into(),
+        sprint_field: Some("customfield_10020".into()),
         poll_interval_s: 60,
         request_timeout_s: timeout_s,
         page_size,
@@ -478,18 +633,12 @@ async fn setup_fixture(
         .expect("bind mock Jira");
     let address = listener.local_addr().unwrap();
     let base_url = format!("http://{address}");
-    let state = Arc::new(Mutex::new(MockState {
+    let state = Arc::new(Mutex::new(MockState::new(
         expected_auth,
         issues,
         comments,
         attachments,
-        search_requests: 0,
-        comment_requests: 0,
-        attachment_requests: 0,
-        auth_headers: Vec::new(),
-        force_status: None,
-        delay_ms: 0,
-    }));
+    )));
     let app = mock_router(state.clone());
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -658,25 +807,16 @@ async fn poll_fixture_ingests_issue_comments_properties_and_attachment() {
         })],
     );
     let mut comments = HashMap::new();
-    let mut comment_one = comment_fixture(
-        "1001",
-        "Alice",
-        "Looks good",
-        "2026-01-01T00:01:00.000+0000",
-        "2026-01-01T00:01:00.000+0000",
-    );
-    comment_one["attachments"] = json!([{
-        "id": "catt1",
-        "filename": "note.txt",
-        "mimeType": "text/plain",
-        "size": 12,
-        "content": format!("{placeholder_base}/secure/attachment/catt1/note.txt"),
-        "created": "2026-01-01T00:01:30.000+0000",
-    }]);
     comments.insert(
         "PROJ-1".into(),
         vec![
-            comment_one,
+            comment_fixture(
+                "1001",
+                "Alice",
+                "Looks good",
+                "2026-01-01T00:01:00.000+0000",
+                "2026-01-01T00:01:00.000+0000",
+            ),
             comment_fixture(
                 "1002",
                 "Bob",
@@ -691,10 +831,6 @@ async fn poll_fixture_ingests_issue_comments_properties_and_attachment() {
         "att1/log.txt".into(),
         ("text/plain".into(), b"hello log\n".to_vec()),
     );
-    attachments.insert(
-        "catt1/note.txt".into(),
-        ("text/plain".into(), b"comment file".to_vec()),
-    );
     let setup = setup_fixture("poll", expected_auth, vec![issue], comments, attachments).await;
     // The mock base URL is only known after binding; patch fixture URLs.
     {
@@ -704,8 +840,6 @@ async fn poll_fixture_ingests_issue_comments_properties_and_attachment() {
         issue["self"] = json!(format!("{base}/rest/api/3/issue/PROJ-1"));
         issue["fields"]["attachment"][0]["content"] =
             json!(format!("{base}/secure/attachment/att1/log.txt"));
-        state.comments.get_mut("PROJ-1").unwrap()[0]["attachments"][0]["content"] =
-            json!(format!("{base}/secure/attachment/catt1/note.txt"));
     }
     create_project(&setup.pool, "project_alpha", "Alpha").await;
 
@@ -724,9 +858,10 @@ async fn poll_fixture_ingests_issue_comments_properties_and_attachment() {
     assert_eq!(stats.issues_seen, 1);
     assert_eq!(stats.issues_processed, 1);
     assert_eq!(stats.issues_skipped, 0);
-    assert_eq!(stats.events_generated, 6);
-    assert_eq!(stats.events_inserted, 6);
-    assert_eq!(stats.messages_projected, 6);
+    assert_eq!(stats.events_generated, 5);
+    assert_eq!(stats.events_inserted, 5);
+    assert_eq!(stats.messages_projected, 5);
+    assert_eq!(stats.attachments_skipped, 0);
 
     let sqlite_pool = sqlite(&setup.pool);
     let chat_row = sqlx::query(
@@ -752,7 +887,7 @@ async fn poll_fixture_ingests_issue_comments_properties_and_attachment() {
     .fetch_all(sqlite_pool)
     .await
     .unwrap();
-    assert_eq!(message_rows.len(), 6);
+    assert_eq!(message_rows.len(), 5);
     let msg_types: Vec<String> = message_rows.iter().map(|row| row.get("msg_type")).collect();
     assert!(msg_types.contains(&"comment".to_string()));
     assert!(msg_types.contains(&"system".to_string()));
@@ -875,21 +1010,11 @@ async fn poll_fixture_ingests_issue_comments_properties_and_attachment() {
         Some("log.txt")
     );
     assert_eq!(attachment_row.get::<String, _>("role"), "file");
-    let comment_attachment =
-        sqlx::query("SELECT event_id, filename, role FROM attachments WHERE filename = 'note.txt'")
-            .fetch_one(sqlite_pool)
-            .await
-            .unwrap();
-    assert_eq!(
-        comment_attachment.get::<String, _>("event_id"),
-        "jira:jira_main:PROJ-1:comment:1001:attachment:catt1"
-    );
-    assert_eq!(comment_attachment.get::<String, _>("role"), "file");
     let media_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM core_media_map")
         .fetch_one(sqlite_pool)
         .await
         .unwrap();
-    assert_eq!(media_count, 2);
+    assert_eq!(media_count, 1);
 
     // Project binding and fast-path project_id.
     let project_chat_count: i64 = sqlx::query_scalar(
@@ -905,6 +1030,7 @@ async fn poll_fixture_ingests_issue_comments_properties_and_attachment() {
     let rows = poll_and_get_issue(&setup.pool, &setup.registry, "PROJ-1").await;
     let rows = rows.as_array().expect("array rows");
     assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["source_id"], "jira_main");
     assert_eq!(rows[0]["issue_key"], "PROJ-1");
     assert_eq!(rows[0]["status"], "Open");
     assert_eq!(rows[0]["assignee"], "Alice");
@@ -1023,6 +1149,42 @@ async fn pagination_incremental_idempotent_repoll_and_comment_edit() {
         search_requests_after_first >= 2,
         "pagination must fetch two pages"
     );
+    {
+        let state = setup.state.lock().unwrap();
+        assert_eq!(state.search_jql_requests, 2);
+        assert_eq!(state.search_legacy_requests, 0);
+        assert_eq!(state.search_dc_requests, 0);
+        assert!(
+            state
+                .search_paths
+                .iter()
+                .all(|path| path == "/rest/api/3/search/jql"),
+            "{:?}",
+            state.search_paths
+        );
+        for (_, query) in &state.search_queries {
+            assert_eq!(
+                query.get("jql").map(String::as_str),
+                Some("project = PROJ ORDER BY updated ASC")
+            );
+            let fields = query.get("fields").cloned().unwrap_or_default();
+            assert!(fields.contains("summary"));
+            assert!(fields.contains("customfield_10020"), "{fields}");
+        }
+        assert_eq!(
+            state.search_queries[1]
+                .1
+                .get("nextPageToken")
+                .map(String::as_str),
+            Some("page:2")
+        );
+        assert!(
+            state
+                .comment_paths
+                .iter()
+                .all(|path| path.contains("/rest/api/3/"))
+        );
+    }
     let chats_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM chats WHERE chat_type = 'issue'")
             .fetch_one(sqlite_pool)
@@ -1125,14 +1287,14 @@ async fn pagination_incremental_idempotent_repoll_and_comment_edit() {
         Some(1_767_226_140_000)
     );
     let edit_event_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM events WHERE event_id = 'jira:jira_main:PROJ-1:comment:1002:edit:1767226140000'",
+        "SELECT COUNT(*) FROM events WHERE event_id LIKE 'jira:jira_main:PROJ-1:comment:1002:edit:1767226140000:%'",
     )
     .fetch_one(sqlite_pool)
     .await
     .unwrap();
     assert_eq!(edit_event_count, 1);
     let status_row = sqlx::query(
-        "SELECT msg_type, text_body FROM messages WHERE event_id = 'jira:jira_main:PROJ-1:status:1767226200000'",
+        "SELECT msg_type, text_body FROM messages WHERE event_id LIKE 'jira:jira_main:PROJ-1:status:1767226200000:%'",
     )
     .fetch_one(sqlite_pool)
     .await
@@ -1209,14 +1371,39 @@ async fn cloud_and_server_dc_auth_headers_and_missing_env() {
     let cloud_auth =
         JiraAuth::resolve(&cloud_settings, &cloud_lookup(cloud_email, &cloud_token)).unwrap();
     let cloud_driver = build_driver(&cloud_setup, cloud_settings, cloud_auth);
-    cloud_driver.poll_once().await.expect("cloud poll");
-    let headers = cloud_setup.state.lock().unwrap().auth_headers.clone();
-    assert!(!headers.is_empty());
-    assert!(headers.iter().all(|header| header
-        == &format!(
-            "Basic {}",
-            base64_encode(format!("{cloud_email}:{cloud_token}").as_bytes())
-        )));
+    cloud_setup.state.lock().unwrap().cloud_jql_status = Some(410);
+    cloud_driver
+        .poll_once()
+        .await
+        .expect("cloud poll with legacy fallback");
+    {
+        let state = cloud_setup.state.lock().unwrap();
+        assert_eq!(state.search_jql_requests, 1);
+        assert!(state.search_legacy_requests >= 1);
+        assert!(
+            state
+                .search_paths
+                .contains(&"/rest/api/3/search/jql".to_string())
+        );
+        assert!(
+            state
+                .search_paths
+                .contains(&"/rest/api/3/search".to_string())
+        );
+        assert!(
+            state
+                .comment_paths
+                .iter()
+                .all(|path| path.contains("/rest/api/3/"))
+        );
+        let headers = state.auth_headers.clone();
+        assert!(!headers.is_empty());
+        assert!(headers.iter().all(|header| header
+            == &format!(
+                "Basic {}",
+                base64_encode(format!("{cloud_email}:{cloud_token}").as_bytes())
+            )));
+    }
     cloud_setup.finish().await;
 
     let pat = format!("pat-secret-{}", new_ulid().to_lowercase());
@@ -1250,13 +1437,30 @@ async fn cloud_and_server_dc_auth_headers_and_missing_env() {
     .unwrap();
     let server_driver = build_driver(&server_setup, server_settings.clone(), server_auth);
     server_driver.poll_once().await.expect("server poll");
-    let headers = server_setup.state.lock().unwrap().auth_headers.clone();
-    assert!(!headers.is_empty());
-    assert!(
-        headers
-            .iter()
-            .all(|header| header == &format!("Bearer {pat}"))
-    );
+    {
+        let state = server_setup.state.lock().unwrap();
+        assert!(state.search_dc_requests >= 1);
+        assert_eq!(state.search_jql_requests, 0);
+        assert!(
+            state
+                .search_paths
+                .iter()
+                .all(|path| path == "/rest/api/2/search")
+        );
+        assert!(
+            state
+                .comment_paths
+                .iter()
+                .all(|path| path.contains("/rest/api/2/"))
+        );
+        let headers = state.auth_headers.clone();
+        assert!(!headers.is_empty());
+        assert!(
+            headers
+                .iter()
+                .all(|header| header == &format!("Bearer {pat}"))
+        );
+    }
 
     // Missing env: explicit error naming the env variable, no secret leak.
     let missing = JiraAuth::resolve(&server_settings, &|_| None).unwrap_err();
@@ -1613,6 +1817,50 @@ async fn mcp_unified_project_feed_get_issue_and_plugin_lifecycle() {
     assert_eq!(rows[0]["comment_id"], "3001");
     assert_eq!(rows[0]["comment_body"], "Jira comment");
 
+    // Optional source_id filter disambiguates identical issue keys.
+    sqlx::query(
+        "INSERT INTO jira_connector_issues (source_id, issue_key, status, updated_ts, updated_at) VALUES ('jira_other', 'PROJ-30', 'Other', 1, '2026-01-01T00:00:00Z')",
+    )
+    .execute(sqlite(&setup.pool))
+    .await
+    .unwrap();
+    let call_get_issue = |id: i64, arguments: Value| {
+        let app = app.clone();
+        let session = session.clone();
+        async move {
+            let (_, response, _) = post_rpc(
+                &app,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": {"name": "get_issue", "arguments": arguments}
+                }),
+                Some(&session),
+            )
+            .await;
+            assert_eq!(response["result"]["isError"], false, "{response}");
+            let text = response["result"]["content"][0]["text"].as_str().unwrap();
+            serde_json::from_str::<Value>(text).unwrap()
+        }
+    };
+    let main_rows = call_get_issue(
+        41,
+        json!({"issue_key": "PROJ-30", "source_id": "jira_main", "limit": 10}),
+    )
+    .await;
+    assert_eq!(main_rows.as_array().unwrap().len(), 1);
+    assert_eq!(main_rows[0]["source_id"], "jira_main");
+    let other_rows = call_get_issue(
+        42,
+        json!({"issue_key": "PROJ-30", "source_id": "jira_other", "limit": 10}),
+    )
+    .await;
+    assert_eq!(other_rows.as_array().unwrap().len(), 1);
+    assert_eq!(other_rows[0]["status"], "Other");
+    let all_rows = call_get_issue(43, json!({"issue_key": "PROJ-30", "limit": 10})).await;
+    assert_eq!(all_rows.as_array().unwrap().len(), 2);
+
     // Disable removes the tool but preserves plugin tables.
     setup.loader.disable("jira_connector").await.unwrap();
     let (_, list, _) = post_rpc(
@@ -1685,6 +1933,29 @@ async fn mcp_unified_project_feed_get_issue_and_plugin_lifecycle() {
         "core tables are untouched by plugin uninstall"
     );
 
+    // Reinstall works cleanly after uninstall.
+    setup
+        .loader
+        .install(&setup.descriptor, &AppConfig::default())
+        .await
+        .expect("reinstall jira_connector");
+    let (_, list, _) = post_rpc(
+        &app,
+        &json!({"jsonrpc": "2.0", "id": 9, "method": "tools/list", "params": {}}),
+        Some(&session),
+    )
+    .await;
+    assert!(list_names(&list).contains(&"get_issue".to_string()));
+    let table_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('jira_connector_issues','jira_connector_comments')",
+    )
+    .fetch_one(sqlite(&setup.pool))
+    .await
+    .unwrap();
+    assert_eq!(table_count, 2);
+    let reinstalled_rows = call_get_issue(44, json!({"issue_key": "PROJ-30", "limit": 10})).await;
+    assert!(reinstalled_rows.as_array().unwrap().is_empty());
+
     setup.finish().await;
 }
 
@@ -1697,6 +1968,7 @@ fn plugin_config_validates_and_stores_only_env_names() {
     assert_eq!(settings.api_token_env, "JIRA_API_TOKEN");
     assert_eq!(settings.personal_access_token_env, "JIRA_PAT");
     assert_eq!(settings.page_size, 50);
+    assert_eq!(settings.sprint_field.as_deref(), Some("customfield_10020"));
     assert_eq!(
         settings.project_bindings.get("PROJ").map(String::as_str),
         Some("project_alpha")
@@ -1705,6 +1977,7 @@ fn plugin_config_validates_and_stores_only_env_names() {
     assert!(raw.contains("email_env: JIRA_EMAIL"));
     assert!(raw.contains("api_token_env: JIRA_API_TOKEN"));
     assert!(raw.contains("personal_access_token_env: JIRA_PAT"));
+    assert!(raw.contains("sprint_field: customfield_10020"));
     assert!(!raw.contains("api_token:"));
     assert!(!raw.contains("password:"));
 }
@@ -1747,6 +2020,40 @@ async fn drive_trait_lifecycle_start_status_stop() {
         err,
         se_memory_core::backfill::DriverError::UnsupportedMode { .. }
     ));
+
+    // run_polling marks running and stop() interrupts the loop.
+    let driver = Arc::new(driver);
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    ConnectorDriver::start(driver.as_ref()).await.unwrap();
+    let task = tokio::spawn(driver.clone().run_polling(shutdown_rx));
+    for _ in 0..50 {
+        if ConnectorDriver::status(driver.as_ref())
+            .await
+            .unwrap()
+            .running
+            && setup.state.lock().unwrap().search_requests > 0
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        ConnectorDriver::status(driver.as_ref())
+            .await
+            .unwrap()
+            .running
+    );
+    ConnectorDriver::stop(driver.as_ref()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("run_polling stops on stop()")
+        .unwrap();
+    assert!(
+        !ConnectorDriver::status(driver.as_ref())
+            .await
+            .unwrap()
+            .running
+    );
     setup.finish().await;
 }
 
@@ -1764,6 +2071,538 @@ impl se_memory_core::backfill::BackfillBatchSink for NoopSink {
     }
 
     async fn progress(&self, _message: &str) {}
+}
+
+#[tokio::test]
+async fn description_clear_tombstone_and_same_timestamp_edit_ids() {
+    let email = "edges@example.com";
+    let token = format!("edges-secret-{}", new_ulid().to_lowercase());
+    let expected_auth = format!(
+        "Basic {}",
+        base64_encode(format!("{email}:{token}").as_bytes())
+    );
+    let issue = issue_fixture(
+        "http://127.0.0.1:0",
+        "PROJ-60",
+        "Edges",
+        "First description",
+        "Open",
+        "2026-01-01T00:05:00.000+0000",
+        vec![],
+    );
+    let mut comments = HashMap::new();
+    comments.insert(
+        "PROJ-60".into(),
+        vec![comment_fixture(
+            "6001",
+            "Alice",
+            "Body one",
+            "2026-01-01T00:01:00.000+0000",
+            "2026-01-01T00:01:00.000+0000",
+        )],
+    );
+    let setup = setup_fixture(
+        "edges",
+        expected_auth,
+        vec![issue],
+        comments,
+        HashMap::new(),
+    )
+    .await;
+    let settings = settings_for(&setup.base_url, JiraInstanceType::Cloud, 50, &[], 5);
+    let auth = JiraAuth::resolve(&settings, &cloud_lookup(email, &token)).unwrap();
+    let driver = build_driver(&setup, settings, auth);
+    driver.poll_once().await.expect("initial poll");
+    let sqlite_pool = sqlite(&setup.pool);
+
+    // Clear description and edit the comment without bumping comment.updated.
+    {
+        let mut state = setup.state.lock().unwrap();
+        let issue = &mut state.issues[0];
+        issue["fields"]["description"] = json!("");
+        issue["fields"]["updated"] = json!("2026-01-01T00:10:00.000+0000");
+        let comment = &mut state.comments.get_mut("PROJ-60").unwrap()[0];
+        comment["body"] = json!("Body two");
+    }
+    let changed = driver.poll_once().await.expect("clear+edit poll");
+    assert_eq!(changed.issues_processed, 1);
+    assert_eq!(changed.events_generated, 2);
+    let desc_text: Option<String> = sqlx::query_scalar(
+        "SELECT text_body FROM messages WHERE event_id = 'jira:jira_main:PROJ-60:desc'",
+    )
+    .fetch_one(sqlite_pool)
+    .await
+    .unwrap();
+    assert_eq!(desc_text.as_deref(), Some(""));
+    let comment_text: Option<String> = sqlx::query_scalar(
+        "SELECT text_body FROM messages WHERE event_id = 'jira:jira_main:PROJ-60:comment:6001'",
+    )
+    .fetch_one(sqlite_pool)
+    .await
+    .unwrap();
+    assert_eq!(comment_text.as_deref(), Some("Body two"));
+
+    // New description after clear becomes an m.replace (base event exists),
+    // and another same-ms comment edit gets a distinct hash-based edit id.
+    {
+        let mut state = setup.state.lock().unwrap();
+        let issue = &mut state.issues[0];
+        issue["fields"]["description"] = json!("Second description");
+        issue["fields"]["updated"] = json!("2026-01-01T00:12:00.000+0000");
+        let comment = &mut state.comments.get_mut("PROJ-60").unwrap()[0];
+        comment["body"] = json!("Body three");
+    }
+    let second = driver.poll_once().await.expect("new desc+edit poll");
+    assert_eq!(second.events_generated, 2);
+    let desc_text: Option<String> = sqlx::query_scalar(
+        "SELECT text_body FROM messages WHERE event_id = 'jira:jira_main:PROJ-60:desc'",
+    )
+    .fetch_one(sqlite_pool)
+    .await
+    .unwrap();
+    assert_eq!(desc_text.as_deref(), Some("Second description"));
+    let comment_text: Option<String> = sqlx::query_scalar(
+        "SELECT text_body FROM messages WHERE event_id = 'jira:jira_main:PROJ-60:comment:6001'",
+    )
+    .fetch_one(sqlite_pool)
+    .await
+    .unwrap();
+    assert_eq!(comment_text.as_deref(), Some("Body three"));
+    let edit_events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM events WHERE event_id LIKE 'jira:jira_main:PROJ-60:comment:6001:edit:1767225660000:%'",
+    )
+    .fetch_one(sqlite_pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        edit_events, 2,
+        "same updated ms edits must have distinct ids"
+    );
+    let message_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+        .fetch_one(sqlite_pool)
+        .await
+        .unwrap();
+    assert_eq!(message_count, 3);
+    setup.finish().await;
+}
+
+#[tokio::test]
+async fn attachment_errors_do_not_block_issue_cursor_or_other_attachments() {
+    let _ = logs();
+    let email = "attach-errors@example.com";
+    let token = format!("attach-errors-secret-{}", new_ulid().to_lowercase());
+    let expected_auth = format!(
+        "Basic {}",
+        base64_encode(format!("{email}:{token}").as_bytes())
+    );
+    let placeholder = "http://127.0.0.1:0";
+    let attachments_fixture = vec![
+        json!({"id":"missing","filename":"missing.txt","mimeType":"text/plain","content": format!("{placeholder}/secure/attachment/missing/missing.txt")}),
+        json!({"id":"forbidden","filename":"forbidden.txt","mimeType":"text/plain","content": format!("{placeholder}/secure/attachment/forbidden/forbidden.txt")}),
+        json!({"id":"big","filename":"big.bin","mimeType":"application/octet-stream","content": format!("{placeholder}/secure/attachment/big/big.bin")}),
+        json!({"id":"good","filename":"good.txt","mimeType":"text/plain","content": format!("{placeholder}/secure/attachment/good/good.txt")}),
+    ];
+    let issue = issue_fixture(
+        placeholder,
+        "PROJ-40",
+        "Attachment errors",
+        "Desc",
+        "Open",
+        "2026-01-01T00:05:00.000+0000",
+        attachments_fixture,
+    );
+    let mut attachments = HashMap::new();
+    attachments.insert(
+        "big/big.bin".into(),
+        ("application/octet-stream".into(), vec![b'x'; 32]),
+    );
+    attachments.insert(
+        "good/good.txt".into(),
+        ("text/plain".into(), b"small".to_vec()),
+    );
+    let setup = setup_fixture(
+        "attach-errors",
+        expected_auth,
+        vec![issue],
+        HashMap::new(),
+        attachments,
+    )
+    .await;
+    {
+        let mut state = setup.state.lock().unwrap();
+        let base = setup.base_url.clone();
+        for (index, name) in [
+            "missing/missing.txt",
+            "forbidden/forbidden.txt",
+            "big/big.bin",
+            "good/good.txt",
+        ]
+        .iter()
+        .enumerate()
+        {
+            state.issues[0]["fields"]["attachment"][index]["content"] =
+                json!(format!("{base}/secure/attachment/{name}"));
+        }
+        state
+            .attachment_status
+            .insert("missing/missing.txt".into(), 404);
+        state
+            .attachment_status
+            .insert("forbidden/forbidden.txt".into(), 403);
+    }
+    let mut settings = settings_for(&setup.base_url, JiraInstanceType::Cloud, 50, &[], 5);
+    settings.max_attachment_bytes = 16;
+    let auth = JiraAuth::resolve(&settings, &cloud_lookup(email, &token)).unwrap();
+    let driver = build_driver(&setup, settings, auth);
+    let stats = driver
+        .poll_once()
+        .await
+        .expect("poll survives attachment errors");
+    assert_eq!(stats.issues_processed, 1);
+    assert_eq!(stats.attachments_skipped, 3);
+    assert_eq!(stats.events_generated, 3); // description + status + good attachment
+    let sqlite_pool = sqlite(&setup.pool);
+    let cursor: Option<String> =
+        sqlx::query_scalar("SELECT backfill_cursor FROM chats WHERE external_id = 'PROJ-40'")
+            .fetch_one(sqlite_pool)
+            .await
+            .unwrap();
+    assert_eq!(cursor.as_deref(), Some("1767225900000"));
+    let filename: Option<String> = sqlx::query_scalar("SELECT filename FROM attachments")
+        .fetch_one(sqlite_pool)
+        .await
+        .unwrap();
+    assert_eq!(filename.as_deref(), Some("good.txt"));
+    let attachment_requests = setup.state.lock().unwrap().attachment_requests;
+    let again = driver.poll_once().await.expect("repeat poll");
+    assert_eq!(again.issues_processed, 0);
+    assert_eq!(again.issues_skipped, 1);
+    assert_eq!(
+        setup.state.lock().unwrap().attachment_requests,
+        attachment_requests
+    );
+    let captured = logs();
+    assert!(captured.contains("Jira attachment skipped"));
+    assert!(
+        !captured.contains(&token),
+        "token leaked in attachment warnings"
+    );
+    setup.finish().await;
+}
+
+#[tokio::test]
+async fn cross_origin_attachment_gets_no_authorization() {
+    let _ = logs();
+    let email = "origin@example.com";
+    let token = format!("origin-secret-{}", new_ulid().to_lowercase());
+    let expected_auth = format!(
+        "Basic {}",
+        base64_encode(format!("{email}:{token}").as_bytes())
+    );
+    let placeholder = "http://127.0.0.1:0";
+    let issue = issue_fixture(
+        placeholder,
+        "PROJ-45",
+        "Cross origin",
+        "Desc",
+        "Open",
+        "2026-01-01T00:05:00.000+0000",
+        vec![
+            json!({"id":"att1","filename":"log.txt","mimeType":"text/plain","content": format!("{placeholder}/secure/attachment/att1/log.txt")}),
+            json!({"id":"redir","filename":"redir.txt","mimeType":"text/plain","content": format!("{placeholder}/secure/attachment/redir/log.txt")}),
+        ],
+    );
+    let setup = setup_fixture(
+        "origin",
+        expected_auth,
+        vec![issue],
+        HashMap::new(),
+        HashMap::new(),
+    )
+    .await;
+    let evil_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind evil mock");
+    let evil_addr = evil_listener.local_addr().unwrap();
+    let evil_base = format!("http://{evil_addr}");
+    let mut evil_attachments = HashMap::new();
+    evil_attachments.insert(
+        "att1/log.txt".into(),
+        ("text/plain".into(), b"hello log\n".to_vec()),
+    );
+    evil_attachments.insert(
+        "redir/log.txt".into(),
+        ("text/plain".into(), b"redirected".to_vec()),
+    );
+    let evil_state = Arc::new(Mutex::new(MockState::new(
+        "unused".into(),
+        vec![],
+        HashMap::new(),
+        evil_attachments,
+    )));
+    evil_state.lock().unwrap().require_auth = false;
+    let evil_app = mock_router(evil_state.clone());
+    let evil_server = tokio::spawn(async move {
+        let _ = axum::serve(evil_listener, evil_app).await;
+    });
+    {
+        let mut state = setup.state.lock().unwrap();
+        let base_authority = setup.base_url.strip_prefix("http://").unwrap();
+        let evil_authority = evil_base.strip_prefix("http://").unwrap();
+        // Host-prefix confusion URL: starts with the base URL string but the
+        // actual URL host is the evil server.
+        state.issues[0]["fields"]["attachment"][0]["content"] = json!(format!(
+            "http://{base_authority}@{evil_authority}/secure/attachment/att1/log.txt"
+        ));
+        let evil_target = format!("{evil_base}/secure/attachment/redir/log.txt");
+        state
+            .attachment_redirects
+            .insert("redir/log.txt".into(), evil_target);
+    }
+    let settings = settings_for(&setup.base_url, JiraInstanceType::Cloud, 50, &[], 5);
+    let auth = JiraAuth::resolve(&settings, &cloud_lookup(email, &token)).unwrap();
+    let driver = build_driver(&setup, settings, auth);
+    let stats = driver.poll_once().await.expect("cross-origin poll");
+    assert_eq!(stats.issues_processed, 1);
+    assert_eq!(stats.attachments_skipped, 1); // 307 redirect is not followed
+    assert_eq!(evil_state.lock().unwrap().attachment_requests, 1);
+    assert!(
+        evil_state.lock().unwrap().auth_headers.is_empty(),
+        "Authorization leaked to cross-origin attachment host"
+    );
+    let base_saw_auth = !setup.state.lock().unwrap().auth_headers.is_empty();
+    assert!(base_saw_auth);
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attachments")
+        .fetch_one(sqlite(&setup.pool))
+        .await
+        .unwrap();
+    assert_eq!(stored, 1);
+    evil_server.abort();
+    setup.finish().await;
+}
+
+#[tokio::test]
+async fn comment_pagination_fetches_all_pages() {
+    let email = "comments@example.com";
+    let token = format!("comments-secret-{}", new_ulid().to_lowercase());
+    let expected_auth = format!(
+        "Basic {}",
+        base64_encode(format!("{email}:{token}").as_bytes())
+    );
+    let issue = issue_fixture(
+        "http://127.0.0.1:0",
+        "PROJ-50",
+        "Many comments",
+        "Desc",
+        "Open",
+        "2026-01-01T00:05:00.000+0000",
+        vec![],
+    );
+    let mut comments = HashMap::new();
+    comments.insert(
+        "PROJ-50".into(),
+        (1..=5)
+            .map(|index| {
+                comment_fixture(
+                    &format!("500{index}"),
+                    "Alice",
+                    &format!("Comment {index}"),
+                    &format!("2026-01-01T00:0{index}:00.000+0000"),
+                    &format!("2026-01-01T00:0{index}:00.000+0000"),
+                )
+            })
+            .collect(),
+    );
+    let setup = setup_fixture(
+        "comments",
+        expected_auth,
+        vec![issue],
+        comments,
+        HashMap::new(),
+    )
+    .await;
+    let settings = settings_for(&setup.base_url, JiraInstanceType::Cloud, 2, &[], 5);
+    let auth = JiraAuth::resolve(&settings, &cloud_lookup(email, &token)).unwrap();
+    let driver = build_driver(&setup, settings, auth);
+    let stats = driver.poll_once().await.expect("comments pagination poll");
+    assert_eq!(stats.issues_processed, 1);
+    {
+        let state = setup.state.lock().unwrap();
+        assert_eq!(state.comment_requests, 3);
+        let starts: Vec<String> = state
+            .comment_queries
+            .iter()
+            .filter_map(|(_, query)| query.get("startAt").cloned())
+            .collect();
+        assert_eq!(starts, vec!["0", "2", "4"]);
+        assert!(
+            state
+                .comment_paths
+                .iter()
+                .all(|path| path == "/rest/api/3/issue/PROJ-50/comment")
+        );
+    }
+    let messages: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE msg_type = 'comment'")
+            .fetch_one(sqlite(&setup.pool))
+            .await
+            .unwrap();
+    assert_eq!(messages, 6); // description + 5 comments
+    setup.finish().await;
+}
+
+#[tokio::test]
+async fn server_dc_legacy_pagination_without_total_and_custom_sprint_field() {
+    let pat = format!("dc-secret-{}", new_ulid().to_lowercase());
+    let placeholder = "http://127.0.0.1:0";
+    let mut issues = vec![
+        issue_fixture(
+            placeholder,
+            "PROJ-71",
+            "One",
+            "Desc 1",
+            "Open",
+            "2026-01-01T00:05:00.000+0000",
+            vec![],
+        ),
+        issue_fixture(
+            placeholder,
+            "PROJ-72",
+            "Two",
+            "Desc 2",
+            "Open",
+            "2026-01-01T00:06:00.000+0000",
+            vec![],
+        ),
+        issue_fixture(
+            placeholder,
+            "PROJ-73",
+            "Three",
+            "Desc 3",
+            "Open",
+            "2026-01-01T00:07:00.000+0000",
+            vec![],
+        ),
+    ];
+    issues[0]["fields"]["customfield_10020"] =
+        json!(["Sprint 1", {"name": "Sprint 2", "state": "future"}]);
+    let setup = setup_fixture(
+        "dc-pagination",
+        format!("Bearer {pat}"),
+        issues,
+        HashMap::new(),
+        HashMap::new(),
+    )
+    .await;
+    {
+        let mut state = setup.state.lock().unwrap();
+        state.legacy_omit_total = true;
+        state.legacy_page_cap = Some(1);
+    }
+    let settings = settings_for(&setup.base_url, JiraInstanceType::ServerDc, 50, &[], 5);
+    let auth =
+        JiraAuth::resolve(&settings, &|name| (name == "JIRA_PAT").then(|| pat.clone())).unwrap();
+    let driver = build_driver(&setup, settings, auth);
+    let stats = driver.poll_once().await.expect("DC pagination poll");
+    assert_eq!(stats.issues_seen, 3);
+    assert_eq!(stats.issues_processed, 3);
+    {
+        let state = setup.state.lock().unwrap();
+        assert!(
+            state.search_dc_requests >= 4,
+            "{}",
+            state.search_dc_requests
+        );
+        assert!(
+            state
+                .search_paths
+                .iter()
+                .all(|path| path == "/rest/api/2/search")
+        );
+        assert!(state.search_queries.iter().all(|(_, query)| {
+            query
+                .get("fields")
+                .is_some_and(|fields| fields.contains("customfield_10020"))
+        }));
+    }
+    let sprint: Option<String> =
+        sqlx::query_scalar("SELECT sprint FROM jira_connector_issues WHERE issue_key = 'PROJ-71'")
+            .fetch_one(sqlite(&setup.pool))
+            .await
+            .unwrap();
+    assert_eq!(sprint.as_deref(), Some("Sprint 1, Sprint 2"));
+    setup.finish().await;
+}
+
+#[tokio::test]
+async fn project_binding_change_rebinds_processed_issue_without_updated_bump() {
+    let email = "bind@example.com";
+    let token = format!("bind-secret-{}", new_ulid().to_lowercase());
+    let expected_auth = format!(
+        "Basic {}",
+        base64_encode(format!("{email}:{token}").as_bytes())
+    );
+    let issue = issue_fixture(
+        "http://127.0.0.1:0",
+        "PROJ-80",
+        "Binding",
+        "Desc",
+        "Open",
+        "2026-01-01T00:05:00.000+0000",
+        vec![],
+    );
+    let setup = setup_fixture(
+        "rebind",
+        expected_auth,
+        vec![issue],
+        HashMap::new(),
+        HashMap::new(),
+    )
+    .await;
+    create_project(&setup.pool, "project_alpha", "Alpha").await;
+    create_project(&setup.pool, "project_beta", "Beta").await;
+    let settings_alpha = settings_for(
+        &setup.base_url,
+        JiraInstanceType::Cloud,
+        50,
+        &[("PROJ", "project_alpha")],
+        5,
+    );
+    let auth_alpha = JiraAuth::resolve(&settings_alpha, &cloud_lookup(email, &token)).unwrap();
+    let driver_alpha = build_driver(&setup, settings_alpha, auth_alpha);
+    let first = driver_alpha.poll_once().await.expect("alpha poll");
+    assert_eq!(first.issues_processed, 1);
+    let settings_beta = settings_for(
+        &setup.base_url,
+        JiraInstanceType::Cloud,
+        50,
+        &[("PROJ", "project_beta")],
+        5,
+    );
+    let auth_beta = JiraAuth::resolve(&settings_beta, &cloud_lookup(email, &token)).unwrap();
+    let driver_beta = build_driver(&setup, settings_beta, auth_beta);
+    let second = driver_beta.poll_once().await.expect("beta poll");
+    assert_eq!(second.issues_processed, 0);
+    assert_eq!(second.issues_skipped, 1);
+    let sqlite_pool = sqlite(&setup.pool);
+    let projects: Vec<String> =
+        sqlx::query_scalar("SELECT project_id FROM project_chats ORDER BY project_id")
+            .fetch_all(sqlite_pool)
+            .await
+            .unwrap();
+    assert_eq!(projects, vec!["project_beta"]);
+    let message_projects: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT project_id FROM messages ORDER BY event_id")
+            .fetch_all(sqlite_pool)
+            .await
+            .unwrap();
+    assert!(!message_projects.is_empty());
+    assert!(
+        message_projects
+            .iter()
+            .all(|project| project.as_deref() == Some("project_beta"))
+    );
+    setup.finish().await;
 }
 
 async fn external_backend_smoke(driver: DbDriver, env_name: &str) {
@@ -1833,18 +2672,12 @@ async fn external_backend_smoke(driver: DbDriver, env_name: &str) {
     let setup_placeholder = expected_auth.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
-    let state = Arc::new(Mutex::new(MockState {
-        expected_auth: setup_placeholder,
-        issues: vec![issue],
+    let state = Arc::new(Mutex::new(MockState::new(
+        setup_placeholder,
+        vec![issue],
         comments,
-        attachments: HashMap::new(),
-        search_requests: 0,
-        comment_requests: 0,
-        attachment_requests: 0,
-        auth_headers: Vec::new(),
-        force_status: None,
-        delay_ms: 0,
-    }));
+        HashMap::new(),
+    )));
     let app = mock_router(state.clone());
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -1856,6 +2689,7 @@ async fn external_backend_smoke(driver: DbDriver, env_name: &str) {
         api_token_env: "JIRA_API_TOKEN".into(),
         personal_access_token_env: "JIRA_PAT".into(),
         jql: format!("key = {issue_key}"),
+        sprint_field: Some("customfield_10020".into()),
         poll_interval_s: 60,
         request_timeout_s: 5,
         page_size: 50,
