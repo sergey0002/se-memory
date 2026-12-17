@@ -222,6 +222,11 @@ impl AiClient {
             });
         };
 
+        // With the `jira` feature reqwest is compiled with `rustls-no-provider`
+        // (shared dependency feature unification), so the ring provider must be
+        // installed before constructing any reqwest client, including AI's.
+        #[cfg(feature = "jira")]
+        crate::jira::install_rustls_provider();
         let http = reqwest::Client::builder()
             .build()
             .map_err(|error| AiError::Config(format!("failed to build HTTP client: {error}")))?;

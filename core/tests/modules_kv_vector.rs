@@ -133,7 +133,14 @@ fn kv_config_defaults_and_validation() {
     assert_eq!(cfg.kv.path, "data/kv.redb");
     assert_eq!(cfg.vectorizer.backend, "auto");
     assert_eq!(cfg.vectorizer.embedding_model, "text-embedding-3-small");
+    assert_eq!(cfg.vectorizer.max_text_chars, 8000);
+    assert_eq!(cfg.vectorizer.cache_ttl_days, 30);
     assert!(cfg.validate().is_ok());
+    let err = AppConfig::load_from_str("vectorizer: {max_text_chars: 0}\n").unwrap_err();
+    assert!(matches!(
+        err,
+        se_memory_core::config::ConfigError::InvalidVectorizer(_)
+    ));
 
     let err = AppConfig::load_from_str("kv: {backend: sled}\n").unwrap_err();
     assert!(matches!(
@@ -194,12 +201,36 @@ async fn sqlite_vec_gate_registers_every_pool_connection_and_survives_restart() 
     drop(c2);
     drop(c3);
 
-    // Concurrent pool queries on different connections also succeed.
-    let version: String = sqlx::query_scalar("SELECT vec_version()")
-        .fetch_one(sqlite)
-        .await
-        .unwrap();
-    assert!(version.starts_with('v'));
+    // Concurrent pool queries really run in parallel across pooled connections.
+    let p1 = sqlite.clone();
+    let p2 = sqlite.clone();
+    let p3 = sqlite.clone();
+    let (v1, v2, v3) = tokio::join!(
+        async move {
+            sqlx::query_scalar::<_, String>("SELECT vec_version()")
+                .fetch_one(&p1)
+                .await
+                .unwrap()
+        },
+        async move {
+            sqlx::query_scalar::<_, String>("SELECT vec_version()")
+                .fetch_one(&p2)
+                .await
+                .unwrap()
+        },
+        async move {
+            sqlx::query_scalar::<_, String>("SELECT vec_version()")
+                .fetch_one(&p3)
+                .await
+                .unwrap()
+        }
+    );
+    for version in [v1, v2, v3] {
+        assert!(
+            version.starts_with('v'),
+            "unexpected vec_version: {version}"
+        );
+    }
 
     let store = SqliteVecStore::new(pool.clone()).unwrap();
     store
@@ -286,6 +317,108 @@ async fn sqlite_vec_gate_registers_every_pool_connection_and_survives_restart() 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(feature = "vectorizer-sqlite")]
+#[tokio::test]
+async fn filtered_knn_iterates_past_oversampling_window() {
+    let dir = temp_dir("knn-filter");
+    let config = sqlite_config(&dir.join("db.sqlite"));
+    let pool = db::init_with_env(&config, &migrations_dir(), &|_| None)
+        .await
+        .unwrap();
+    let store = SqliteVecStore::new(pool.clone()).unwrap();
+
+    // 100 closer "noise" neighbors that do not match the filter, plus 2
+    // relevant documents further away. A fixed k*8/64 window would miss them.
+    for i in 0..100 {
+        store
+            .upsert(
+                &format!("noise-{i:03}"),
+                &[1.0, 0.0, 0.0],
+                json!({
+                    "embedding_model": "gate-model",
+                    "chat_id": "noise",
+                    "project_id": "other",
+                    "entity_type": "message",
+                }),
+            )
+            .await
+            .unwrap();
+    }
+    store
+        .upsert(
+            "target-1",
+            &[0.0, 1.0, 0.0],
+            json!({
+                "embedding_model": "gate-model",
+                "chat_id": "target",
+                "project_id": "p1",
+                "entity_type": "message",
+            }),
+        )
+        .await
+        .unwrap();
+    store
+        .upsert(
+            "target-2",
+            &[0.0, 0.0, 1.0],
+            json!({
+                "embedding_model": "gate-model",
+                "chat_id": "target",
+                "project_id": "p1",
+                "entity_type": "note",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.count().await.unwrap(), 102);
+
+    let hits = store
+        .knn(
+            &[1.0, 0.0, 0.0],
+            2,
+            VectorFilter::new()
+                .with_embedding_model("gate-model")
+                .with_chat_id("target"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 2, "must expand past 100 non-matching neighbors");
+    let ids: Vec<&str> = hits.iter().map(|hit| hit.id.as_str()).collect();
+    assert!(
+        ids.contains(&"target-1") && ids.contains(&"target-2"),
+        "{ids:?}"
+    );
+
+    let typed = store
+        .knn(
+            &[1.0, 0.0, 0.0],
+            1,
+            VectorFilter::new()
+                .with_embedding_model("gate-model")
+                .with_project_id("p1")
+                .with_chat_id("target"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(typed.len(), 1);
+    assert!(typed[0].id.starts_with("target-"));
+
+    // A filter with no matching rows returns empty only after exact fallback.
+    let none = store
+        .knn(
+            &[1.0, 0.0, 0.0],
+            1,
+            VectorFilter::new()
+                .with_embedding_model("gate-model")
+                .with_chat_id("does-not-exist"),
+        )
+        .await
+        .unwrap();
+    assert!(none.is_empty());
+    pool.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------
 // Mock embeddings HTTP endpoint
 // ---------------------------------------------------------------------------
@@ -302,6 +435,8 @@ enum MockMode {
     Ok,
     Error500,
     Delay(u64),
+    /// Return HTTP 400 for any input containing "poison", normal response otherwise.
+    RejectPoison,
 }
 
 #[derive(Default)]
@@ -372,6 +507,24 @@ async fn mock_embeddings_handler(
     if let MockMode::Delay(ms) = mode {
         tokio::time::sleep(Duration::from_millis(ms)).await;
     }
+    if mode == MockMode::RejectPoison {
+        let has_poison = match body.get("input") {
+            Some(Value::String(text)) => text.contains("poison"),
+            Some(Value::Array(items)) => items
+                .iter()
+                .any(|item| item.as_str().is_some_and(|text| text.contains("poison"))),
+            _ => false,
+        };
+        if has_poison {
+            return Response::builder()
+                .status(400)
+                .header("content-type", "application/json")
+                .body(Body::from(format!(
+                    "{{\"error\":\"rejected input {SECRET_KEY}\"}}"
+                )))
+                .unwrap();
+        }
+    }
     match mode {
         MockMode::Error500 => Response::builder()
             .status(500)
@@ -380,7 +533,7 @@ async fn mock_embeddings_handler(
                 "{{\"error\":\"upstream exploded with {SECRET_KEY}\"}}"
             )))
             .unwrap(),
-        MockMode::Ok | MockMode::Delay(_) => {
+        MockMode::Ok | MockMode::Delay(_) | MockMode::RejectPoison => {
             let inputs: Vec<String> = match body.get("input") {
                 Some(Value::String(text)) => vec![text.clone()],
                 Some(Value::Array(items)) => items
@@ -875,6 +1028,425 @@ async fn vectorizer_worker_hook_indexes_after_ingest_commit_and_shuts_down() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(feature = "vectorizer-sqlite")]
+#[tokio::test]
+async fn poison_batch_skips_bad_text_and_applies_empty_long_policy() {
+    let mock = spawn_mock().await;
+    let (dir, mut config, pool) = setup_sqlite("poison").await;
+    config.vectorizer.max_text_chars = 40;
+    seed_base(&pool).await;
+    let long_text = format!("кот {}", "x".repeat(120));
+    seed_message(&pool, "evt-long", &long_text, 1000).await;
+    seed_message(&pool, "evt-space", "   \n\t  ", 1500).await;
+    seed_message(&pool, "evt-poison", "poison запрос", 2000).await;
+    seed_message(&pool, "evt-dog", "собака после", 3000).await;
+
+    let vectorizer = build_vectorizer(
+        &pool,
+        &config,
+        &mock.base_url,
+        "mock-a",
+        Duration::from_secs(2),
+    );
+    mock.set_mode(MockMode::RejectPoison);
+    let stats = vectorizer.backfill(100).await.unwrap();
+    assert_eq!(stats.processed, 2);
+    assert_eq!(stats.failed, 2); // whitespace skipped + poison failed
+    assert_eq!(stats.http_requests, 4); // batch 400 + 3 per-item fallbacks
+    assert_eq!(mock.count(), 4);
+
+    assert_eq!(
+        sqlite_scalar(
+            &pool,
+            "SELECT status FROM core_embeddings WHERE id = 'evt-long'"
+        )
+        .await,
+        "indexed"
+    );
+    assert_eq!(
+        sqlite_scalar(
+            &pool,
+            "SELECT status FROM core_embeddings WHERE id = 'evt-dog'"
+        )
+        .await,
+        "indexed"
+    );
+    assert_eq!(
+        sqlite_scalar(
+            &pool,
+            "SELECT status FROM core_embeddings WHERE id = 'evt-poison'"
+        )
+        .await,
+        "failed"
+    );
+    assert_eq!(
+        sqlite_scalar(
+            &pool,
+            "SELECT status FROM core_embeddings WHERE id = 'evt-space'"
+        )
+        .await,
+        "skipped"
+    );
+    let poison_error = sqlite_scalar(
+        &pool,
+        "SELECT error FROM core_embeddings WHERE id = 'evt-poison'",
+    )
+    .await;
+    assert!(!poison_error.contains(SECRET_KEY));
+    assert!(poison_error.contains("400"), "{poison_error}");
+    assert_eq!(vectorizer.store().count().await.unwrap(), 2);
+
+    // Every provider input was truncated to max_text_chars on a char boundary.
+    for request in mock.requests() {
+        if let Some(items) = request.body["input"].as_array() {
+            for item in items {
+                assert!(
+                    item.as_str().unwrap().chars().count() <= 40,
+                    "untruncated input: {item:?}"
+                );
+            }
+        }
+    }
+
+    // Following messages are processed; poison/whitespace are not retried.
+    seed_message(&pool, "evt-bird", "птица летит", 4000).await;
+    let before = mock.count();
+    let stats = vectorizer.backfill(100).await.unwrap();
+    assert_eq!(stats.processed, 1);
+    assert_eq!(stats.failed, 0);
+    assert_eq!(stats.http_requests, 1);
+    assert_eq!(mock.count(), before + 1);
+    assert_eq!(
+        sqlite_scalar(
+            &pool,
+            "SELECT COUNT(*) FROM core_embeddings WHERE status = 'indexed'"
+        )
+        .await,
+        "3"
+    );
+    assert_eq!(
+        sqlite_scalar(
+            &pool,
+            "SELECT COUNT(*) FROM core_embeddings WHERE status = 'failed'"
+        )
+        .await,
+        "1"
+    );
+    assert_eq!(
+        sqlite_scalar(
+            &pool,
+            "SELECT COUNT(*) FROM core_embeddings WHERE status = 'skipped'"
+        )
+        .await,
+        "1"
+    );
+    assert_eq!(
+        sqlite_scalar(
+            &pool,
+            "SELECT COUNT(*) FROM core_embeddings WHERE id = 'evt-poison' AND status = 'failed'"
+        )
+        .await,
+        "1"
+    );
+    assert_eq!(vectorizer.store().count().await.unwrap(), 3);
+
+    pool.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "vectorizer-sqlite")]
+#[tokio::test]
+async fn cache_put_failure_is_nonfatal_and_index_succeeds() {
+    let mock = spawn_mock().await;
+    let (dir, config, pool) = setup_sqlite("cache-fail").await;
+    seed_base(&pool).await;
+    pool.execute(
+        "CREATE TRIGGER fail_embedding_cache_insert BEFORE INSERT ON core_embedding_cache \
+         BEGIN SELECT RAISE(ABORT, 'cache write failed'); END;",
+    )
+    .await
+    .unwrap();
+    let vectorizer = build_vectorizer(
+        &pool,
+        &config,
+        &mock.base_url,
+        "mock-a",
+        Duration::from_secs(2),
+    );
+    let stats = vectorizer
+        .index_text("evt-cache", "кот кэш", json!({"chat_id": "chat-1"}))
+        .await
+        .unwrap();
+    assert_eq!(stats.processed, 1);
+    assert_eq!(
+        sqlite_scalar(
+            &pool,
+            "SELECT COUNT(*) FROM core_embeddings WHERE id = 'evt-cache' AND status = 'indexed'"
+        )
+        .await,
+        "1"
+    );
+    assert_eq!(vectorizer.store().count().await.unwrap(), 1);
+    assert_eq!(
+        sqlite_scalar(&pool, "SELECT COUNT(*) FROM core_embedding_cache").await,
+        "0"
+    );
+
+    // process_pending also treats cache write failure as non-fatal.
+    seed_message(&pool, "evt-cache-msg", "собака кэш", 1000).await;
+    let stats = vectorizer.backfill(100).await.unwrap();
+    assert_eq!(stats.processed, 1);
+    assert_eq!(vectorizer.store().count().await.unwrap(), 2);
+    assert_eq!(
+        sqlite_scalar(
+            &pool,
+            "SELECT COUNT(*) FROM core_embeddings WHERE status = 'indexed'"
+        )
+        .await,
+        "2"
+    );
+    assert_eq!(
+        sqlite_scalar(&pool, "SELECT COUNT(*) FROM core_embedding_cache").await,
+        "0"
+    );
+    pool.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "vectorizer-sqlite")]
+#[tokio::test]
+async fn process_pending_cleans_backend_vector_on_metadata_failure() {
+    let mock = spawn_mock().await;
+    let (dir, config, pool) = setup_sqlite("partial-write").await;
+    seed_base(&pool).await;
+    seed_message(&pool, "evt-good", "кот хороший", 1000).await;
+    seed_message(&pool, "evt-bad", "собака плохая", 2000).await;
+    pool.execute(
+        "CREATE TRIGGER fail_embedding_bad BEFORE INSERT ON core_embeddings \
+         WHEN NEW.id = 'evt-bad' \
+         BEGIN SELECT RAISE(ABORT, 'metadata write failed'); END;",
+    )
+    .await
+    .unwrap();
+    let vectorizer = build_vectorizer(
+        &pool,
+        &config,
+        &mock.base_url,
+        "mock-a",
+        Duration::from_secs(2),
+    );
+    let err = vectorizer.backfill(100).await.unwrap_err();
+    assert!(
+        err.to_string().contains("database error") || err.to_string().contains("metadata"),
+        "{err}"
+    );
+    // evt-good was indexed; evt-bad vector must be removed (no orphan).
+    assert_eq!(
+        sqlite_scalar(&pool, "SELECT COUNT(*) FROM core_embeddings").await,
+        "1"
+    );
+    assert_eq!(vectorizer.store().count().await.unwrap(), 1);
+    assert!(!vectorizer.store().delete("evt-bad").await.unwrap());
+
+    pool.execute("DROP TRIGGER fail_embedding_bad")
+        .await
+        .unwrap();
+    let stats = vectorizer.backfill(100).await.unwrap();
+    assert_eq!(stats.processed, 1);
+    assert_eq!(
+        sqlite_scalar(&pool, "SELECT COUNT(*) FROM core_embeddings").await,
+        "2"
+    );
+    assert_eq!(vectorizer.store().count().await.unwrap(), 2);
+    pool.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "vectorizer-sqlite")]
+#[tokio::test]
+async fn purge_expired_cache_respects_ttl_and_zero_disables() {
+    let (dir, config, pool) = setup_sqlite("cache-ttl").await;
+    pool.execute(
+        "INSERT INTO core_embedding_cache (content_hash, embedding_model, dim, vector, created_at) \
+         VALUES ('old-hash', 'mock-a', 3, '[1,0,0]', '2000-01-01T00:00:00+00:00')",
+    )
+    .await
+    .unwrap();
+    pool.execute(
+        "INSERT INTO core_embedding_cache (content_hash, embedding_model, dim, vector, created_at) \
+         VALUES ('fresh-hash', 'mock-a', 3, '[0,1,0]', '2999-01-01T00:00:00+00:00')",
+    )
+    .await
+    .unwrap();
+    let vectorizer = build_vectorizer(
+        &pool,
+        &config,
+        "http://127.0.0.1:1/v1",
+        "mock-a",
+        Duration::from_secs(1),
+    );
+    assert_eq!(vectorizer.purge_expired_cache().await.unwrap(), 1);
+    assert_eq!(
+        sqlite_scalar(&pool, "SELECT COUNT(*) FROM core_embedding_cache").await,
+        "1"
+    );
+    assert_eq!(
+        sqlite_scalar(&pool, "SELECT content_hash FROM core_embedding_cache").await,
+        "fresh-hash"
+    );
+
+    let mut disabled_config = config.clone();
+    disabled_config.vectorizer.cache_ttl_days = 0;
+    let disabled = build_vectorizer(
+        &pool,
+        &disabled_config,
+        "http://127.0.0.1:1/v1",
+        "mock-a",
+        Duration::from_secs(1),
+    );
+    assert_eq!(disabled.purge_expired_cache().await.unwrap(), 0);
+    assert_eq!(
+        sqlite_scalar(&pool, "SELECT COUNT(*) FROM core_embedding_cache").await,
+        "1"
+    );
+    pool.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "vectorizer-sqlite")]
+#[tokio::test]
+async fn reindex_serializes_with_inflight_worker_and_partial_errors_leave_no_orphans() {
+    let mock = spawn_mock().await;
+    let (dir, config, pool) = setup_sqlite("reindex-race").await;
+    seed_base(&pool).await;
+    seed_message(&pool, "evt-a", "кот альфа", 1000).await;
+    seed_message(&pool, "evt-b", "собака бета", 2000).await;
+    let vectorizer_a = Arc::new(build_vectorizer(
+        &pool,
+        &config,
+        &mock.base_url,
+        "mock-a",
+        Duration::from_secs(2),
+    ));
+    assert_eq!(vectorizer_a.backfill(100).await.unwrap().processed, 2);
+
+    // Start an in-flight old-model batch with a slow mock; wait until the HTTP
+    // request is inside the provider (and the write lock is held), then call
+    // reindex with model B concurrently.
+    seed_message(&pool, "evt-b2", "птица гамма", 3000).await;
+    mock.set_mode(MockMode::Delay(200));
+    let before = mock.count();
+    let worker_vectorizer = Arc::clone(&vectorizer_a);
+    let inflight = tokio::spawn(async move { worker_vectorizer.process_pending(10).await });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while mock.count() <= before {
+        if Instant::now() > deadline {
+            panic!("in-flight provider request did not start");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let vectorizer_b = build_vectorizer(
+        &pool,
+        &config,
+        &mock.base_url,
+        "mock-b",
+        Duration::from_secs(2),
+    );
+    let reindex_stats = vectorizer_b.reindex(100).await.unwrap();
+    let inflight_stats = inflight.await.unwrap().unwrap();
+    assert_eq!(inflight_stats.processed, 1);
+    assert_eq!(reindex_stats.processed, 3);
+
+    // Only model B remains; no old model vectors or orphans.
+    assert_eq!(
+        sqlite_scalar(
+            &pool,
+            "SELECT COUNT(*) FROM core_embeddings WHERE embedding_model = 'mock-a'"
+        )
+        .await,
+        "0"
+    );
+    assert_eq!(
+        sqlite_scalar(
+            &pool,
+            "SELECT COUNT(*) FROM core_embeddings WHERE embedding_model = 'mock-b' AND status = 'indexed'"
+        )
+        .await,
+        "3"
+    );
+    assert_eq!(
+        sqlite_scalar(
+            &pool,
+            "SELECT embedding_model FROM core_vector_index_meta WHERE index_name = 'messages'"
+        )
+        .await,
+        "mock-b"
+    );
+    assert_eq!(vectorizer_b.store().count().await.unwrap(), 3);
+    assert_eq!(
+        sqlite_scalar(
+            &pool,
+            "SELECT COUNT(*) FROM core_vec_embeddings WHERE embedding_model = 'mock-a'"
+        )
+        .await,
+        "0"
+    );
+    let hits = vectorizer_b
+        .search(&[1.0, 0.0, 0.0], 2, VectorFilter::new())
+        .await
+        .unwrap();
+    assert!(hits.iter().any(|hit| hit.id == "evt-a"));
+
+    // Partial error inside reindex cleans the failed item's backend vector;
+    // a subsequent backfill completes with the new model and no orphans.
+    mock.set_mode(MockMode::Ok);
+    seed_message(&pool, "evt-d", "кот дельта", 4000).await;
+    pool.execute(
+        "CREATE TRIGGER fail_embedding_delta BEFORE INSERT ON core_embeddings \
+         WHEN NEW.id = 'evt-d' \
+         BEGIN SELECT RAISE(ABORT, 'delta write failed'); END;",
+    )
+    .await
+    .unwrap();
+    assert!(vectorizer_b.reindex(100).await.is_err());
+    assert_eq!(
+        sqlite_scalar(&pool, "SELECT COUNT(*) FROM core_embeddings").await,
+        "3"
+    );
+    assert_eq!(vectorizer_b.store().count().await.unwrap(), 3);
+    assert!(!vectorizer_b.store().delete("evt-d").await.unwrap());
+    assert_eq!(
+        sqlite_scalar(
+            &pool,
+            "SELECT COUNT(*) FROM core_embeddings WHERE embedding_model = 'mock-b'"
+        )
+        .await,
+        "3"
+    );
+    pool.execute("DROP TRIGGER fail_embedding_delta")
+        .await
+        .unwrap();
+    let stats = vectorizer_b.backfill(100).await.unwrap();
+    assert_eq!(stats.processed, 1);
+    assert_eq!(
+        sqlite_scalar(&pool, "SELECT COUNT(*) FROM core_embeddings").await,
+        "4"
+    );
+    assert_eq!(vectorizer_b.store().count().await.unwrap(), 4);
+    assert_eq!(
+        sqlite_scalar(
+            &pool,
+            "SELECT COUNT(*) FROM core_embeddings WHERE embedding_model = 'mock-b' AND status = 'indexed'"
+        )
+        .await,
+        "4"
+    );
+    assert_eq!(vectorizer_b.backfill(100).await.unwrap().processed, 0);
+
+    pool.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------
 // Env-gated PostgreSQL/MySQL smoke for the new common tables (skips without URL)
 // ---------------------------------------------------------------------------
@@ -915,25 +1487,49 @@ async fn external_smoke(driver: DbDriver, env_name: &str) {
             .await
             .unwrap_or_else(|error| panic!("{driver:?} missing table {table}: {error}"));
     }
-    // Exercise insert/select/delete on core_embeddings + cache idempotently.
+    // Exercise insert/select/delete on all new tables with single statements
+    // (no multi-statement raw SQL, which prepared drivers do not execute).
     let id = format!("smoke-{}", new_ulid());
     let now = "2026-12-17T00:00:00Z";
-    let insert_embedding = format!(
-        "INSERT INTO core_embeddings (id, entity_type, entity_id, embedding_model, dim, content_hash, metadata, created_at, updated_at) VALUES ('{id}', 'smoke', '{id}', 'm', 3, '{id}', '{{}}', '{now}', '{now}')"
-    );
-    pool.execute(&insert_embedding)
-        .await
-        .unwrap_or_else(|error| panic!("{driver:?} insert core_embeddings failed: {error}"));
-    let insert_cache = format!(
+    pool.execute(&format!(
+        "INSERT INTO core_embeddings (id, entity_type, entity_id, embedding_model, dim, content_hash, metadata, status, error, created_at, updated_at) VALUES ('{id}', 'smoke', '{id}', 'm', 3, '{id}', '{{}}', 'indexed', NULL, '{now}', '{now}')"
+    ))
+    .await
+    .unwrap_or_else(|error| panic!("{driver:?} insert core_embeddings failed: {error}"));
+    pool.execute(&format!(
         "INSERT INTO core_embedding_cache (content_hash, embedding_model, dim, vector, created_at) VALUES ('{id}', 'm', 3, '[1,0,0]', '{now}')"
-    );
-    pool.execute(&insert_cache)
+    ))
+    .await
+    .unwrap_or_else(|error| panic!("{driver:?} insert core_embedding_cache failed: {error}"));
+    pool.execute(&format!(
+        "INSERT INTO core_vector_index_meta (index_name, embedding_model, dim, updated_at) VALUES ('{id}', 'm', 3, '{now}')"
+    ))
+    .await
+    .unwrap_or_else(|error| panic!("{driver:?} insert core_vector_index_meta failed: {error}"));
+    let embedding_rows = pool
+        .fetch(&format!(
+            "SELECT COUNT(*) FROM core_embeddings WHERE id = '{id}'"
+        ))
         .await
-        .unwrap_or_else(|error| panic!("{driver:?} insert core_embedding_cache failed: {error}"));
-    let cleanup = format!(
-        "DELETE FROM core_embeddings WHERE id = '{id}'; DELETE FROM core_embedding_cache WHERE content_hash = '{id}';"
-    );
-    let _ = pool.execute(&cleanup).await;
+        .unwrap();
+    assert_eq!(embedding_rows, 1);
+    let meta_rows = pool
+        .fetch(&format!(
+            "SELECT COUNT(*) FROM core_vector_index_meta WHERE index_name = '{id}'"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(meta_rows, 1);
+    // Separate cleanup statements, best effort (do not mask test failures).
+    for sql in [
+        format!("DELETE FROM core_embeddings WHERE id = '{id}'"),
+        format!("DELETE FROM core_embedding_cache WHERE content_hash = '{id}'"),
+        format!("DELETE FROM core_vector_index_meta WHERE index_name = '{id}'"),
+    ] {
+        if let Err(error) = pool.execute(&sql).await {
+            eprintln!("warn: {driver:?} smoke cleanup failed: {error}");
+        }
+    }
     pool.close().await;
 }
 

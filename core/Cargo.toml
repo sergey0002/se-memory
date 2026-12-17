@@ -24,9 +24,13 @@ path = "src/lib.rs"
 # `media` pulls optional image/exif crates (task 25); other backing crates
 # (redb, vectorizers, ...) are wired by their owning tasks.
 [features]
-default = ["ai", "mcp"]
+default = ["ai", "mcp", "jira"]
 ai = ["dep:reqwest"]
 mcp = ["dep:rmcp"]
+# Jira polling connector (task 26): reuses reqwest and adds rustls (ring
+# provider) for HTTPS Jira Cloud/Server-DC endpoints. `--no-default-features`
+# pulls neither jira, reqwest nor rustls; AI-only builds keep plain HTTP.
+jira = ["dep:reqwest", "reqwest/rustls-no-provider", "dep:rustls"]
 # Task 23: optional embedded KV (redb chosen after benchmark; see
 # .doc/plan/se-memory/tasks/23-kv-vectorizer-modules.md).
 kv = ["dep:redb"]
@@ -79,6 +83,12 @@ regex = "1"
 # plain HTTP keeps the binary free of a TLS stack on default builds.
 reqwest = { version = "0.13", optional = true, default-features = false, features = [
     "json",
+    "query",
+] }
+# TLS provider for the Jira connector (task 26): rustls with the pure-Rust/C
+# ring provider (no cmake/aws-lc build requirement), enabled only by `jira`.
+rustls = { version = "0.23", optional = true, default-features = false, features = [
+    "ring",
 ] }
 rmcp = { version = "3.13", optional = true, default-features = false, features = [
     "macros",
@@ -106,4 +116,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "regist
 ulid = "3"
 
 [dev-dependencies]
+# Task 23: benchmark candidate `sled` is dev-only (never in runtime/default
+# builds); `redb` is the optional runtime `kv` dependency.
+sled = "0.34.7"
 tower = { version = "0.5", features = ["util"] }
+
+[[example]]
+name = "kv_bench"
+path = "examples/kv_bench.rs"
+required-features = ["kv"]

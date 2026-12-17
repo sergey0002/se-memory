@@ -25,6 +25,8 @@ CREATE TABLE core_embeddings (
     dim INTEGER NOT NULL,
     content_hash VARCHAR(64) NOT NULL,
     metadata TEXT,
+    status VARCHAR(32) NOT NULL DEFAULT 'indexed',
+    error TEXT,
     created_at VARCHAR(64) NOT NULL,
     updated_at VARCHAR(64) NOT NULL
 );

@@ -189,6 +189,21 @@
   `demo_echo_seen_messages` (`chat_id?`, `limit ≤ 100`). Каталог остаётся
   data-only.
 
+## Jira plugin-tool `get_issue` и единая лента (задача 26)
+
+- `plugins/jira_connector/mcp/get_issue.yaml` (`name: get_issue`) регистрируется
+  в `PluginToolRegistry` при install/enable плагина и исчезает при
+  disable/uninstall (как `demo_echo_get_seen`); параметры `issue_key`
+  (required), `limit` (default 50, max 200). Один декларативный
+  `TemplateQuery` SELECT по своим таблицам `jira_connector_issues` LEFT JOIN
+  `jira_connector_comments` возвращает компактный JSON-массив строк: свойства
+  issue + по строке на комментарий (без нового движка/JSON-агрегации; при
+  отсутствии комментариев одна строка с `null`-полями комментария).
+- Единая лента проекта: `get_messages(project_id=...)` через `project_chats`
+  возвращает TG-сообщения и Jira-сообщения (`chat_type='issue'`,
+  `msg_type=comment|system|file`) в хронологии без спец-кода ядра; изменения
+  MCP/store не требовались. Детали — [jira.md](jira.md).
+
 ## Интеграция с хранилищем и поиском
 
 - `core/src/mcp/store.rs` — параметризованные read-only SQL-примитивы для
@@ -263,3 +278,15 @@
   отложены (решение §21.4; замер — задача 28).
 - Запись привязок к проектам через UI/CLI не входит в v1; доступны
   `ProjectRepository` и прямой SQL (+ хук `project.assigned`).
+
+
+## Поиск и нормализация (задача 19)
+
+`search_messages` через `SearchProvider` и `mcp/store.rs::get_message_search_body`
+использует `COALESCE(NULLIF(normalized_body,''), text_body)` для поиска и
+сниппета: нормализованные tailer-сообщения индексируются по
+`messages.normalized_body` (FTS-миграции `00000002_*`), полный текст остаётся в
+`events.json`/`text_body`; выкинутый tool-noise не находится ни FTS, ни LIKE
+fallback. Сессионные MCP-tools (`session_brief`/`session_recall`/`session_status`)
+— задача 20; HTTP-протокол сжатия и hook-подсказка монтируются на `api_port` —
+см. [tailer.md](tailer.md).

@@ -202,44 +202,58 @@ impl VectorStore for QdrantVectorStore {
         }
         let filtered =
             filter.chat_id.is_some() || filter.project_id.is_some() || filter.entity_type.is_some();
-        let candidates = if filtered {
-            k.saturating_mul(8).clamp(64, 4096)
+        let total = usize::try_from(self.count().await?).unwrap_or(usize::MAX);
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+        let mut candidates = if filtered {
+            k.saturating_mul(8).max(64)
         } else {
             k
-        };
-        let response = self
-            .client
-            .query(
-                QueryPointsBuilder::new(&self.collection)
-                    .query(emb.to_vec())
-                    .limit(candidates as u64)
-                    .with_payload(true),
-            )
-            .await
-            .map_err(qdrant_error)?;
-        let mut hits = Vec::new();
-        for point in response.result {
-            let payload = Payload::from(point.payload);
-            let meta: Value = payload.into();
-            if !filter.matches(&meta) {
-                continue;
-            }
-            let id = meta
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .or_else(|| point.id.map(|id| format!("{id:?}")))
-                .unwrap_or_default();
-            hits.push(VectorHit {
-                id,
-                score: point.score as f64,
-                meta,
-            });
-            if hits.len() >= k {
-                break;
-            }
         }
-        Ok(hits)
+        .clamp(1, total);
+        loop {
+            let response = self
+                .client
+                .query(
+                    QueryPointsBuilder::new(&self.collection)
+                        .query(emb.to_vec())
+                        .limit(candidates as u64)
+                        .with_payload(true),
+                )
+                .await
+                .map_err(qdrant_error)?;
+            let mut hits = Vec::new();
+            for point in response.result {
+                let payload = Payload::from(point.payload);
+                let meta: Value = payload.into();
+                if !filter.matches(&meta) {
+                    continue;
+                }
+                let id = meta
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| point.id.map(|id| format!("{id:?}")))
+                    .unwrap_or_default();
+                hits.push(VectorHit {
+                    id,
+                    score: point.score as f64,
+                    meta,
+                });
+                if hits.len() >= k {
+                    break;
+                }
+            }
+            if hits.len() >= k || candidates >= total {
+                return Ok(hits);
+            }
+            let next = candidates.saturating_mul(4).max(candidates + 1).min(total);
+            if next == candidates {
+                return Ok(hits);
+            }
+            candidates = next;
+        }
     }
 
     async fn delete(&self, id: &str) -> Result<bool, VectorizerError> {

@@ -43,6 +43,8 @@ pub enum ConfigError {
     InvalidKv(String),
     /// A `vectorizer.*` field has an invalid value.
     InvalidVectorizer(String),
+    /// A `tailer.*` field has an invalid value.
+    InvalidTailer(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -89,6 +91,9 @@ impl fmt::Display for ConfigError {
             ConfigError::InvalidVectorizer(message) => {
                 write!(f, "invalid config: {message}")
             }
+            ConfigError::InvalidTailer(message) => {
+                write!(f, "invalid config: {message}")
+            }
         }
     }
 }
@@ -130,6 +135,7 @@ impl PartialEq for ConfigError {
             (ConfigError::InvalidAi(a), ConfigError::InvalidAi(b)) => a == b,
             (ConfigError::InvalidKv(a), ConfigError::InvalidKv(b)) => a == b,
             (ConfigError::InvalidVectorizer(a), ConfigError::InvalidVectorizer(b)) => a == b,
+            (ConfigError::InvalidTailer(a), ConfigError::InvalidTailer(b)) => a == b,
             _ => false,
         }
     }
@@ -174,6 +180,7 @@ pub struct AppConfig {
     pub modules: ModulesConfig,
     pub hooks: HooksConfig,
     pub backfill: BackfillConfig,
+    pub tailer: TailerConfig,
     pub logging: LoggingConfig,
     pub plugins_dir: String,
     /// Builtin plugins explicitly enabled by runtime configuration. A name
@@ -182,6 +189,9 @@ pub struct AppConfig {
     pub builtin_plugins: Vec<String>,
     pub connectors_dir: String,
     pub files_dir: String,
+    /// Built-in polling connectors enabled by core config (task 26). This is
+    /// separate from `connectors_dir`, which contains external bridge bundles.
+    pub connectors: ConnectorsConfig,
 }
 
 impl Default for AppConfig {
@@ -195,11 +205,43 @@ impl Default for AppConfig {
             modules: ModulesConfig::default(),
             hooks: HooksConfig::default(),
             backfill: BackfillConfig::default(),
+            tailer: TailerConfig::default(),
             logging: LoggingConfig::default(),
             plugins_dir: "plugins".to_string(),
             builtin_plugins: Vec::new(),
             connectors_dir: "matrix_connectors".to_string(),
             files_dir: "data/files".to_string(),
+            connectors: ConnectorsConfig::default(),
+        }
+    }
+}
+
+/// Core-enabled built-in connectors section (task 26). External bridge
+/// bundles continue to live under `connectors_dir`.
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct ConnectorsConfig {
+    pub jira: JiraConnectorConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct JiraConnectorConfig {
+    /// Polling driver is opt-in; disabled by default.
+    pub enabled: bool,
+    /// Source id registered for Jira events (also the `sources.source_id`).
+    pub source_id: String,
+    /// Plugin directory name under `plugins_dir` whose config/tables/tool
+    /// describe the Jira issue properties and MCP tool.
+    pub plugin: String,
+}
+
+impl Default for JiraConnectorConfig {
+    fn default() -> Self {
+        JiraConnectorConfig {
+            enabled: false,
+            source_id: "jira_main".to_string(),
+            plugin: "jira_connector".to_string(),
         }
     }
 }
@@ -563,6 +605,11 @@ pub struct VectorizerConfig {
     pub qdrant_url: Option<String>,
     /// Qdrant collection name for the external backend.
     pub qdrant_collection: String,
+    /// Maximum characters of a message sent to the embeddings endpoint;
+    /// longer texts are truncated on a char boundary before hashing/embedding.
+    pub max_text_chars: u32,
+    /// Embedding cache TTL in days (`0` disables purging).
+    pub cache_ttl_days: u32,
 }
 
 impl Default for VectorizerConfig {
@@ -575,6 +622,8 @@ impl Default for VectorizerConfig {
             poll_interval_ms: 1000,
             qdrant_url: None,
             qdrant_collection: "se_memory_messages".to_string(),
+            max_text_chars: 8000,
+            cache_ttl_days: 30,
         }
     }
 }
@@ -633,6 +682,64 @@ impl Default for BackfillConfig {
         BackfillConfig {
             cron: Some("0 4 * * *".to_string()),
             batch_pause_ms: 500,
+        }
+    }
+}
+
+/// JSONL transcript tailer settings (task 19). Paths support a leading `~/`
+/// expanded against `HOME` at runtime; missing directories are treated as
+/// empty and never fail startup.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct TailerConfig {
+    pub enabled: bool,
+    /// Polling interval (portable polling watcher; no `notify` dependency).
+    pub poll_interval_ms: u64,
+    /// Root of Claude Code project transcripts (`<root>/<project>/**/*.jsonl`).
+    pub claude_projects_dir: String,
+    /// Root of Codex rollout transcripts (`<root>/YYYY/MM/DD/rollout-*.jsonl`).
+    pub codex_sessions_dir: String,
+    /// Tool-noise normalization budgets (task 19 §5.6 policy).
+    pub normalization: NormalizationConfig,
+    /// Safety limit for a single JSONL line (larger lines are logged/skipped).
+    pub max_line_bytes: usize,
+}
+
+impl Default for TailerConfig {
+    fn default() -> Self {
+        TailerConfig {
+            // Disabled by default so minimal/test configs never scan the
+            // user's real transcript directories; root config.yaml enables it.
+            enabled: false,
+            poll_interval_ms: 1000,
+            claude_projects_dir: "~/.claude/projects".to_string(),
+            codex_sessions_dir: "~/.codex/sessions".to_string(),
+            normalization: NormalizationConfig::default(),
+            max_line_bytes: 16 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct NormalizationConfig {
+    /// Maximum characters kept for a generic file/tool dump in `normalized_body`.
+    pub dump_budget_chars: usize,
+    /// Maximum characters kept for a test log (errors + tail) in `normalized_body`.
+    pub test_log_budget_chars: usize,
+    /// Maximum characters kept for `tool_use` arguments summary.
+    pub tool_args_budget_chars: usize,
+    /// Minimum output length eligible for repeated-output dedup.
+    pub repeated_min_chars: usize,
+}
+
+impl Default for NormalizationConfig {
+    fn default() -> Self {
+        NormalizationConfig {
+            dump_budget_chars: 4096,
+            test_log_budget_chars: 3000,
+            tool_args_budget_chars: 500,
+            repeated_min_chars: 1024,
         }
     }
 }
@@ -737,6 +844,7 @@ impl AppConfig {
         self.validate_ai()?;
         self.validate_kv()?;
         self.validate_vectorizer()?;
+        self.validate_tailer()?;
         Ok((driver, bind))
     }
 
@@ -789,6 +897,11 @@ impl AppConfig {
         if self.vectorizer.qdrant_collection.trim().is_empty() {
             return Err(ConfigError::InvalidVectorizer(
                 "vectorizer.qdrant_collection must not be empty".to_string(),
+            ));
+        }
+        if self.vectorizer.max_text_chars == 0 {
+            return Err(ConfigError::InvalidVectorizer(
+                "vectorizer.max_text_chars must be greater than zero".to_string(),
             ));
         }
         if backend == "qdrant" {
@@ -868,6 +981,42 @@ impl AppConfig {
         if self.ai.queue.batch.max_messages == 0 {
             return Err(ConfigError::InvalidAi(
                 "ai.queue.batch.max_messages must be greater than zero".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_tailer(&self) -> Result<(), ConfigError> {
+        let tailer = &self.tailer;
+        if tailer.poll_interval_ms == 0 {
+            return Err(ConfigError::InvalidTailer(
+                "tailer.poll_interval_ms must be greater than zero".to_string(),
+            ));
+        }
+        if tailer.max_line_bytes == 0 {
+            return Err(ConfigError::InvalidTailer(
+                "tailer.max_line_bytes must be greater than zero".to_string(),
+            ));
+        }
+        let norm = &tailer.normalization;
+        if norm.dump_budget_chars == 0 {
+            return Err(ConfigError::InvalidTailer(
+                "tailer.normalization.dump_budget_chars must be greater than zero".to_string(),
+            ));
+        }
+        if norm.test_log_budget_chars == 0 {
+            return Err(ConfigError::InvalidTailer(
+                "tailer.normalization.test_log_budget_chars must be greater than zero".to_string(),
+            ));
+        }
+        if norm.tool_args_budget_chars == 0 {
+            return Err(ConfigError::InvalidTailer(
+                "tailer.normalization.tool_args_budget_chars must be greater than zero".to_string(),
+            ));
+        }
+        if norm.repeated_min_chars == 0 {
+            return Err(ConfigError::InvalidTailer(
+                "tailer.normalization.repeated_min_chars must be greater than zero".to_string(),
             ));
         }
         Ok(())

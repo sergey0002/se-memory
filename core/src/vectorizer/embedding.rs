@@ -87,6 +87,12 @@ impl OpenAiEmbeddingProvider {
         let api_key = api_key
             .map(|key| key.trim().to_string())
             .filter(|key| !key.is_empty());
+        // With the `jira` feature reqwest is compiled with `rustls-no-provider`
+        // (shared dependency feature unification), so the ring provider must be
+        // installed before building ANY reqwest client, including embeddings
+        // when ai.enabled=false or no AI key is configured.
+        #[cfg(feature = "jira")]
+        crate::jira::install_rustls_provider();
         let http = reqwest::Client::builder().build().map_err(|error| {
             VectorizerError::InvalidConfig(format!("build HTTP client: {error}"))
         })?;

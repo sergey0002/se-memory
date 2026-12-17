@@ -46,6 +46,8 @@ vectorizer:
   request_timeout_s: 30
   batch_size: 32
   poll_interval_ms: 1000
+  max_text_chars: 8000              # longer texts truncated on char boundary
+  cache_ttl_days: 30                # embedding cache purge TTL (0 = disabled)
   # qdrant_url: http://127.0.0.1:6334
   qdrant_collection: se_memory_messages
 
@@ -76,3 +78,26 @@ plugins_dir: plugins
 builtin_plugins: [demo_echo]         # explicit opt-in; code registration is also required
 connectors_dir: matrix_connectors
 files_dir: data/files
+
+# Built-in polling connectors (task 26). Instance settings and env-var NAMES
+# live in plugins/jira_connector/config.yaml; secrets only in env.
+connectors:
+  jira:
+    enabled: false                   # opt-in polling driver (no webhook in MVP)
+    source_id: jira_main
+    plugin: jira_connector
+
+# JSONL transcript tailer (task 19). Portable polling watcher; missing
+# directories are skipped safely. Normalization budgets apply to
+# messages.normalized_body / FTS; full text stays in events.json.
+tailer:
+  enabled: true
+  poll_interval_ms: 1000
+  claude_projects_dir: "~/.claude/projects"
+  codex_sessions_dir: "~/.codex/sessions"
+  normalization:
+    dump_budget_chars: 4096
+    test_log_budget_chars: 3000
+    tool_args_budget_chars: 500
+    repeated_min_chars: 1024
+  max_line_bytes: 16777216

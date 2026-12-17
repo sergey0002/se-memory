@@ -42,17 +42,33 @@ pub trait KvStore: Send + Sync {
     async fn clear(&self, ns: &str) -> Result<usize, KvError>;
 }
 
+/// Maximum namespace byte length (kept bounded and checked; never truncated).
+pub const MAX_NAMESPACE_BYTES: usize = 255;
+
 /// Key encoding: `[u32 BE namespace length][namespace bytes][key bytes]`.
 /// This keeps namespaces isolated and makes prefix scans a contiguous range.
-fn encode_key(ns: &str, key: &[u8]) -> Vec<u8> {
+fn encode_key(ns: &str, key: &[u8]) -> Result<Vec<u8>, KvError> {
+    if ns.is_empty() {
+        return Err(KvError::InvalidConfig(
+            "kv namespace must not be empty".to_string(),
+        ));
+    }
+    if ns.len() > MAX_NAMESPACE_BYTES {
+        return Err(KvError::InvalidConfig(format!(
+            "kv namespace is too long: {} bytes (max {MAX_NAMESPACE_BYTES})",
+            ns.len()
+        )));
+    }
+    let ns_len = u32::try_from(ns.len())
+        .map_err(|_| KvError::InvalidConfig("kv namespace length overflow".to_string()))?;
     let mut out = Vec::with_capacity(4 + ns.len() + key.len());
-    out.extend_from_slice(&(ns.len() as u32).to_be_bytes());
+    out.extend_from_slice(&ns_len.to_be_bytes());
     out.extend_from_slice(ns.as_bytes());
     out.extend_from_slice(key);
-    out
+    Ok(out)
 }
 
-fn encode_ns_prefix(ns: &str, prefix: &[u8]) -> Vec<u8> {
+fn encode_ns_prefix(ns: &str, prefix: &[u8]) -> Result<Vec<u8>, KvError> {
     encode_key(ns, prefix)
 }
 
@@ -130,7 +146,7 @@ impl RedbKvStore {
 #[async_trait]
 impl KvStore for RedbKvStore {
     async fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, KvError> {
-        let encoded = encode_key(ns, key);
+        let encoded = encode_key(ns, key)?;
         self.run_blocking(move |db| {
             let txn = db
                 .begin_read()
@@ -148,7 +164,7 @@ impl KvStore for RedbKvStore {
     }
 
     async fn put(&self, ns: &str, key: &[u8], val: &[u8]) -> Result<(), KvError> {
-        let encoded = encode_key(ns, key);
+        let encoded = encode_key(ns, key)?;
         let val = val.to_vec();
         self.run_blocking(move |db| {
             let txn = db
@@ -170,7 +186,7 @@ impl KvStore for RedbKvStore {
     }
 
     async fn delete(&self, ns: &str, key: &[u8]) -> Result<bool, KvError> {
-        let encoded = encode_key(ns, key);
+        let encoded = encode_key(ns, key)?;
         self.run_blocking(move |db| {
             let txn = db
                 .begin_write()
@@ -196,7 +212,7 @@ impl KvStore for RedbKvStore {
     }
 
     async fn scan(&self, ns: &str, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, KvError> {
-        let encoded_prefix = encode_ns_prefix(ns, prefix);
+        let encoded_prefix = encode_ns_prefix(ns, prefix)?;
         let ns_len = 4 + ns.len();
         self.run_blocking(move |db| {
             let txn = db
@@ -227,7 +243,7 @@ impl KvStore for RedbKvStore {
     }
 
     async fn clear(&self, ns: &str) -> Result<usize, KvError> {
-        let ns_prefix = encode_ns_prefix(ns, &[]);
+        let ns_prefix = encode_ns_prefix(ns, &[])?;
         let ns_len = 4 + ns.len();
         self.run_blocking(move |db| {
             let txn = db
@@ -290,10 +306,24 @@ mod tests {
 
     #[test]
     fn key_encoding_keeps_namespaces_separate_and_prefix_scan_correct() {
-        assert_ne!(encode_key("a", b"bc"), encode_key("ab", b"c"));
-        let prefix = encode_ns_prefix("ns", b"pre");
-        assert!(encode_key("ns", b"prefix").starts_with(&prefix));
-        assert!(!encode_key("ns", b"other").starts_with(&prefix));
+        assert_ne!(
+            encode_key("a", b"bc").unwrap(),
+            encode_key("ab", b"c").unwrap()
+        );
+        let prefix = encode_ns_prefix("ns", b"pre").unwrap();
+        assert!(encode_key("ns", b"prefix").unwrap().starts_with(&prefix));
+        assert!(!encode_key("ns", b"other").unwrap().starts_with(&prefix));
+        assert!(matches!(
+            encode_key("", b"k"),
+            Err(KvError::InvalidConfig(_))
+        ));
+        let too_long = "x".repeat(MAX_NAMESPACE_BYTES + 1);
+        assert!(matches!(
+            encode_key(&too_long, b"k"),
+            Err(KvError::InvalidConfig(_))
+        ));
+        let max_len = "x".repeat(MAX_NAMESPACE_BYTES);
+        assert!(encode_key(&max_len, b"k").is_ok());
     }
 
     #[test]
@@ -341,6 +371,46 @@ mod tests {
         assert_eq!(store.get("other", b"a").await.unwrap(), Some(b"x".to_vec()));
         let parent = path.parent().unwrap().to_path_buf();
         drop(store);
+        let _ = std::fs::remove_dir_all(parent);
+    }
+
+    #[tokio::test]
+    async fn redb_second_open_is_rejected_and_cloned_store_allows_concurrent_access() {
+        let path = temp_path("double-open");
+        let store = RedbKvStore::open(&path).unwrap();
+        // redb default ExclusiveWriter mode rejects a second writable open of
+        // the same file while the first store is alive.
+        let err = RedbKvStore::open(&path);
+        assert!(err.is_err(), "second writable open must fail: {err:?}");
+        store.put("ns", b"before", b"ok").await.unwrap();
+
+        // Cloned handles share the same Database and can be used concurrently.
+        let a = store.clone();
+        let b = store.clone();
+        let t1 = tokio::spawn(async move {
+            for i in 0..20u8 {
+                a.put("concurrent", &[b'a', i], &[i]).await.unwrap();
+            }
+        });
+        let t2 = tokio::spawn(async move {
+            for i in 0..20u8 {
+                b.put("concurrent", &[b'b', i], &[i + 100]).await.unwrap();
+            }
+        });
+        t1.await.unwrap();
+        t2.await.unwrap();
+        let entries = store.scan("concurrent", b"").await.unwrap();
+        assert_eq!(entries.len(), 40);
+        assert_eq!(
+            store.get("ns", b"before").await.unwrap(),
+            Some(b"ok".to_vec())
+        );
+        let parent = path.parent().unwrap().to_path_buf();
+        drop(store);
+        let reopened = RedbKvStore::open(&path).unwrap();
+        assert_eq!(reopened.scan("concurrent", b"").await.unwrap().len(), 40);
+        assert_eq!(reopened.scan("concurrent", b"a").await.unwrap().len(), 20);
+        drop(reopened);
         let _ = std::fs::remove_dir_all(parent);
     }
 }

@@ -1,6 +1,6 @@
 # Core schema, repositories, and search (задача 03, M1)
 
-**Обновлено:** 2026-12-18, задачи 03–05 + 13 (поля/локи AI-очереди, миграции 0003–0004) + 16 (проектные привязки/статистика) + 18 (сессионный слой, миграция 0005) + 21 (backfill store) + 23 (векторные/кэш-таблицы, миграция 0006), ветка `feat/23-kv-vectorizer`.
+**Обновлено:** 2026-12-18, задачи 03–05 + 13 (поля/локи AI-очереди, миграции 0003–0004) + 16 (проектные привязки/статистика) + 18 (сессионный слой, миграция 0005) + 19 (FTS-миграции 00000002) + 21 (backfill store) + 23 (векторные/кэш-таблицы, миграция 0006), ветка `feat/23-kv-vectorizer` (мерж main).
 Фактическое состояние реализации; roadmap — `.doc/plan/se-memory/`.
 
 ## Миграции и таблицы
@@ -9,7 +9,7 @@
 backend-фазы, с checksum-контролем в `_sememory_migrations`:
 
 - `core/migrations/common/0005_common_session_memory.sql` — сессионный слой (задача 18, подробно [sessions.md](sessions.md)): 9 таблиц `agent_sessions`, `session_bindings`, `compaction_events`, `session_state`, `session_notes`, `session_checkpoints`, `summary_nodes`, `session_leases`, `core_file_cursors` (`UNIQUE (harness, external_session_id)`/`UNIQUE (chat_id)`/уникальный индекс `idx_session_bindings_token(token_hash)`, FK на `chats`/`projects`/`agent_sessions`), плюс `messages.token_count` (default 0), `messages.salience`, `messages.normalized_body`. Таблица курсоров tailer’а живёт в ядре (аудит A5), без зависимости от `kv`. Как и `cursor`→`job_cursor` в задаче 03, `trigger` из DDL сессий назван `trigger_kind` в `compaction_events`/`session_checkpoints` (`TRIGGER` зарезервирован в MySQL), а `core_file_cursors.offset` — `byte_offset` (`OFFSET` reserved в PostgreSQL).
-- `core/migrations/common/0006_common_embeddings.sql` — векторный модуль (задача 23, [kv-vectorizer.md](kv-vectorizer.md)): `core_embedding_cache(content_hash, embedding_model, dim, vector, created_at)` PK `(content_hash, embedding_model)` для кэша/дедупа hash(text+model); `core_embeddings(id PK, entity_type, entity_id, embedding_model, dim, content_hash, metadata, created_at, updated_at)` — метаданные/модель индекса; `core_vector_index_meta(index_name PK, embedding_model, dim, updated_at)` — активная модель индекса (запрет микса, явный reindex). Портативно SQLite/PG/MySQL, безвредно без фичи; backend-таблица `core_vec_embeddings` (vec0/pgvector) создаётся лениво кодом vectorizer.
+- `core/migrations/common/0006_common_embeddings.sql` — векторный модуль (задача 23, [kv-vectorizer.md](kv-vectorizer.md)): `core_embedding_cache(content_hash, embedding_model, dim, vector, created_at)` PK `(content_hash, embedding_model)` для кэша/дедупа hash(text+model); `core_embeddings(id PK, entity_type, entity_id, embedding_model, dim, content_hash, metadata, status, error, created_at, updated_at)` — метаданные/модель/статус индекса (`indexed|failed|skipped`, failed/skipped строки исключаются из pending до reindex); `core_vector_index_meta(index_name PK, embedding_model, dim, updated_at)` — активная модель индекса (запрет микса, явный reindex). Портативно SQLite/PG/MySQL, безвредно без фичи; backend-таблица `core_vec_embeddings` (vec0/pgvector) создаётся лениво кодом vectorizer.
 - `core/migrations/common/0001_common_core_schema.sql` — 25 таблиц: доменные
   `projects`, `sources`, `chats`, `participants`, `chat_participants`,
   `project_chats`, `project_sources`, `project_participants`, `events`,
@@ -24,6 +24,12 @@ backend-фазы, с checksum-контролем в `_sememory_migrations`:
 - `postgres/00000001_postgres_messages_fts.sql` — generated `tsvector`
   (`russian` + `english`) и GIN.
 - `mysql/00000001_mysql_messages_fts.sql` — FULLTEXT индекс по `text_body`.
+- `sqlite/postgres/mysql/00000002_*_messages_fts_normalized.sql` (задача 19) —
+  FTS/tsvector/FULLTEXT переведены на `COALESCE(NULLIF(normalized_body,''), text_body)`
+  (SQLite FTS5 пересоздан с колонкой `normalized_body` и триггерами; Postgres
+  generated `text_search` пересоздан; MySQL добавлен FULLTEXT по
+  `normalized_body`). Итого на чистой SQLite применяется 7 миграций (5 common +
+  2 sqlite); `core/tests/schema.rs` обновлён. Подробности — [tailer.md](tailer.md).
 - `common/0002_common_plugin_dependencies.sql` — зависимости плагинов (задача 09).
 - `common/0003_common_ai_queue_queue_fields.sql` (задача 13) — `ALTER TABLE
   core_ai_tasks ADD COLUMN` для `updated_at`, `claimed_at`, `claim_token`,
@@ -40,8 +46,9 @@ backend-фазы, с checksum-контролем в `_sememory_migrations`:
   диалектам описаны в [ai.md](ai.md).
 
 Первый интеграционный тест применяет миграции на новой SQLite-БД из временного
-каталога (7 применений: `0001`–`0006` common + backend-FTS `00000001_sqlite_*`)
-и проверяет повторный no-op, 38 таблиц и FK. Env-gated тесты используют
+каталога (8 применений: `0001`–`0006` common + backend-FTS
+`00000001_sqlite_*` + `00000002_sqlite_messages_fts_normalized.sql`) и
+проверяет повторный no-op, 38 таблиц и FK. Env-gated тесты используют
 `SEMEMORY_TEST_PG_URL` и `SEMEMORY_TEST_MYSQL_URL` для миграций, репозиториев и
 поиска; без URL пропускаются.
 
@@ -91,9 +98,13 @@ FK объявлены табличными `FOREIGN KEY (...)` (26 ограни�
 - `SearchProvider` реализован для `DbPool`: SQLite FTS5/BM25, PostgreSQL
   `plainto_tsquery`/`ts_rank`, MySQL FULLTEXT. При ошибке FTS или пустом
   результате FTS-запроса используется медленный параметризованный LIKE
-  fallback.
+  fallback. С задачи 19 и FTS, и LIKE-fallback ищут по
+  `COALESCE(NULLIF(normalized_body,''), text_body)` (нормализованная проекция
+  сессионных сообщений; `search_messages` строит сниппет по ней же).
 - `Hit` включает `event_id`, `score` и `snippet`. Сниппет строится в приложении из
-  `text_body`, с контекстом до 120 символов вокруг первого найденного токена запроса
+  `COALESCE(NULLIF(normalized_body,''), text_body)` (с задачи 19; `search_messages`
+  использует тот же выбор через `mcp::store::get_message_search_body`), с контекстом
+  до 120 символов вокруг первого найденного токена запроса
   (токены очищаются от кавычек/FTS-пунктуации; FTS5-запрос оборачивает каждый токен
   в кавычки).
 - Значения SQL параметризованы; идентификаторы SQL не строятся из входных

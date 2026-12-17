@@ -85,6 +85,20 @@ impl From<sqlx::Error> for VectorizerError {
     }
 }
 
+impl VectorizerError {
+    /// True for permanent input-level provider rejections (HTTP 4xx other than
+    /// 408/429): one bad text should be skipped/marked failed instead of
+    /// poisoning every batch forever. Timeouts, transport errors, 5xx/429 and
+    /// DB/store errors stay retryable and abort the batch without side effects.
+    pub fn is_permanent_input_error(&self) -> bool {
+        matches!(
+            self,
+            VectorizerError::HttpStatus { status, .. }
+                if (400..500).contains(status) && *status != 408 && *status != 429
+        )
+    }
+}
+
 /// Embedding provider abstraction. Implementations may call an HTTP endpoint
 /// (the only v1 implementation) or a deterministic test double.
 #[async_trait]

@@ -15,9 +15,10 @@ license = "Apache-2.0"
 # (`cargo build --no-default-features`, `--all-features`, ...).
 # SQL drivers are never features (see core/Cargo.toml).
 [features]
-default = ["ai", "mcp"]
+default = ["ai", "mcp", "jira"]
 ai = ["se-memory-core/ai"]
 mcp = ["se-memory-core/mcp"]
+jira = ["se-memory-core/jira"]
 kv = ["se-memory-core/kv"]
 vectorizer = ["se-memory-core/vectorizer"]
 vectorizer-sqlite = ["se-memory-core/vectorizer-sqlite"]

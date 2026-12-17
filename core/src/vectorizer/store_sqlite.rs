@@ -228,41 +228,60 @@ impl VectorStore for SqliteVecStore {
         }
         let filtered =
             filter.chat_id.is_some() || filter.project_id.is_some() || filter.entity_type.is_some();
-        let candidates = if filtered {
-            k.saturating_mul(8).clamp(64, 4096)
+        let total_rows: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {VEC_TABLE}"))
+            .fetch_one(pool)
+            .await?;
+        let total = usize::try_from(total_rows.max(0)).unwrap_or(0);
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+        let query_vector = vector_to_json(emb);
+        let mut candidates = if filtered {
+            k.saturating_mul(8).max(64)
         } else {
             k
-        };
-        let rows: Vec<(String, f64, String, String)> = sqlx::query_as(&format!(
-            "SELECT id, distance, embedding_model, metadata FROM {VEC_TABLE} WHERE embedding MATCH ? AND k = ? ORDER BY distance"
-        ))
-        .bind(vector_to_json(emb))
-        .bind(candidates as i64)
-        .fetch_all(pool)
-        .await
-        .map_err(|error| VectorizerError::Store(format!("sqlite-vec knn failed: {error}")))?;
-
-        let mut hits = Vec::new();
-        for (id, distance, model, metadata) in rows {
-            let mut meta: Value = serde_json::from_str(&metadata).unwrap_or_else(|_| json!({}));
-            if let Some(object) = meta.as_object_mut() {
-                object
-                    .entry("embedding_model".to_string())
-                    .or_insert_with(|| Value::String(model.clone()));
-            }
-            if !filter.matches(&meta) {
-                continue;
-            }
-            hits.push(VectorHit {
-                id,
-                score: 1.0 - distance,
-                meta,
-            });
-            if hits.len() >= k {
-                break;
-            }
         }
-        Ok(hits)
+        .clamp(1, total);
+        loop {
+            let rows: Vec<(String, f64, String, String)> = sqlx::query_as(&format!(
+                "SELECT id, distance, embedding_model, metadata FROM {VEC_TABLE} WHERE embedding MATCH ? AND k = ? ORDER BY distance"
+            ))
+            .bind(&query_vector)
+            .bind(candidates as i64)
+            .fetch_all(pool)
+            .await
+            .map_err(|error| VectorizerError::Store(format!("sqlite-vec knn failed: {error}")))?;
+            let mut hits = Vec::new();
+            for (id, distance, model, metadata) in rows {
+                let mut meta: Value = serde_json::from_str(&metadata).unwrap_or_else(|_| json!({}));
+                if let Some(object) = meta.as_object_mut() {
+                    object
+                        .entry("embedding_model".to_string())
+                        .or_insert_with(|| Value::String(model.clone()));
+                }
+                if !filter.matches(&meta) {
+                    continue;
+                }
+                hits.push(VectorHit {
+                    id,
+                    score: 1.0 - distance,
+                    meta,
+                });
+                if hits.len() >= k {
+                    break;
+                }
+            }
+            if hits.len() >= k || candidates >= total {
+                return Ok(hits);
+            }
+            // Exact bounded expansion: double/quadruple the candidate window
+            // until enough matches are found or the whole index was scanned.
+            let next = candidates.saturating_mul(4).max(candidates + 1).min(total);
+            if next == candidates {
+                return Ok(hits);
+            }
+            candidates = next;
+        }
     }
 
     async fn delete(&self, id: &str) -> Result<bool, VectorizerError> {

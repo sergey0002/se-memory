@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
@@ -35,6 +35,15 @@ use super::{
 /// Name of the core message-vector index in `core_vector_index_meta`.
 pub const MESSAGE_INDEX: &str = "messages";
 
+/// Serializes index mutations (process_pending/index_text/backfill/reindex)
+/// across Vectorizer instances in this process. This prevents an in-flight
+/// worker batch from an old model writing a vector after a concurrent reindex
+/// cleared the index (no mixed models / no orphans).
+static INDEX_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Worker cache purge cadence (explicit purge_expired_cache is also public).
+const CACHE_PURGE_INTERVAL: Duration = Duration::from_secs(3600);
+
 /// Result of one indexing/backfill/reindex operation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IndexStats {
@@ -44,8 +53,11 @@ pub struct IndexStats {
     pub cache_hits: usize,
     /// Indexed items whose embedding was fetched from the provider.
     pub embedded: usize,
-    /// Number of provider HTTP calls made (one per uncached batch).
+    /// Number of provider HTTP calls made (batch + per-item fallbacks).
     pub http_requests: usize,
+    /// Messages marked failed/skipped (permanent provider rejection or empty
+    /// text); they are excluded from pending selection until an explicit reindex.
+    pub failed: usize,
 }
 
 impl IndexStats {
@@ -54,6 +66,7 @@ impl IndexStats {
         self.cache_hits += other.cache_hits;
         self.embedded += other.embedded;
         self.http_requests += other.http_requests;
+        self.failed += other.failed;
     }
 }
 
@@ -172,7 +185,8 @@ impl Vectorizer {
     }
 
     /// Index one text/entity with caching and model checks. Writes nothing if
-    /// the embedding provider fails.
+    /// the embedding provider fails. Serialized with worker/reindex via the
+    /// process-wide index write lock.
     pub async fn index_text(
         &self,
         id: &str,
@@ -195,14 +209,17 @@ impl Vectorizer {
                 "embedding provider model must not be empty".into(),
             ));
         }
+        let max_chars = self.config.max_text_chars.max(1) as usize;
+        let text = truncate_text(text, max_chars);
+        let _guard = INDEX_WRITE_LOCK.lock().await;
         let meta = self.ensure_index_compatible().await?;
-        let content_hash = embedding_content_hash(text, &model);
+        let content_hash = embedding_content_hash(&text, &model);
         let mut stats = IndexStats::default();
         let vector = if let Some(cached) = cache_get(&self.pool, &content_hash, &model).await? {
             stats.cache_hits += 1;
             cached
         } else {
-            let vectors = self.provider.embed(&[text.to_string()]).await?;
+            let vectors = self.provider.embed(&[text]).await?;
             stats.http_requests += 1;
             stats.embedded += 1;
             if vectors.len() != 1 {
@@ -226,7 +243,6 @@ impl Vectorizer {
         }
         let dim = vector.len();
         let (entity_type, entity_id, mut meta_value) = prepare_metadata(id, &model, metadata);
-        // Metadata sent to the backend store carries the model for its checks.
         let backend_meta = meta_value.clone();
         self.store.upsert(id, &vector, backend_meta).await?;
         if let Err(error) = ensure_index_meta(&self.pool, MESSAGE_INDEX, &model, dim).await {
@@ -250,7 +266,7 @@ impl Vectorizer {
             let _ = self.store.delete(id).await;
             return Err(error);
         }
-        cache_put(
+        cache_put_best_effort(
             &self.pool,
             &content_hash,
             &model,
@@ -258,7 +274,7 @@ impl Vectorizer {
             &vector_to_json(&vector),
             &now,
         )
-        .await?;
+        .await;
         if let Some(object) = meta_value.as_object_mut() {
             object.insert("id".into(), Value::String(id.to_string()));
         }
@@ -268,8 +284,17 @@ impl Vectorizer {
 
     /// Index up to `limit` committed messages that do not yet have an index
     /// row. Uses one embeddings HTTP batch for all uncached unique texts and
-    /// the persistent `(text, model)` cache for repeats.
+    /// the persistent `(text, model)` cache for repeats. Permanently rejected
+    /// texts (HTTP 4xx except 408/429) are isolated per item, marked failed in
+    /// `core_embeddings` and skipped so they cannot poison later batches;
+    /// empty/whitespace texts are marked skipped; overlong texts are truncated
+    /// to `vectorizer.max_text_chars`.
     pub async fn process_pending(&self, limit: usize) -> Result<IndexStats, VectorizerError> {
+        let _guard = INDEX_WRITE_LOCK.lock().await;
+        self.process_pending_inner(limit).await
+    }
+
+    async fn process_pending_inner(&self, limit: usize) -> Result<IndexStats, VectorizerError> {
         if limit == 0 {
             return Ok(IndexStats::default());
         }
@@ -284,16 +309,54 @@ impl Vectorizer {
         if pending.is_empty() {
             return Ok(IndexStats::default());
         }
+        let max_chars = self.config.max_text_chars.max(1) as usize;
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut stats = IndexStats::default();
+
+        // Empty/whitespace-only messages are marked skipped permanently so
+        // they never fill the pending window or block following messages.
+        let mut active: Vec<(&PendingMessage, String)> = Vec::new();
+        for message in &pending {
+            if message.text.trim().is_empty() {
+                let hash = embedding_content_hash(&message.text, &model);
+                let metadata = message_metadata(message, &model);
+                mark_embedding_status(
+                    &self.pool,
+                    &message.event_id,
+                    &message.event_id,
+                    &model,
+                    &hash,
+                    &metadata,
+                    "skipped",
+                    Some("empty text"),
+                    &now,
+                )
+                .await?;
+                tracing::warn!(
+                    plugin = "core",
+                    module = "vectorizer",
+                    event_id = %message.event_id,
+                    "vectorizer skipped empty message text"
+                );
+                stats.failed += 1;
+                continue;
+            }
+            let text = truncate_text(&message.text, max_chars);
+            active.push((message, text));
+        }
+        if active.is_empty() {
+            return Ok(stats);
+        }
 
         // Group unique content hashes, preserving first-seen order for a
         // deterministic HTTP batch.
-        let mut hash_of: Vec<String> = Vec::with_capacity(pending.len());
+        let mut hash_of: Vec<String> = Vec::with_capacity(active.len());
         let mut unique_order: Vec<String> = Vec::new();
         let mut unique_texts: HashMap<String, String> = HashMap::new();
-        for message in &pending {
-            let hash = embedding_content_hash(&message.text, &model);
+        for (_message, text) in &active {
+            let hash = embedding_content_hash(text, &model);
             if !unique_texts.contains_key(&hash) {
-                unique_texts.insert(hash.clone(), message.text.clone());
+                unique_texts.insert(hash.clone(), text.clone());
                 unique_order.push(hash.clone());
             }
             hash_of.push(hash);
@@ -309,37 +372,74 @@ impl Vectorizer {
                 missing_hashes.push(hash.clone());
             }
         }
-        let mut stats = IndexStats::default();
         let mut new_vectors: HashMap<String, Vec<f32>> = HashMap::new();
+        let mut failed_hashes: HashMap<String, VectorizerError> = HashMap::new();
         if !missing_hashes.is_empty() {
             let inputs: Vec<String> = missing_hashes
                 .iter()
                 .map(|hash| unique_texts.get(hash).cloned().unwrap_or_default())
                 .collect();
-            // Provider failure returns before any DB/index write.
-            let returned = self.provider.embed(&inputs).await?;
-            stats.http_requests += 1;
-            if returned.len() != missing_hashes.len() {
-                return Err(VectorizerError::InvalidResponse(format!(
-                    "expected {} embeddings, got {}",
-                    missing_hashes.len(),
-                    returned.len()
-                )));
-            }
-            let mut dim: Option<usize> = None;
-            for (hash, vector) in missing_hashes.iter().zip(returned) {
-                validate_vector(&vector)?;
-                if let Some(expected) = dim
-                    && expected != vector.len()
-                {
-                    return Err(VectorizerError::InvalidResponse(format!(
-                        "inconsistent embedding dimensions in batch: {expected} vs {}",
-                        vector.len()
-                    )));
+            match self.provider.embed(&inputs).await {
+                Ok(returned) => {
+                    stats.http_requests += 1;
+                    validate_returned_batch(
+                        &missing_hashes,
+                        returned,
+                        &mut vectors,
+                        &mut new_vectors,
+                    )?;
                 }
-                dim = Some(vector.len());
-                vectors.insert(hash.clone(), vector.clone());
-                new_vectors.insert(hash.clone(), vector);
+                Err(error) if error.is_permanent_input_error() => {
+                    // Isolate permanently rejected inputs one by one so one
+                    // poison text cannot block the rest of the batch. Retryable
+                    // errors still abort before any write.
+                    stats.http_requests += 1;
+                    for (hash, text) in missing_hashes.iter().zip(inputs.iter()) {
+                        match self.provider.embed(std::slice::from_ref(text)).await {
+                            Ok(returned) => {
+                                stats.http_requests += 1;
+                                let mut item_vectors = HashMap::new();
+                                let mut item_new = HashMap::new();
+                                match validate_returned_batch(
+                                    std::slice::from_ref(hash),
+                                    returned,
+                                    &mut item_vectors,
+                                    &mut item_new,
+                                ) {
+                                    Ok(()) => {
+                                        vectors.extend(item_vectors);
+                                        new_vectors.extend(item_new);
+                                    }
+                                    Err(item_error) => {
+                                        tracing::warn!(
+                                            plugin = "core",
+                                            module = "vectorizer",
+                                            embedding_model = %model,
+                                            content_hash = %hash,
+                                            error = %item_error,
+                                            "vectorizer skipped invalid per-item embedding response"
+                                        );
+                                        failed_hashes.insert(hash.clone(), item_error);
+                                    }
+                                }
+                            }
+                            Err(item_error) if item_error.is_permanent_input_error() => {
+                                stats.http_requests += 1;
+                                tracing::warn!(
+                                    plugin = "core",
+                                    module = "vectorizer",
+                                    embedding_model = %model,
+                                    content_hash = %hash,
+                                    error = %item_error,
+                                    "vectorizer skipped permanently rejected message text"
+                                );
+                                failed_hashes.insert(hash.clone(), item_error);
+                            }
+                            Err(item_error) => return Err(item_error),
+                        }
+                    }
+                }
+                Err(error) => return Err(error),
             }
         }
 
@@ -366,29 +466,61 @@ impl Vectorizer {
             }
         }
 
-        let now = chrono::Utc::now().to_rfc3339();
         let mut written_hashes: HashSet<String> = HashSet::new();
-        for (message, hash) in pending.iter().zip(hash_of.iter()) {
+        for (index, (message, _text)) in active.iter().enumerate() {
+            let hash = &hash_of[index];
+            if let Some(error) = failed_hashes.get(hash) {
+                let metadata = message_metadata(message, &model);
+                mark_embedding_status(
+                    &self.pool,
+                    &message.event_id,
+                    &message.event_id,
+                    &model,
+                    hash,
+                    &metadata,
+                    "failed",
+                    Some(&error.to_string()),
+                    &now,
+                )
+                .await?;
+                stats.failed += 1;
+                continue;
+            }
             let vector = vectors.get(hash).ok_or_else(|| {
                 VectorizerError::InvalidResponse("missing embedding for pending message".into())
             })?;
             let metadata = message_metadata(message, &model);
-            self.store
+            if let Err(error) = self
+                .store
                 .upsert(&message.event_id, vector, metadata.clone())
+                .await
+            {
+                let _ = self.store.delete(&message.event_id).await;
+                return Err(error);
+            }
+            let write_result: Result<(), VectorizerError> = async {
+                ensure_index_meta(&self.pool, MESSAGE_INDEX, &model, vector.len()).await?;
+                upsert_embedding_row(
+                    &self.pool,
+                    &message.event_id,
+                    "message",
+                    &message.event_id,
+                    &model,
+                    vector.len(),
+                    hash,
+                    &metadata,
+                    &now,
+                )
                 .await?;
-            ensure_index_meta(&self.pool, MESSAGE_INDEX, &model, vector.len()).await?;
-            upsert_embedding_row(
-                &self.pool,
-                &message.event_id,
-                "message",
-                &message.event_id,
-                &model,
-                vector.len(),
-                hash,
-                &metadata,
-                &now,
-            )
-            .await?;
+                Ok(())
+            }
+            .await;
+            if let Err(error) = write_result {
+                // Remove the backend vector so no orphan remains when the
+                // metadata write fails mid-batch.
+                let _ = self.store.delete(&message.event_id).await;
+                return Err(error);
+            }
             if !new_vectors.contains_key(hash) {
                 stats.cache_hits += 1;
             } else {
@@ -396,7 +528,8 @@ impl Vectorizer {
             }
             if new_vectors.contains_key(hash) && written_hashes.insert(hash.clone()) {
                 let vector_json = vector_to_json(vector);
-                cache_put(&self.pool, hash, &model, vector.len(), &vector_json, &now).await?;
+                cache_put_best_effort(&self.pool, hash, &model, vector.len(), &vector_json, &now)
+                    .await;
             }
             stats.processed += 1;
         }
@@ -406,6 +539,11 @@ impl Vectorizer {
     /// Explicit index backfill operation: process pending messages in batches
     /// up to `max_messages` (0 means no limit).
     pub async fn backfill(&self, max_messages: usize) -> Result<IndexStats, VectorizerError> {
+        let _guard = INDEX_WRITE_LOCK.lock().await;
+        self.backfill_inner(max_messages).await
+    }
+
+    async fn backfill_inner(&self, max_messages: usize) -> Result<IndexStats, VectorizerError> {
         let limit = if max_messages == 0 {
             usize::MAX
         } else {
@@ -413,24 +551,29 @@ impl Vectorizer {
         };
         let batch = (self.config.batch_size as usize).max(1);
         let mut total = IndexStats::default();
-        while total.processed < limit {
-            let chunk = batch.min(limit - total.processed);
-            let stats = self.process_pending(chunk).await?;
-            let processed = stats.processed;
-            if processed == 0 {
+        loop {
+            let done = total.processed + total.failed;
+            if done >= limit {
+                break;
+            }
+            let chunk = batch.min(limit - done);
+            let stats = self.process_pending_inner(chunk).await?;
+            let handled = stats.processed + stats.failed;
+            if handled == 0 {
                 break;
             }
             total.add(stats);
-            if processed < chunk {
+            if handled < chunk {
                 break;
             }
         }
         Ok(total)
     }
 
-    /// Explicit full reindex with the provider's current model. Clears the old
-    /// vector table and embedding rows first, so vectors from different models
-    /// never coexist. `max_messages = 0` reindexes all pending messages.
+    /// Explicit full reindex with the provider's current model. Serialized
+    /// against worker/in-flight batches by the process-wide write lock; clears
+    /// the old vector table and embedding rows first, so vectors from different
+    /// models never coexist. `max_messages = 0` reindexes all pending messages.
     pub async fn reindex(&self, max_messages: usize) -> Result<IndexStats, VectorizerError> {
         let model = self.model().trim();
         if model.is_empty() {
@@ -438,10 +581,23 @@ impl Vectorizer {
                 "embedding provider model must not be empty".into(),
             ));
         }
+        let _guard = INDEX_WRITE_LOCK.lock().await;
         delete_all_embeddings(&self.pool).await?;
         self.store.clear().await?;
         delete_index_meta(&self.pool, MESSAGE_INDEX).await?;
-        self.backfill(max_messages).await
+        self.backfill_inner(max_messages).await
+    }
+
+    /// Delete cached embeddings older than `vectorizer.cache_ttl_days`
+    /// (`0` disables purging). Also called periodically by the worker.
+    pub async fn purge_expired_cache(&self) -> Result<usize, VectorizerError> {
+        let ttl_days = self.config.cache_ttl_days;
+        if ttl_days == 0 {
+            return Ok(0);
+        }
+        let cutoff =
+            (chrono::Utc::now() - chrono::Duration::days(i64::from(ttl_days))).to_rfc3339();
+        delete_expired_cache(&self.pool, &cutoff).await
     }
 
     /// Embed a query text (cached by hash(text+model)) and return its vector.
@@ -472,7 +628,7 @@ impl Vectorizer {
         let vector = vectors.into_iter().next().unwrap_or_default();
         validate_vector(&vector)?;
         let now = chrono::Utc::now().to_rfc3339();
-        cache_put(
+        cache_put_best_effort(
             &self.pool,
             &hash,
             &model,
@@ -480,7 +636,7 @@ impl Vectorizer {
             &vector_to_json(&vector),
             &now,
         )
-        .await?;
+        .await;
         Ok(vector)
     }
 
@@ -514,25 +670,45 @@ impl Vectorizer {
 
     async fn worker_loop(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         let batch = (self.config.batch_size as usize).max(1);
+        let mut last_purge: Option<Instant> = None;
         loop {
             if *shutdown.borrow() {
                 break;
+            }
+            if last_purge.is_none_or(|at| at.elapsed() >= CACHE_PURGE_INTERVAL) {
+                match self.purge_expired_cache().await {
+                    Ok(purged) if purged > 0 => tracing::debug!(
+                        plugin = "core",
+                        module = "vectorizer",
+                        purged,
+                        "vectorizer purged expired embedding cache rows"
+                    ),
+                    Ok(_) => {}
+                    Err(error) => tracing::warn!(
+                        plugin = "core",
+                        module = "vectorizer",
+                        error = %error,
+                        "vectorizer cache purge failed"
+                    ),
+                }
+                last_purge = Some(Instant::now());
             }
             loop {
                 if *shutdown.borrow() {
                     return;
                 }
                 match self.process_pending(batch).await {
-                    Ok(stats) if stats.processed > 0 => {
+                    Ok(stats) if stats.processed + stats.failed > 0 => {
                         tracing::debug!(
                             plugin = "core",
                             module = "vectorizer",
                             processed = stats.processed,
+                            failed = stats.failed,
                             cache_hits = stats.cache_hits,
                             embedded = stats.embedded,
                             "vectorizer indexed batch"
                         );
-                        if stats.processed < batch {
+                        if stats.processed + stats.failed < batch {
                             break;
                         }
                     }
@@ -715,6 +891,67 @@ fn message_metadata(message: &PendingMessage, model: &str) -> Value {
         "origin_server_ts": message.origin_server_ts,
         "embedding_model": model,
     })
+}
+
+fn truncate_text(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    match text.char_indices().nth(max_chars) {
+        Some((byte_index, _)) => text[..byte_index].to_string(),
+        None => text.to_string(),
+    }
+}
+
+fn validate_returned_batch(
+    missing_hashes: &[String],
+    returned: Vec<Vec<f32>>,
+    vectors: &mut HashMap<String, Vec<f32>>,
+    new_vectors: &mut HashMap<String, Vec<f32>>,
+) -> Result<(), VectorizerError> {
+    if returned.len() != missing_hashes.len() {
+        return Err(VectorizerError::InvalidResponse(format!(
+            "expected {} embeddings, got {}",
+            missing_hashes.len(),
+            returned.len()
+        )));
+    }
+    let mut dim: Option<usize> = None;
+    for (hash, vector) in missing_hashes.iter().zip(returned) {
+        validate_vector(&vector)?;
+        if let Some(expected) = dim
+            && expected != vector.len()
+        {
+            return Err(VectorizerError::InvalidResponse(format!(
+                "inconsistent embedding dimensions in batch: {expected} vs {}",
+                vector.len()
+            )));
+        }
+        dim = Some(vector.len());
+        vectors.insert(hash.clone(), vector.clone());
+        new_vectors.insert(hash.clone(), vector);
+    }
+    Ok(())
+}
+
+async fn cache_put_best_effort(
+    pool: &DbPool,
+    content_hash: &str,
+    model: &str,
+    dim: usize,
+    vector_json: &str,
+    now: &str,
+) {
+    if let Err(error) = cache_put(pool, content_hash, model, dim, vector_json, now).await {
+        tracing::warn!(
+            plugin = "core",
+            module = "vectorizer",
+            embedding_model = %model,
+            content_hash = %content_hash,
+            error = %error,
+            "vectorizer cache write failed; indexing continues without cache entry"
+        );
+    }
 }
 
 async fn get_index_meta(
@@ -990,13 +1227,15 @@ async fn upsert_embedding_row(
                 "dim",
                 "content_hash",
                 "metadata",
+                "status",
+                "error",
                 "updated_at",
             ],
             false,
         )
         .map_err(|error| VectorizerError::Db(error.to_string()))?;
     let sql = format!(
-        "INSERT INTO core_embeddings (id, entity_type, entity_id, embedding_model, dim, content_hash, metadata, created_at, updated_at) VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}) {conflict}",
+        "INSERT INTO core_embeddings (id, entity_type, entity_id, embedding_model, dim, content_hash, metadata, status, error, created_at, updated_at) VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}) {conflict}",
         dialect.placeholder(1),
         dialect.placeholder(2),
         dialect.placeholder(3),
@@ -1006,9 +1245,12 @@ async fn upsert_embedding_row(
         dialect.placeholder(7),
         dialect.placeholder(8),
         dialect.placeholder(9),
+        dialect.placeholder(10),
+        dialect.placeholder(11),
     );
     let metadata_json = serde_json::to_string(metadata).unwrap_or_else(|_| "{}".to_string());
     let dim_i64 = i64::try_from(dim).unwrap_or(i64::MAX);
+    let error: Option<String> = None;
     match pool {
         DbPool::Sqlite(p) => {
             sqlx::query(&sql)
@@ -1019,6 +1261,8 @@ async fn upsert_embedding_row(
                 .bind(dim_i64)
                 .bind(content_hash)
                 .bind(metadata_json)
+                .bind("indexed")
+                .bind(error)
                 .bind(now)
                 .bind(now)
                 .execute(p)
@@ -1033,6 +1277,8 @@ async fn upsert_embedding_row(
                 .bind(dim_i64)
                 .bind(content_hash)
                 .bind(metadata_json)
+                .bind("indexed")
+                .bind(error)
                 .bind(now)
                 .bind(now)
                 .execute(p)
@@ -1047,6 +1293,8 @@ async fn upsert_embedding_row(
                 .bind(dim_i64)
                 .bind(content_hash)
                 .bind(metadata_json)
+                .bind("indexed")
+                .bind(error)
                 .bind(now)
                 .bind(now)
                 .execute(p)
@@ -1054,6 +1302,131 @@ async fn upsert_embedding_row(
         }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn mark_embedding_status(
+    pool: &DbPool,
+    id: &str,
+    entity_id: &str,
+    model: &str,
+    content_hash: &str,
+    metadata: &Value,
+    status: &str,
+    error: Option<&str>,
+    now: &str,
+) -> Result<(), VectorizerError> {
+    let dialect = pool.dialect();
+    let (_, conflict) = dialect
+        .upsert_clause(
+            &["id"],
+            &[
+                "entity_type",
+                "entity_id",
+                "embedding_model",
+                "dim",
+                "content_hash",
+                "metadata",
+                "status",
+                "error",
+                "updated_at",
+            ],
+            false,
+        )
+        .map_err(|error| VectorizerError::Db(error.to_string()))?;
+    let sql = format!(
+        "INSERT INTO core_embeddings (id, entity_type, entity_id, embedding_model, dim, content_hash, metadata, status, error, created_at, updated_at) VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}) {conflict}",
+        dialect.placeholder(1),
+        dialect.placeholder(2),
+        dialect.placeholder(3),
+        dialect.placeholder(4),
+        dialect.placeholder(5),
+        dialect.placeholder(6),
+        dialect.placeholder(7),
+        dialect.placeholder(8),
+        dialect.placeholder(9),
+        dialect.placeholder(10),
+        dialect.placeholder(11),
+    );
+    let metadata_json = serde_json::to_string(metadata).unwrap_or_else(|_| "{}".to_string());
+    let error_text = error.map(|text| truncate_text(text, 500));
+    match pool {
+        DbPool::Sqlite(p) => {
+            sqlx::query(&sql)
+                .bind(id)
+                .bind("message")
+                .bind(entity_id)
+                .bind(model)
+                .bind(0_i64)
+                .bind(content_hash)
+                .bind(metadata_json)
+                .bind(status)
+                .bind(error_text)
+                .bind(now)
+                .bind(now)
+                .execute(p)
+                .await?;
+        }
+        DbPool::Postgres(p) => {
+            sqlx::query(&sql)
+                .bind(id)
+                .bind("message")
+                .bind(entity_id)
+                .bind(model)
+                .bind(0_i64)
+                .bind(content_hash)
+                .bind(metadata_json)
+                .bind(status)
+                .bind(error_text)
+                .bind(now)
+                .bind(now)
+                .execute(p)
+                .await?;
+        }
+        DbPool::MySql(p) => {
+            sqlx::query(&sql)
+                .bind(id)
+                .bind("message")
+                .bind(entity_id)
+                .bind(model)
+                .bind(0_i64)
+                .bind(content_hash)
+                .bind(metadata_json)
+                .bind(status)
+                .bind(error_text)
+                .bind(now)
+                .bind(now)
+                .execute(p)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn delete_expired_cache(pool: &DbPool, cutoff: &str) -> Result<usize, VectorizerError> {
+    let dialect = pool.dialect();
+    let sql = format!(
+        "DELETE FROM core_embedding_cache WHERE created_at < {}",
+        dialect.placeholder(1)
+    );
+    let rows = match pool {
+        DbPool::Sqlite(p) => sqlx::query(&sql)
+            .bind(cutoff)
+            .execute(p)
+            .await?
+            .rows_affected(),
+        DbPool::Postgres(p) => sqlx::query(&sql)
+            .bind(cutoff)
+            .execute(p)
+            .await?
+            .rows_affected(),
+        DbPool::MySql(p) => sqlx::query(&sql)
+            .bind(cutoff)
+            .execute(p)
+            .await?
+            .rows_affected(),
+    };
+    Ok(rows as usize)
 }
 
 async fn delete_all_embeddings(pool: &DbPool) -> Result<(), VectorizerError> {

@@ -247,3 +247,13 @@ warnings`, `cargo check --offline --locked --no-default-features`.
 реализует API/оркестратор, не CLI), импортёры — задача 22. В `.gitignore`
 кроме negation для `matrix_connectors/telegram/**` добавлены игноры
 рантайм-артефактов моста (`*.db*`, `*.sqlite*`, `*.session`, `*.log`, `bin/`).
+
+## Jira polling-коннектор (задача 26)
+
+Builtin Jira-драйвер `core/src/jira.rs` (feature `jira`, ветка
+`feat/26-jira`) реализует `ConnectorDriver` (`start`/`status`/`stop`;
+диапазонный `backfill()` возвращает `UnsupportedMode`, MVP — polling-only) и
+работает отдельным polling-циклом в `serve`, не через очередь
+`core_backfill_jobs`: per-issue курсор хранится в `chats.backfill_cursor`
+(epoch ms `updated`), детерминированные `event_id`/идемпотентность — ingest
+задачи 04. Подробности, креды/endpoints и ограничения — [jira.md](jira.md).
