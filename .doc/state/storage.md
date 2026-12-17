@@ -30,7 +30,11 @@
 - SQLite: путь `db.sqlite.path` (при необходимости создаётся родительский
   каталог), `create_if_missing`, `journal_mode=WAL|DELETE` по `db.sqlite.wal`,
   `synchronous=NORMAL`, `busy_timeout=5000 мс`, после каждого connect —
-  `PRAGMA foreign_keys = ON` через `after_connect`.
+  `PRAGMA foreign_keys = ON` через `after_connect`. При feature
+  `vectorizer-sqlite` (задача 23) до `connect_with` вызывается
+  `register_sqlite_vec_once()` (`sqlite3_auto_extension` для `sqlite-vec
+  0.1.9`), поэтому каждое соединение пула получает `vec0`/`vec_version()`;
+  подробности — [kv-vectorizer.md](kv-vectorizer.md).
 - PostgreSQL: URL из env-переменной, названной `db.postgres.url_env` (дефолт
   `PG_URL`); pool из `db.postgres.pool` (кламп 2–5); `after_connect` проверяет
   соединение запросом `SELECT 1` (шов аудита A7). MySQL: URL из
@@ -189,7 +193,8 @@ FTS5/tsvector/FULLTEXT per backend, `Repository` и `SearchProvider` в
 - MCP API/tools поверх read/search primitives — задача 15.
 - Backfill API — задача 21, Plugin API/mapper — задача 10 ([plugin-api.md](plugin-api.md)), MCP API/tools —
   задачи 15–16; plugin lifecycle loader реализован в задаче 09.
-- `sqlite-vec` per-connection регистрация — место в `after_connect` готово
-  (шов), сама регистрация — задача 23.
+- `sqlite-vec` per-connection регистрация реализована в задаче 23 через
+  `sqlite3_auto_extension` перед открытием пула (`vectorizer-sqlite`); см.
+  [kv-vectorizer.md](kv-vectorizer.md).
 - PostgreSQL/MySQL connect на реальных стендах локально не проверялся (нет
   заданных тестовых URL); проверка — CI matrix.

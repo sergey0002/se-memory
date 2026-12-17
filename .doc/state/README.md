@@ -2,7 +2,7 @@
 
 **Правило:** файлы в этом каталоге всегда отражают *фактическое* состояние кода в репозитории, а не планы из `.doc/plan/`. Если код изменился — обнови соответствующий state-файл в том же коммите. Не пиши сюда то, чего в коде нет: нереализованное помечай явно как «не реализовано» со ссылкой на задачу плана.
 
-**Обновлено:** задачи 05–14 (CS ingest, HS-shim, Hook Engine, plugin loader, Plugin API/mapper, demo_echo, AI-клиент, AI-очередь/воркеры, declarative AI-плагин `ai_summarizer`), 15–16 (MCP core tools, проекты/статистика, declarative plugin-tools), 18 (сессионный слой/bindings/MCP scope), 21 (backfill jobs API, ConnectorDriver, cron gap-fill) и 25 (модуль media), ветка `feat/18-sessions`.
+**Обновлено:** задачи 05–14 (CS ingest, HS-shim, Hook Engine, plugin loader, Plugin API/mapper, demo_echo, AI-клиент, AI-очередь/воркеры, declarative AI-плагин `ai_summarizer`), 15–16 (MCP core tools, проекты/статистика, declarative plugin-tools), 18 (сессионный слой/bindings/MCP scope), 21 (backfill jobs API, ConnectorDriver, cron gap-fill), 23 (модули kv/vectorizer) и 25 (модуль media), ветка `feat/23-kv-vectorizer`.
 
 ## Домены
 
@@ -19,6 +19,7 @@
 | [matrix-cs-ingest.md](matrix-cs-ingest.md) | CS API sink, appservice auth/registry и идемпотентность send | Реализовано в задаче 05 |
 | [hs-shim.md](hs-shim.md) | Matrix homeserver shim, media upload/download и локальный CAS; живой mautrix-гейт | Shim реализован в задаче 06; фаза A ожидает стенд задачи 07 |
 | [media.md](media.md) | Опциональный модуль `media`: feature flag, WebP-превью, метаданные и post-commit триггер `attachment.stored` | Реализовано в задаче 25; ffmpeg/видео duration и транскрипция не входят |
+| [kv-vectorizer.md](kv-vectorizer.md) | Опциональные модули `kv` (redb, бенчмарк vs sled) и `vectorizer`: гейт sqlite-vec (GO), трейты `KvStore`/`EmbeddingProvider`/`VectorStore`, HTTP-эмбеддинги через `ai.base_url`, кэш/дедуп, воркер/hook, backfill/reindex без микса моделей, common-таблицы 0006, feature flags | Реализовано в задаче 23; PG/pgvector и Qdrant компилируются, live-стендов нет; semantic (24) использует модуль |
 | [ai.md](ai.md) | AI-клиент и очередь: feature `ai`/reqwest, конфиг `ai.*`, ключ из env, override модели/json_mode, prompt-плейсхолдеры, HTTP `chat/completions`, `prompt_hash`, `core_ai_tasks`/дедуп/кэш, воркеры/claim, rate-limit, retry/backoff, persistent batch/cron, declarative hooks, плагин `ai_summarizer` (source/enabled overrides, лог enqueue) | Реализовано в задачах 12–14 |
 | [mcp.md](mcp.md) | MCP-сервер rmcp (stdio + Streamable HTTP с bearer и per-session bindings `/mcp/s/{token}`), read-only core tools v1 (12, включая `get_project_stats` и `session_whoami`), проектные фильтры, declarative plugin-tools и registry, лимиты/курсоры/проекции, SearchProvider-поиск | Реализовано в задачах 15–16, 18 (bindings/scope); session-tools (20), semantic (24), замер JOIN §21.4 (28) отложены |
 | [backfill.md](backfill.md) | Backfill API на `api_port` с bearer, `ConnectorDriver`/`driver.yaml` (`admin_api|command|config_only`), fixture/mautrix драйверы, очередь джоб с курсором и watermark X-S7, дозирование `batch_pause_ms`, cron gap-fill, бандл `matrix_connectors/telegram/` | Реализовано в задаче 21; живого mautrix/Telegram стенда нет (FR-2.5 ограничение), CLI `backfill` и импортёры — задача 22 |

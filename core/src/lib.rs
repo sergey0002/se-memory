@@ -21,6 +21,8 @@ pub mod config;
 pub mod db;
 pub mod hooks;
 pub mod ingest;
+#[cfg(feature = "kv")]
+pub mod kv;
 pub mod logging;
 #[cfg(feature = "mcp")]
 pub mod mcp;
@@ -33,6 +35,8 @@ pub mod projects;
 pub mod repo;
 pub mod sessions;
 pub mod sink;
+#[cfg(feature = "vectorizer-base")]
+pub mod vectorizer;
 
 #[cfg(feature = "ai")]
 pub use ai::{
