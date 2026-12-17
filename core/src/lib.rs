@@ -22,7 +22,9 @@ pub mod mcp;
 #[cfg(feature = "media")]
 pub mod media;
 pub mod plugin_api;
+pub mod plugin_tools;
 pub mod plugins;
+pub mod projects;
 pub mod repo;
 pub mod sink;
 

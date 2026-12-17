@@ -135,6 +135,43 @@ pub struct BackfillJob {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectStatsTotals {
+    pub messages: i64,
+    pub chars: i64,
+    pub first_ts: Option<i64>,
+    pub last_ts: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectParticipantStats {
+    pub participant_id: String,
+    pub display_name: Option<String>,
+    pub username: Option<String>,
+    pub messages: i64,
+    pub chars: i64,
+    pub first_ts: i64,
+    pub last_ts: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectChatStats {
+    pub chat_id: String,
+    pub source_id: String,
+    pub title: Option<String>,
+    pub messages: i64,
+    pub chars: i64,
+    pub first_ts: i64,
+    pub last_ts: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectStats {
+    pub totals: ProjectStatsTotals,
+    pub participants: Vec<ProjectParticipantStats>,
+    pub top_chats: Vec<ProjectChatStats>,
+}
+
 const MESSAGE_COLUMNS: &str = "m.event_id, m.chat_id, m.sender_id, m.origin_server_ts, m.msg_type, m.text_body, m.reply_to_event_id, m.thread_root_id, m.is_edited, m.is_deleted, m.edit_ts, m.provenance, m.project_id, m.metadata";
 
 type MessageRow = (
@@ -172,6 +209,9 @@ type BackfillJobRow = (
     String,
     String,
 );
+type ProjectParticipantRow = (String, Option<String>, Option<String>, i64, i64, i64, i64);
+type ProjectChatRow = (String, String, Option<String>, i64, i64, i64, i64);
+type ProjectTotalsRow = (i64, i64, Option<i64>, Option<i64>);
 
 fn message_from_row(row: MessageRow) -> Message {
     Message {
@@ -502,17 +542,27 @@ pub async fn replies_to(
 pub async fn list_participants(
     pool: &DbPool,
     chat_id: &str,
+    project_id: Option<&str>,
     limit: i64,
 ) -> Result<Vec<ParticipantSummary>, RepoError> {
     let d = pool.dialect();
     let sql = format!(
         "SELECT p.participant_id, p.display_name, p.username, p.is_bot, cp.role \
          FROM chat_participants cp JOIN participants p ON p.participant_id = cp.participant_id \
-         WHERE cp.chat_id = {} ORDER BY p.participant_id LIMIT {}",
+         WHERE cp.chat_id = {} \
+           AND ({} IS NULL OR EXISTS (SELECT 1 FROM project_chats pc WHERE pc.chat_id = cp.chat_id AND pc.project_id = {})) \
+         ORDER BY p.participant_id LIMIT {}",
         p(d, 1),
-        p(d, 2)
+        p(d, 2),
+        p(d, 3),
+        p(d, 4)
     );
-    let rows: Vec<ParticipantRow> = fetch_all_rows!(pool, &sql, ParticipantRow, [chat_id, limit]);
+    let rows: Vec<ParticipantRow> = fetch_all_rows!(
+        pool,
+        &sql,
+        ParticipantRow,
+        [chat_id, project_id, project_id, limit]
+    );
     Ok(rows
         .into_iter()
         .map(
@@ -574,26 +624,181 @@ pub async fn chat_project_ids(pool: &DbPool, chat_id: &str) -> Result<Vec<String
     Ok(rows)
 }
 
+pub async fn chat_in_project(
+    pool: &DbPool,
+    chat_id: &str,
+    project_id: &str,
+) -> Result<bool, RepoError> {
+    let d = pool.dialect();
+    let sql = format!(
+        "SELECT COUNT(*) FROM project_chats WHERE chat_id = {} AND project_id = {}",
+        p(d, 1),
+        p(d, 2)
+    );
+    let count = fetch_one_scalar!(pool, &sql, i64, [chat_id, project_id]);
+    Ok(count > 0)
+}
+
+fn chars_sum_expression(dialect: Dialect) -> String {
+    match dialect {
+        Dialect::MySql => "CAST(COALESCE(SUM(CASE WHEN m.text_body IS NULL THEN 0 ELSE CHAR_LENGTH(m.text_body) END), 0) AS SIGNED)".to_string(),
+        Dialect::Postgres => "CAST(COALESCE(SUM(CASE WHEN m.text_body IS NULL THEN 0 ELSE LENGTH(m.text_body) END), 0) AS BIGINT)".to_string(),
+        Dialect::Sqlite => "COALESCE(SUM(CASE WHEN m.text_body IS NULL THEN 0 ELSE LENGTH(m.text_body) END), 0)".to_string(),
+    }
+}
+
+/// §13.2 project contribution stats. All queries filter through
+/// `project_chats` (so multi-project chats count in each linked project) and
+/// exclude deleted messages; date bounds are inclusive. `chars` is measured in
+/// characters with a dialect-specific function (`length` on SQLite/PostgreSQL,
+/// `CHAR_LENGTH` on MySQL).
+pub async fn get_project_stats(
+    pool: &DbPool,
+    project_id: &str,
+    from_ts: Option<i64>,
+    to_ts: Option<i64>,
+    top_chat_limit: i64,
+) -> Result<ProjectStats, RepoError> {
+    let d = pool.dialect();
+    let chars = chars_sum_expression(d);
+    let totals_sql = format!(
+        "SELECT COUNT(*), {chars}, MIN(m.origin_server_ts), MAX(m.origin_server_ts) \
+         FROM messages m JOIN project_chats pc ON pc.chat_id = m.chat_id \
+         WHERE pc.project_id = {} AND NOT m.is_deleted \
+           AND ({} IS NULL OR m.origin_server_ts >= {}) \
+           AND ({} IS NULL OR m.origin_server_ts <= {})",
+        p(d, 1),
+        p(d, 2),
+        p(d, 3),
+        p(d, 4),
+        p(d, 5)
+    );
+    let totals_row: ProjectTotalsRow = fetch_optional_row!(
+        pool,
+        &totals_sql,
+        ProjectTotalsRow,
+        [project_id, from_ts, from_ts, to_ts, to_ts]
+    )
+    .ok_or_else(|| RepoError::Sqlx(sqlx::Error::RowNotFound))?;
+    let totals = ProjectStatsTotals {
+        messages: totals_row.0,
+        chars: totals_row.1,
+        first_ts: totals_row.2,
+        last_ts: totals_row.3,
+    };
+
+    let participants_sql = format!(
+        "SELECT p.participant_id, p.display_name, p.username, COUNT(*) AS messages, {chars}, \
+                MIN(m.origin_server_ts), MAX(m.origin_server_ts) \
+         FROM messages m \
+         JOIN project_chats pc ON pc.chat_id = m.chat_id \
+         JOIN participants p ON p.participant_id = m.sender_id \
+         WHERE pc.project_id = {} AND NOT m.is_deleted \
+           AND ({} IS NULL OR m.origin_server_ts >= {}) \
+           AND ({} IS NULL OR m.origin_server_ts <= {}) \
+         GROUP BY p.participant_id, p.display_name, p.username \
+         ORDER BY messages DESC, p.participant_id ASC",
+        p(d, 1),
+        p(d, 2),
+        p(d, 3),
+        p(d, 4),
+        p(d, 5)
+    );
+    let participant_rows: Vec<ProjectParticipantRow> = fetch_all_rows!(
+        pool,
+        &participants_sql,
+        ProjectParticipantRow,
+        [project_id, from_ts, from_ts, to_ts, to_ts]
+    );
+    let participants = participant_rows
+        .into_iter()
+        .map(
+            |(participant_id, display_name, username, messages, chars, first_ts, last_ts)| {
+                ProjectParticipantStats {
+                    participant_id,
+                    display_name,
+                    username,
+                    messages,
+                    chars,
+                    first_ts,
+                    last_ts,
+                }
+            },
+        )
+        .collect();
+
+    let chats_sql = format!(
+        "SELECT c.chat_id, c.source_id, c.title, COUNT(*) AS messages, {chars}, \
+                MIN(m.origin_server_ts), MAX(m.origin_server_ts) \
+         FROM messages m \
+         JOIN project_chats pc ON pc.chat_id = m.chat_id \
+         JOIN chats c ON c.chat_id = m.chat_id \
+         WHERE pc.project_id = {} AND NOT m.is_deleted \
+           AND ({} IS NULL OR m.origin_server_ts >= {}) \
+           AND ({} IS NULL OR m.origin_server_ts <= {}) \
+         GROUP BY c.chat_id, c.source_id, c.title \
+         ORDER BY messages DESC, c.chat_id ASC LIMIT {}",
+        p(d, 1),
+        p(d, 2),
+        p(d, 3),
+        p(d, 4),
+        p(d, 5),
+        p(d, 6)
+    );
+    let chat_rows: Vec<ProjectChatRow> = fetch_all_rows!(
+        pool,
+        &chats_sql,
+        ProjectChatRow,
+        [project_id, from_ts, from_ts, to_ts, to_ts, top_chat_limit]
+    );
+    let top_chats = chat_rows
+        .into_iter()
+        .map(
+            |(chat_id, source_id, title, messages, chars, first_ts, last_ts)| ProjectChatStats {
+                chat_id,
+                source_id,
+                title,
+                messages,
+                chars,
+                first_ts,
+                last_ts,
+            },
+        )
+        .collect();
+
+    Ok(ProjectStats {
+        totals,
+        participants,
+        top_chats,
+    })
+}
+
 pub async fn list_coverage_chats(
     pool: &DbPool,
     source_id: Option<&str>,
     chat_id: Option<&str>,
+    project_id: Option<&str>,
 ) -> Result<Vec<CoverageChat>, RepoError> {
     let d = pool.dialect();
     let sql = format!(
         "SELECT c.chat_id, c.source_id, c.backfill_cursor, c.last_activity_ts FROM chats c \
          WHERE ({} IS NULL OR c.source_id = {}) AND ({} IS NULL OR c.chat_id = {}) \
+           AND ({} IS NULL OR EXISTS (SELECT 1 FROM project_chats pc WHERE pc.chat_id = c.chat_id AND pc.project_id = {})) \
          ORDER BY c.chat_id",
         p(d, 1),
         p(d, 2),
         p(d, 3),
-        p(d, 4)
+        p(d, 4),
+        p(d, 5),
+        p(d, 6)
     );
     let rows: Vec<CoverageChatRow> = fetch_all_rows!(
         pool,
         &sql,
         CoverageChatRow,
-        [source_id, source_id, chat_id, chat_id]
+        [
+            source_id, source_id, chat_id, chat_id, project_id, project_id
+        ]
     );
     Ok(rows
         .into_iter()
@@ -610,23 +815,31 @@ pub async fn list_backfill_jobs(
     pool: &DbPool,
     source_id: Option<&str>,
     chat_id: Option<&str>,
+    project_id: Option<&str>,
 ) -> Result<Vec<BackfillJob>, RepoError> {
     let d = pool.dialect();
     let sql = format!(
         "SELECT j.job_id, j.source_id, j.chat_id, j.from_ts, j.to_ts, j.job_cursor, j.status, j.stats, j.created_at, j.updated_at \
          FROM core_backfill_jobs j \
          WHERE ({} IS NULL OR j.source_id = {}) AND ({} IS NULL OR j.chat_id = {}) \
+           AND ({} IS NULL OR EXISTS (SELECT 1 FROM project_chats pc WHERE pc.chat_id = j.chat_id AND pc.project_id = {}) \
+                OR (j.chat_id IS NULL AND EXISTS (SELECT 1 FROM project_sources ps WHERE ps.source_id = j.source_id AND ps.project_id = {}))) \
          ORDER BY j.created_at, j.job_id",
         p(d, 1),
         p(d, 2),
         p(d, 3),
-        p(d, 4)
+        p(d, 4),
+        p(d, 5),
+        p(d, 6),
+        p(d, 7)
     );
     let rows: Vec<BackfillJobRow> = fetch_all_rows!(
         pool,
         &sql,
         BackfillJobRow,
-        [source_id, source_id, chat_id, chat_id]
+        [
+            source_id, source_id, chat_id, chat_id, project_id, project_id, project_id
+        ]
     );
     Ok(rows
         .into_iter()

@@ -108,6 +108,10 @@ pub enum ApiError {
     ScopeViolation(String),
     #[error("dialect mismatch: query was prepared for {prepared}, pool uses {pool}")]
     DialectMismatch { prepared: String, pool: String },
+    #[error("plugin tool response does not match its declared schema: {0}")]
+    ResponseSchema(String),
+    #[error("plugin '{plugin}' declares duplicate MCP tool name '{tool}'")]
+    DuplicateTool { plugin: String, tool: String },
     #[error("plugin config error: {0}")]
     Config(String),
     #[error("not implemented: {0}")]
@@ -1471,6 +1475,9 @@ pub struct TemplateQuery {
     bindings: Vec<Value>,
     relations: Vec<String>,
     dialect: Dialect,
+    placeholders: Vec<String>,
+    has_limit: bool,
+    limit_is_placeholder: bool,
 }
 
 impl TemplateQuery {
@@ -1491,8 +1498,9 @@ impl TemplateQuery {
                 ));
             }
         };
-        let (sql, bindings) = translate_placeholders(template, &params_map, dialect)?;
-        validate_select_template_with_sql(&sql, template, dialect, scope)?;
+        let (sql, bindings, placeholders) =
+            translate_placeholders_with_names(template, &params_map, dialect)?;
+        let validated = validate_select_template_with_sql(&sql, template, dialect, scope)?;
         if let Some(expected) = scope.project_id()
             && let Some(actual) = params_map.get("project_id")
             && actual != &Value::String(expected.to_string())
@@ -1507,6 +1515,9 @@ impl TemplateQuery {
             bindings,
             relations,
             dialect,
+            placeholders,
+            has_limit: validated.has_limit,
+            limit_is_placeholder: validated.limit_is_placeholder,
         })
     }
 
@@ -1520,6 +1531,22 @@ impl TemplateQuery {
 
     pub fn relations(&self) -> &[String] {
         &self.relations
+    }
+
+    /// Named `:placeholder` parameters used by the template, in occurrence
+    /// order (task 16 plugin MCP tools inspect this to require `:limit`).
+    pub fn placeholders(&self) -> &[String] {
+        &self.placeholders
+    }
+
+    /// Whether the outer query carries an explicit `LIMIT` clause.
+    pub fn has_limit(&self) -> bool {
+        self.has_limit
+    }
+
+    /// Whether the outer `LIMIT` clause is a bound parameter placeholder.
+    pub fn limit_is_placeholder(&self) -> bool {
+        self.limit_is_placeholder
     }
 
     pub fn dialect(&self) -> Dialect {
@@ -1542,14 +1569,25 @@ impl TemplateQuery {
     }
 }
 
+#[cfg(test)]
 fn translate_placeholders(
     template: &str,
     params: &Map<String, Value>,
     dialect: Dialect,
 ) -> Result<(String, Vec<Value>), ApiError> {
+    let (sql, bindings, _names) = translate_placeholders_with_names(template, params, dialect)?;
+    Ok((sql, bindings))
+}
+
+fn translate_placeholders_with_names(
+    template: &str,
+    params: &Map<String, Value>,
+    dialect: Dialect,
+) -> Result<(String, Vec<Value>, Vec<String>), ApiError> {
     let bytes = template.as_bytes();
     let mut out = String::with_capacity(template.len());
     let mut bindings = Vec::new();
+    let mut placeholders = Vec::new();
     let mut index = 0;
     while index < bytes.len() {
         let byte = bytes[index];
@@ -1684,6 +1722,7 @@ fn translate_placeholders(
                         )));
                     }
                 }
+                placeholders.push(name.to_string());
                 let placeholder_index = bindings.len();
                 out.push_str(&dialect.placeholder(placeholder_index));
                 index = end;
@@ -1699,7 +1738,7 @@ fn translate_placeholders(
             }
         }
     }
-    Ok((out, bindings))
+    Ok((out, bindings, placeholders))
 }
 
 struct KeywordScan {
@@ -1807,7 +1846,12 @@ fn validate_select_template(
     dialect: Dialect,
     scope: &QueryScope,
 ) -> Result<(), ApiError> {
-    validate_select_template_with_sql(sql, sql, dialect, scope)
+    validate_select_template_with_sql(sql, sql, dialect, scope).map(|_| ())
+}
+
+struct ValidatedTemplate {
+    has_limit: bool,
+    limit_is_placeholder: bool,
 }
 
 fn validate_select_template_with_sql(
@@ -1815,7 +1859,7 @@ fn validate_select_template_with_sql(
     ast_sql: &str,
     dialect: Dialect,
     scope: &QueryScope,
-) -> Result<(), ApiError> {
+) -> Result<ValidatedTemplate, ApiError> {
     let scan = scan_keywords(scan_sql)?;
     match scan.first_keyword.as_deref() {
         Some("SELECT") | Some("WITH") => {}
@@ -1883,6 +1927,13 @@ fn validate_select_template_with_sql(
             "only SELECT/WITH queries are allowed".into(),
         ));
     };
+    let has_limit = query.limit.is_some();
+    let limit_is_placeholder = matches!(
+        &query.limit,
+        Some(sqlparser::ast::Expr::Value(
+            sqlparser::ast::Value::Placeholder(_)
+        ))
+    );
     let mut tables = Vec::new();
     let mut select_count = 0;
     let mut ctes = Vec::new();
@@ -1892,7 +1943,10 @@ fn validate_select_template_with_sql(
             "subqueries in expressions are not supported; move them to FROM/WITH".into(),
         ));
     }
-    Ok(())
+    Ok(ValidatedTemplate {
+        has_limit,
+        limit_is_placeholder,
+    })
 }
 
 fn collect_query(

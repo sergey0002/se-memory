@@ -1,53 +1,52 @@
-# MCP-сервер и core tools (задача 15, M4)
+# MCP-сервер, core tools, проекты и plugin-tools (задачи 15–16, M4)
 
-**Обновлено:** 2026-12-17, ветка `feat/15-mcp-core`.
-Фактическое состояние; контракт — `.doc/plan/se-memory/tasks/15-mcp-core-tools.md`,
-ТЗ §15.
+**Обновлено:** 2026-12-17, ветка `feat/16-projects-mcp`.
+Фактическое состояние; контракты — `.doc/plan/se-memory/tasks/15-mcp-core-tools.md`
+и `16-projects-stats-plugin-tools.md`, ТЗ §13.2/§15.
 
 ## Транспорт и безопасность
 
-- Официальный Rust SDK **`rmcp` 3.13.0** (crate `rmcp`; features
-  `macros`, `server`, `transport-io`, `transport-streamable-http-server`;
-  `default-features = false`). Код лежит в `core/src/mcp/` и включается
-  Cargo-фичей **`mcp`** (входит в default; при `--no-default-features`
-  команда `mcp`, HTTP-транспорт и сами tools не компилируются).
-- **stdio**: CLI-подкоманда `se-memory mcp [--config config.yaml]`.
-  Подключает/мигрирует выбранную БД, поднимает `ChatSinkMcp::run_stdio` на
-  `rmcp::transport::stdio()`. Bearer для stdio не требуется; выход по EOF
-  stdin с кодом 0, ошибки конфига/БД/инициализации — stderr и код 1.
-- **Streamable HTTP**: `core/src/mcp/http.rs::router(pool, token)` монтирует
-  `StreamableHttpService` (rmcp, `LocalSessionManager`, `json_response = true`)
-  на `/mcp`; в `serve` отдельный axum listener связывается на
-  `server.bind:server.mcp_port` (bind по умолчанию `127.0.0.1`, NFR-6) в том
-  же tokio runtime и вместе с Matrix CS/HS-shim роутером на
-  `server.appservice_port`.
-- **Bearer**: HTTP-роутер требует `Authorization: Bearer <token>` на каждом
-  запросе; отсутствующий/неверный/не-Bearer заголовок получает `401` с
-  `WWW-Authenticate: Bearer` до попадания в MCP-сервис. Токен берётся только
-  из env-переменной, имя которой задаёт `server.mcp_bearer_env` (дефолт
-  `CHATSINK_MCP_TOKEN`), и сравнивается без записи в лог/БД; пустой токен
-  считается отсутствующим.
-- **Поведение `serve` без токена**: если рантайм-модуль `modules.mcp` включён
-  (дефолт `true`), отсутствие/пустота env-переменной с bearer — явная ошибка
-  конфигурации старта (stderr, код 1), безопасный fail-closed по NFR-6.
-  `modules.mcp: false` намеренно отключает HTTP MCP listener (токен тогда не
-  требуется); stdio-команда `mcp` работает без токена. `serve` также
-  регистрирует Ctrl-C обработчик до стартовой строки лога, чтобы тесты и
-  клиенты не гонялись с сигналом остановки.
-- Инструменты зарегистрированы через `#[tool_router]`/`#[tool]` с
-  `read_only_hint = true`, `destructive_hint = false`,
-  `idempotent_hint = true`, `open_world_hint = false`, описаниями и JSON
-  schema аргументов (schemars). Ответ инструмента — компактный JSON в одном
-  text-content блоке (`serde_json::to_string`), без `structuredContent` и
-  обёрток; ошибки аргументов/БД возвращаются как MCP tool error (`isError`),
-  не как паника.
+- Официальный Rust SDK **`rmcp` 3.13.0** (features `macros`, `server`,
+  `transport-io`, `transport-streamable-http-server`; `default-features =
+  false`). Код — `core/src/mcp/`, включается Cargo-фичей **`mcp`** (default;
+  при `--no-default-features` команда `mcp`, HTTP-транспорт и tools не
+  компилируются).
+- **stdio**: `se-memory mcp [--config config.yaml]` подключает/мигрирует БД,
+  загружает enabled-плагины (`PluginLoader::load_enabled`, их declarative
+  MCP-tools попадают в общий `PluginToolRegistry`) и поднимает
+  `ChatSinkMcp::run_stdio_with_registry` на `rmcp::transport::stdio()`.
+  Bearer для stdio не нужен; EOF stdin → код 0, ошибки конфига/БД/плагинов/
+  инициализации → stderr и код 1.
+- **Streamable HTTP**: `core/src/mcp/http.rs`:
+  `router(pool, token)` (пустой registry, для core-only тестов) и
+  `router_with_registry(pool, token, registry)`; `serve` использует второй и
+  передаёт registry от `PluginLoader`. `StreamableHttpService` (rmcp,
+  `LocalSessionManager`, `json_response = true`) смонтирован на `/mcp`;
+  listener — `server.bind:server.mcp_port` (по умолчанию `127.0.0.1`, NFR-6).
+- **Bearer**: HTTP требует `Authorization: Bearer <token>` на каждом запросе;
+  отсутствующий/неверный/не-Bearer → `401` с `WWW-Authenticate: Bearer` до
+  MCP-сервиса. Токен берётся из env `server.mcp_bearer_env` (дефолт
+  `CHATSINK_MCP_TOKEN`) и сравнивается constant-time.
+- **`serve` без токена**: при `modules.mcp=true` (дефолт) отсутствие/пустая
+  env — ошибка конфигурации старта (stderr, код 1, fail-closed); при
+  `modules.mcp=false` HTTP MCP listener не монтируется. stdio работает без
+  токена. Ctrl-C обрабатывается до стартовой строки лога.
+- Core tools зарегистрированы через `#[tool_router]`/`#[tool]` с
+  `read_only_hint=true`, `destructive_hint=false`, `idempotent_hint=true`,
+  `open_world_hint=false`, описаниями и JSON schema аргументов (schemars).
+  `ChatSinkMcp` реализует `ServerHandler::{list_tools,call_tool,get_tool}` вручную:
+  core-роутер + динамический `PluginToolRegistry` (plugin tools получают
+  те же read-only аннотации, `inputSchema` из параметров YAML, описание и
+  обязательный `limit`). Ответ — компактный JSON в одном text-content блоке
+  (`serde_json::to_string`), без `structuredContent`/обёрток; ошибки
+  аргументов/БД/плагина возвращаются как MCP tool error (`isError`), не паника.
 
-## Core tools v1 (read-only, 10 шт.)
+## Core tools v1 (read-only, 11 шт.)
 
-Лимиты всегда применяются и обрезаются (значения выше потолка клампятся;
-`< 1` → 1), не падают. Время — `origin_server_ts` в мс, фильтры дат
-включительные. Удалённые сообщения (`is_deleted`) исключены из всех выдач;
-секреты/`metadata`/`config` и содержимое файлов не отдаются.
+Лимиты всегда применяются и обрезаются (выше потолка — кламп; `< 1` → 1).
+Время — `origin_server_ts` в мс, фильтры дат включительные. Удалённые
+сообщения (`is_deleted`) исключены из всех выдач; секреты/`metadata`/`config`
+и содержимое файлов не отдаются.
 
 | Tool | Параметры | Компактный ответ и лимиты |
 |---|---|---|
@@ -55,66 +54,160 @@
 | `list_sources` | `project_id?` | JSON-массив `{id, type, name, coverage:{chats, cursors, jobs}}`; фильтр проекта через `project_sources`. |
 | `list_chats` | `project_id?`, `source_id?`, `type?` (`chat_type`), `cursor?`, `limit?` ≤ 50 (дефолт 50) | `{chats:[{id, source, title, type, last_ts, msg_count}], next_cursor?}`; порядок `last_activity_ts DESC, chat_id DESC`, курсор `ts:chat_id`. |
 | `get_messages` | `chat_id?`, `project_id?`, `from_ts?`/`from`, `to_ts?`/`to`, `sender_id?`, `cursor?`, `limit?` ≤ 100 (дефолт 100), `fields?` | `{messages:[...], next_cursor?}`; порядок `origin_server_ts ASC, event_id ASC`, курсор `ts:event_id`; `fields` — массив или строка через запятую, дефолт `id,chat,ts,sender,text,reply_to,attachments`, дополнительно `thread,type,edited,provenance,project`; вложения — только `{id, sha256, filename, role, mime, size}`. |
-| `search_messages` | `query`, `project_id?`, `chat_id?`, `from?`/`from_ts`, `to?`/`to_ts`, `limit?` ≤ 50 (дефолт 50) | `{hits:[{id, chat, ts, snippet, score}], fallback}`; `snippet` ±120 символов вокруг совпадения строится приложением (`repo::snippet`) из `text_body`; `fallback=true` при использовании LIKE-fallback (FTS ошибка/пустой результат); порядок — backend score. |
-| `get_context` | `event_id`, `before?` ≤ 50 (дефолт 10), `after?` ≤ 50 (дефолт 10) | `{messages:[...]}` — окно того же `chat_id` по `(origin_server_ts, event_id)` включая сам anchor, хронологически; удалённый/отсутствующий anchor → tool error. |
-| `get_thread` | `event_id`, `limit?` ≤ 100 (дефолт 100) | `{root, messages:[...]}`; цепочка `reply_to_event_id` до корня + сообщения `thread_root_id`/reply-потомки BFS, сортировка по `(ts, id)`, удалённые исключены, `limit` ограничивает выдачу. |
-| `get_coverage` | `source_id?`, `chat_id?` | `{status:{queued, running, done, failed, paused}, chats:[{id, source, cursor, last_ts}], jobs:[{id, source, chat, status, from_ts, to_ts, cursor, stats, created_at, updated_at}], gaps:[]}`; `status` — счётчики `core_backfill_jobs`, `chats` — `chats.backfill_cursor`; пустые фильтры/отсутствие записей дают нули и пустые массивы; `gaps` пока всегда `[]` (задача 21). `stats` парсится как JSON, при ошибке — строка. |
-| `list_participants` | `chat_id`, `limit?` ≤ 100 (дефолт 100) | JSON-массив `{id, name, username, bot, role}` из `chat_participants JOIN participants`, порядок `participant_id`. |
-| `get_chat_info` | `chat_id` | `{id, source, title, type, topic, archived, last_ts, msg_count, participant_count, cursor, projects}`; `projects` — id из `project_chats`; неизвестный чат → tool error. |
+| `search_messages` | `query`, `project_id?`, `chat_id?`, `from?`/`from_ts`, `to?`/`to_ts`, `limit?` ≤ 50 (дефолт 50) | `{hits:[{id, chat, ts, snippet, score}], fallback}`; `snippet` ±120 символов вокруг совпадения строится приложением (`repo::snippet`) из `text_body`; `fallback=true` при LIKE-fallback (FTS ошибка/пустой результат); порядок — backend score. |
+| `get_context` | `event_id`, `project_id?`, `before?` ≤ 50 (дефолт 10), `after?` ≤ 50 (дефолт 10) | `{messages:[...]}` — окно того же `chat_id` по `(origin_server_ts, event_id)` включая anchor, хронологически; удалённый/отсутствующий anchor или anchor не в проекте → tool error. |
+| `get_thread` | `event_id`, `project_id?`, `limit?` ≤ 100 (дефолт 100) | `{root, messages:[...]}`; цепочка `reply_to_event_id` до корня + сообщения `thread_root_id`/reply-потомки BFS, сортировка по `(ts,id)`, удалённые исключены, `limit` ограничивает выдачу; anchor не в проекте → tool error. |
+| `get_project_stats` | `project_id`, `from?`/`from_ts`, `to?`/`to_ts` | `{project_id, totals:{messages, chars, first_ts, last_ts}, participants:[{id, name, username, messages, chars, first_ts, last_ts}], top_chats:[{id, source, title, messages, chars, first_ts, last_ts}]}`; SQL §13.2, только не удалённые, даты включительно, `chars` в символах (`length(text)` SQLite/PG, `CHAR_LENGTH` MySQL), `participants` по `messages DESC, participant_id`, `top_chats` — топ-10 по `messages DESC, chat_id`; multi-project чат учитывается в каждом связанном проекте; пустой проект → нули/пустые массивы. |
+| `get_coverage` | `source_id?`, `chat_id?`, `project_id?` | `{status:{queued, running, done, failed, paused}, chats:[{id, source, cursor, last_ts}], jobs:[{id, source, chat, status, from_ts, to_ts, cursor, stats, created_at, updated_at}], gaps:[]}`; `status` — счётчики `core_backfill_jobs`; с `project_id` чаты фильтруются через `project_chats`, джобы — по чату проекта или source в `project_sources` (для job без chat); `gaps` пока `[]` (задача 21). |
+| `list_participants` | `chat_id`, `project_id?`, `limit?` ≤ 100 (дефолт 100) | JSON-массив `{id, name, username, bot, role}` из `chat_participants JOIN participants`, порядок `participant_id`; при `project_id` чат должен быть в проекте (иначе `[]`). |
+| `get_chat_info` | `chat_id`, `project_id?` | `{id, source, title, type, topic, archived, last_ts, msg_count, participant_count, cursor, projects}`; `projects` — id из `project_chats`; неизвестный чат/не в проекте → tool error. |
 
 Курсор канонически `"<origin_server_ts>:<id>"` (id может содержать `:`),
 также принимается JSON-объект `{ts|origin_server_ts, id|event_id|chat_id}`.
+`project_id` у всех списочных/оконных tools опционален; без него поведение
+прежнее. Проектные фильтры используют авторитетный
+`EXISTS (SELECT 1 FROM project_chats ...)` / `JOIN project_chats`, поэтому
+корректны для single- и multi-project чатов и не зависят от ручного SQL.
+
+## Проектные привязки и fast-path `messages.project_id` (задача 16)
+
+- `core/src/projects.rs` (`se_memory_core::projects`):
+  `ProjectRepository::{assign_chat, unassign_chat, assign_source,
+  unassign_source, assign_participant, unassign_participant}` — транзакционные
+  upsert/delete в `project_chats`/`project_sources`/`project_participants`
+  (SQLite/PG/MySQL, параметризовано) с опциональным `HookEngine`: в той же TX
+  эмитится pre-commit `project.assigned` (`{project_id, chat_id?|source_id?|
+  participant_id?}`). Ошибка хука откатывает привязку.
+- Пересчёт (аудит B4): `recalculate_chat_messages(pool, chat_id)` и
+  `recalculate_chat_messages_in_tx(&mut HookTx, chat_id)` читают
+  `project_chats` чата и одной `UPDATE messages SET project_id = ? WHERE
+  chat_id = ?` ставят единственный project_id либо NULL при 0/2+ привязках.
+  Вызывается в TX `assign_chat`/`unassign_chat`, а `HookEngine::dispatch_pre_commit`
+  дополнительно пересчитывает чат по любого `project.assigned` (до
+  подписчиков), поэтому fast-path не устаревает и при прямой вставке
+  `project_chats` + событии хука. Ingest (04) по-прежнему ставит
+  `messages.project_id` только при единственной привязке чата.
+- `repo::list_messages` project-фильтр переведён с `project_id = ?` на
+  `EXISTS (SELECT 1 FROM project_chats ...)`; остальные read-side фильтры
+  (MCP store, FTS/LIKE `SearchFilters`) уже использовали `project_chats`.
+- Открытый вопрос §21.4 закрыт решением «оставляем JOIN через
+  `project_chats`; `message_projects` не материализуем» (подробнее в
+  `.doc/plan/se-memory/tasks/16-projects-stats-plugin-tools.md`); замер на
+  синтетике 10M+ — задача 28.
+
+## Plugin MCP-tools (задача 16)
+
+- `core/src/plugin_tools.rs` (`se_memory_core::plugin_tools`):
+  manifest `mcp_tools: [{name, handler}]` (задача 09) → `mcp/<tool>.yaml`:
+  ```yaml
+  name: demo_echo_get_seen
+  description: ...
+  sql: |
+    SELECT ... FROM demo_echo_seen_messages
+    WHERE (:chat_id IS NULL OR chat_id = :chat_id)
+    ORDER BY created_at DESC, event_id ASC
+    LIMIT :limit
+  params:
+    chat_id: {type: string, required: false, description: ...}
+    limit: {type: integer, default: 20, max: 100}
+  response: {type: array, items: {...}}   # JSON Schema ответа
+  ```
+  `params` — типы `string|integer|boolean`, `required`, `description`,
+  `default`, `min`/`max`; `limit` обязателен (integer с `max` 1..=1000,
+  дефолт `min(20, max)` если не задан), значения выше max клампятся, `< 1`
+  → 1. Другие integer проверяются по `min`/`max`; неизвестные аргументы —
+  ошибка. `response` компилируется `jsonschema` и валидируется на каждом
+  ответе.
+- Валидация при загрузке схемы (`load_plugin_tools`/`validate_plugin_tools`
+  вызываются из `plugins.rs::validate_plugin_files` на load/install/upgrade/
+  enable/load_enabled, до DDL): YAML с `deny_unknown_fields`, имя совпадает с
+  manifest, непустые description/sql, запрещены `{`/`}`/`${`-интерполяция
+  значений, SQL проверяется `TemplateQuery::prepare` для всех трёх диалектов
+  (named `:placeholders`, один SELECT/WITH, whitelist `manifest.tables`,
+  без positional `?`/`$N`, без модифицирующих стейтментов/`;`), требуется
+  bound `LIMIT :limit` (`has_limit()` + `limit_is_placeholder()` +
+  `placeholders()` содержит `limit`); ошибки → `PluginError::InvalidSchema`.
+- Исполнение — только шаблонный движок задачи 10: `QueryScope::for_plugin`
+  с `manifest.tables` (без project scope core-отношения недоступны),
+  `TemplateQuery::prepare/execute`; значения только bind-параметрами, один
+  SELECT; свой SQL-синтаксис не вводился. Движок расширен минимально:
+  `TemplateQuery::{placeholders, has_limit, limit_is_placeholder}`,
+  `ApiError::{ResponseSchema, DuplicateTool}`.
+- `PluginToolRegistry` (`Arc<RwLock<...>>`) общий у `PluginLoader`
+  (`with_tool_registry`/`tool_registry()`, `PluginLoader::mcp_tools()` теперь
+  возвращает manifest-declarations из него) и MCP-сервера: `install`/
+  `enable`/`load_enabled`/`upgrade` регистрируют tool, `disable`/`uninstall`
+  удаляют; изменения видны в `tools/list`/`tools/call` без перезапуска.
+  Дубликат имени tool у другого плагина или одно из имён core tools отклоняется; tool только read-only
+  (`read_only_hint=true`), имена в `tools/list` + `tools/call`; ответ —
+  JSON-массив строк шаблона.
+- Демо-тул: `plugins/demo_echo/manifest.yaml` дополнен `mcp_tools:
+  demo_echo_get_seen` (`mcp/demo_echo_get_seen.yaml`), читает только
+  `demo_echo_seen_messages` (`chat_id?`, `limit ≤ 100`). Каталог остаётся
+  data-only.
 
 ## Интеграция с хранилищем и поиском
 
 - `core/src/mcp/store.rs` — параметризованные read-only SQL-примитивы для
   SQLite/PostgreSQL/MySQL (диалектные плейсхолдеры, без интерполяции
-  значений, NFR-5). Проектный фильтр везде идёт через
-  `EXISTS (project_chats ...)` (корректно и для multi-project, не зависит от
-  денормализованного `messages.project_id`).
-- `repo.rs`: `SearchProvider` расширен `search_scored(query, &SearchFilters) ->
-  SearchOutcome { matches: Vec<SearchMatch{event_id, score}>, fallback }`;
-  старый `SearchProvider::search` сохранён (дефолтная реализация
-  `search_scored` для внешних провайдеров). Фактические FTS/LIKE запросы
+  значений, NFR-5). Включает `get_project_stats`, `chat_in_project`,
+  `list_participants`/`list_coverage_chats`/`list_backfill_jobs` с project-
+  фильтром и `chars`-выражение диалекта.
+- `repo.rs`: `SearchProvider::search_scored(query, &SearchFilters) ->
+  SearchOutcome { matches, fallback }`; старый `search` сохранён. FTS/LIKE
   исключают `is_deleted`, поддерживают `chat_id`, `project_id` через
-  `project_chats` и `from_ts`/`to_ts`; `Hit`/сниппет для старого API
-  сохранены. `normalized_body` пока отсутствует в схеме (задача 19 ещё не
-  реализована), поэтому сниппет берётся из `text_body`.
+  `project_chats`, `from_ts`/`to_ts`; `normalized_body` пока нет (задача 19),
+  сниппет из `text_body`.
 - `get_context`/`get_thread`/`get_messages` используют общий `message_json`
   с проекцией `fields` и метаданными вложений из `attachments JOIN files`.
 
-## Тесты
+## Тесты и проверки (задача 16)
 
-- `core/tests/mcp_core.rs` (SQLite, всегда): фикстура из 2 источников, 2
-  проектов, 3 чатов, участников, сообщений (включая deleted, одинаковые
-  timestamps, тред, длинный русский текст, Jira-подобный чат), вложения,
-  `core_backfill_jobs`. Покрыты все 10 tools, фильтры project/source/type/date/
-  sender, курсоры без пропусков/дублей, `fields`, вложения/секреты,
-  русский FTS + ±120 сниппет, LIKE-fallback с пометкой, окно `get_context`,
-  reply/thread-цепочка, coverage с пустыми статусами, клампы лимитов на
-  55 чатах/105 сообщениях, HTTP 401 без/неверного/Basic bearer и 200
-  initialize/notifications/tools/list/tools/call/ошибки аргументов.
-- `tests/cli.rs` (default feature `mcp`): реальный бинарь `se-memory mcp`
-  через stdio pipes отвечает на `initialize`/`tools/list` (10 tools)/`tools/call`
-  и выходит 0 по EOF; `serve` smoke задаёт `CHATSINK_MCP_TOKEN`; отдельные
-  unit-тесты CLI проверяют `mcp --help`, отсутствие конфига и отказ `serve`
-  без bearer-env.
-- Unit-тесты `core/src/mcp/http.rs` и `mcp/tools.rs`: парсинг bearer,
-  constant-time сравнение, курсоры (включая JSON/ошибки), клампы лимитов,
-  `fields` (валидация и десериализация массива/строки).
-- Полный прогон после задачи 15: `cargo test --workspace` — **230** тестов
-  (148 unit core + 82 интеграционных); `--no-default-features` — **213**
-  (без `mcp`-unit, `mcp_core` и CLI-теста stdio);
-  `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check` зелёные.
+- `core/tests/mcp_core.rs` (SQLite, 7 тестов): фикстура 2 источников/2
+  проектов/3 чатов, все 11 core tools (список/HTTP проверяют состав),
+  фильтры/курсоры/`fields`/вложения/секреты/русский FTS/±120 сниппет/LIKE
+  fallback/окно/тред/coverage/клампы лимитов/HTTP 401/200/ошибки аргументов.
+- `core/tests/mcp_projects.rs` (SQLite, 4 теста): единая лента TG+импорт по
+  `project_id` и пустой фильтр другого проекта; все core-фильтры project
+  (`list_sources/list_chats/get_messages/search_messages` + legacy
+  `SearchProvider`, `get_context/get_thread/list_participants/get_chat_info/
+  get_coverage`); пересчёт single→multi→single→none через
+  `ProjectRepository`, событие `project.assigned` (в т.ч. прямой SQL + hook TX),
+  source/participant bindings; `get_project_stats` против ручного SQL:
+  `chars` в символах на кириллице, deleted/date-фильтры, топ-чаты,
+  multi-project-семантика, пустой проект; бюджет ответа
+  `get_context`/`get_messages` ≤ 16 КиБ на фикстуре с limit 5/окном 11.
+- `core/tests/mcp_plugin_tools.rs` (2 теста): `demo_echo_get_seen` в
+  `tools/list` (read-only hints, description, inputSchema limit max), вызов
+  через `tools/call` (2 строки, limit 1, кламп 999), ошибка неверных
+  аргументов, исчезновение после `disable`, возврат после `enable`,
+  исчезновение после `uninstall`; отказ при загрузке схемы для
+  `${id}`-интерполяции, отсутствующего/литерального `LIMIT`, чужой таблицы и
+  positional `?`.
+- `tests/cli.rs` (12 тестов): реальный бинарь `se-memory mcp` по stdio
+  отвечает `initialize`/`tools/list` (11 core tools)/`tools/call`, выходит 0
+  по EOF; `serve` smoke с bearer.
+- `core/tests/plugins_lifecycle.rs` (24) и `core/tests/demo_plugin.rs` (6)
+  проходят; fixture mcp-tool обновлён под обязательный YAML-формат.
+- Проверено после задачи 16: `cargo test --offline --locked --test mcp_projects
+  --test mcp_plugin_tools` — 6/6; `--test mcp_core --test plugins_lifecycle
+  --test demo_plugin` — 37/37; `--test cli` — 12/12;
+  `cargo fmt --all -- --check`; `cargo clippy --offline --locked --all-targets
+  -- -D warnings`; `cargo check --offline --locked --no-default-features`;
+  те же 6 тестов `mcp_projects`/`mcp_plugin_tools` повторно пройдены с
+  `--features media`.
+  Живые PostgreSQL/MySQL ветки новых SQL-функций (`get_project_stats`,
+  пересчёт, project-фильтры) автоматическими тестами не покрывались — только
+  SQLite; полноценный workspace-прогон/coverage в рамках задачи не запускался.
 
 ## Что НЕ реализовано
 
-- `get_project_stats` и проектные plugin MCP-tools, реестр plugin-tools —
-  задача 16.
 - Session-tools (`session_*`, `project_recall`, `project_brief`) — задача 20.
 - `semantic_search`, graph tools — задача 24.
 - `normalized_body`-выборка для сниппетов сессионных сообщений — задача 19
   (до неё используется `text_body`).
 - Наполнение `gaps` в `get_coverage` — задача 21 (сейчас пустой массив).
-- Отдельные MCP-фильтры/статистика вклада и проектные агрегаты — задача 16;
-  проектная фильтрация core tools из §15 уже реализована в задаче 15.
+- Материализация `message_projects` и замер JOIN на 10M+ — сознательно
+  отложены (решение §21.4; замер — задача 28).
+- Запись привязок к проектам через UI/CLI не входит в v1; доступны
+  `ProjectRepository` и прямой SQL (+ хук `project.assigned`).

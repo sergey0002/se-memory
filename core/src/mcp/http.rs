@@ -19,6 +19,7 @@ use serde_json::json;
 
 use crate::db::DbPool;
 use crate::mcp::server::ChatSinkMcp;
+use crate::plugin_tools::PluginToolRegistry;
 
 type McpHttpService = StreamableHttpService<ChatSinkMcp, LocalSessionManager>;
 
@@ -68,10 +69,20 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 
 /// Build the Streamable HTTP MCP router (`POST/GET/DELETE /mcp`).
 pub fn router(pool: Arc<DbPool>, bearer_token: impl Into<String>) -> Router {
+    router_with_registry(pool, bearer_token, PluginToolRegistry::new())
+}
+
+/// Build the HTTP MCP router sharing a plugin tool registry with the plugin
+/// loader (install/enable/disable/uninstall changes are visible live).
+pub fn router_with_registry(
+    pool: Arc<DbPool>,
+    bearer_token: impl Into<String>,
+    registry: PluginToolRegistry,
+) -> Router {
     let expected: Arc<str> = Arc::from(bearer_token.into());
     let config = StreamableHttpServerConfig::default().with_json_response(true);
     let service: McpHttpService = StreamableHttpService::new(
-        move || Ok(ChatSinkMcp::new(pool.clone())),
+        move || Ok(ChatSinkMcp::with_registry(pool.clone(), registry.clone())),
         Arc::new(LocalSessionManager::default()),
         config,
     );

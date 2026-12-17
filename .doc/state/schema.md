@@ -1,6 +1,6 @@
 # Core schema, repositories, and search (задача 03, M1)
 
-**Обновлено:** 2026-12-16, задачи 03–05, ветка `feat/05-matrix-cs-ingest`.
+**Обновлено:** 2026-12-17, задачи 03–05 + 16 (проектные привязки/статистика), ветка `feat/16-projects-mcp`.
 Фактическое состояние реализации; roadmap — `.doc/plan/se-memory/`.
 
 ## Миграции и таблицы
@@ -94,7 +94,33 @@ PG/MySQL smoke
 
 `SearchProvider` расширен задачей 15 методом `search_scored` (`SearchFilters`
 с project/chat/date, исключение `is_deleted`, флаг LIKE-fallback); read-only
-MCP core tools поверх этих примитивов реализованы в задаче 15 — см.
-[mcp.md](mcp.md). Plugin API/mapper реализован в задаче 10
-([plugin-api.md](plugin-api.md)); исполнение декларативных plugins (задачи
-13+) отложено, lifecycle loader реализован в задаче 09, см. [plugins.md](plugins.md).
+MCP core tools поверх этих примитивов реализованы в задаче 15, проектные
+фильтры/stats и plugin-tools — в задаче 16 — см. [mcp.md](mcp.md).
+`repo::list_messages` project-фильтр в задаче 16 переведён на
+`EXISTS (SELECT 1 FROM project_chats ...)`, чтобы multi-project чаты не терялись
+(старый `project_id = ?` был неверен при NULL fast-path). Plugin API/mapper
+реализован в задаче 10 ([plugin-api.md](plugin-api.md)); исполнение
+декларативных AI-preprocessors (задача 13) отложено, lifecycle loader
+реализован в задаче 09, см. [plugins.md](plugins.md).
+
+## Проектные привязки и `messages.project_id` (задача 16)
+
+- Many-to-many таблицы `project_chats`/`project_sources`/`project_participants`
+  из задачи 03 используются через `core/src/projects.rs::ProjectRepository`
+  (`assign_*`/`unassign_*`): upsert/delete в одной TX (SQLite/PG/MySQL),
+  опциональная эмиссия pre-commit `project.assigned` через `HookEngine`.
+- Денормализованный `messages.project_id` (аудит B4) заполняется только когда
+  чат привязан ровно к одному проекту. `recalculate_chat_messages[_in_tx]`
+  пересчитывает его одной `UPDATE`-транзакцией; вызывается из
+  `assign_chat`/`unassign_chat` и автоматически в `HookEngine::dispatch_pre_commit`
+  для каждого `project.assigned` с `chat_id` (до подписчиков), поэтому смена
+  привязок не оставляет устаревший fast-path.
+- Выборки MCP и старый `Repository::list_messages`/`SearchProvider` фильтруют
+  проект авторитетно через `project_chats` (`EXISTS`/`JOIN`), а не по
+  `messages.project_id`; multi-project чат виден в каждом связанном проекте.
+- `core/src/mcp/store.rs::get_project_stats` считает §13.2-агрегаты (только
+  `is_deleted=false`, даты включительно): `chars` в символах (`length(text)`
+  SQLite/PG, `CHAR_LENGTH` MySQL), участники/топ-чаты по `project_chats`.
+- Тесты: `core/tests/mcp_projects.rs` (пересчёт single/multi/none, hook,
+  фильтры, stats vs ручной SQL, бюджет). Решение §21.4 — оставляем JOIN,
+  `message_projects` не материализуем (замер на синтетике — задача 28).

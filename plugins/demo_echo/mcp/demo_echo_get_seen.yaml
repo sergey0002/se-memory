@@ -1,0 +1,29 @@
+name: demo_echo_get_seen
+description: List messages recorded by the demo_echo plugin for a chat (read-only, bounded by limit).
+sql: |
+  SELECT event_id, chat_id, text_prefix, created_at
+  FROM demo_echo_seen_messages
+  WHERE (:chat_id IS NULL OR chat_id = :chat_id)
+  ORDER BY created_at DESC, event_id ASC
+  LIMIT :limit
+params:
+  chat_id:
+    type: string
+    required: false
+    description: Optional chat ID filter.
+  limit:
+    type: integer
+    default: 20
+    max: 100
+    description: Maximum rows to return (1..100, values above max are clamped).
+response:
+  type: array
+  items:
+    type: object
+    required: [event_id, chat_id, text_prefix, created_at]
+    properties:
+      event_id: {type: string}
+      chat_id: {type: string}
+      text_prefix: {type: string}
+      created_at: {type: string}
+    additionalProperties: false

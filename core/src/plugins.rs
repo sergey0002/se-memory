@@ -333,11 +333,18 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), PluginError> {
             });
         }
     }
+    let mut mcp_tool_names = HashSet::new();
     for tool in &manifest.mcp_tools {
         if !valid_sql_identifier(&tool.name) || !safe_relative_path(&tool.handler) {
             return Err(PluginError::Manifest {
                 path: PathBuf::from("manifest.yaml"),
                 message: format!("invalid MCP tool '{}'", tool.name),
+            });
+        }
+        if !mcp_tool_names.insert(&tool.name) {
+            return Err(PluginError::Manifest {
+                path: PathBuf::from("manifest.yaml"),
+                message: format!("duplicate MCP tool '{}'", tool.name),
             });
         }
     }
@@ -921,7 +928,7 @@ pub struct PluginLoader {
     pool: DbPool,
     hooks: Option<HookEngine>,
     builtins: HashMap<String, Vec<BuiltinHook>>,
-    mcp_registry: Arc<std::sync::RwLock<BTreeMap<String, Vec<ManifestMcpTool>>>>,
+    tool_registry: crate::plugin_tools::PluginToolRegistry,
 }
 
 impl PluginLoader {
@@ -930,8 +937,19 @@ impl PluginLoader {
             pool,
             hooks,
             builtins: HashMap::new(),
-            mcp_registry: Arc::default(),
+            tool_registry: crate::plugin_tools::PluginToolRegistry::new(),
         }
+    }
+
+    /// Share an existing tool registry with the MCP server so install,
+    /// enable, disable and uninstall updates are visible without restart.
+    pub fn with_tool_registry(mut self, registry: crate::plugin_tools::PluginToolRegistry) -> Self {
+        self.tool_registry = registry;
+        self
+    }
+
+    pub fn tool_registry(&self) -> crate::plugin_tools::PluginToolRegistry {
+        self.tool_registry.clone()
     }
 
     /// Register a compiled Rust internal handler for a builtin plugin. This
@@ -978,10 +996,7 @@ impl PluginLoader {
     }
 
     pub fn mcp_tools(&self) -> BTreeMap<String, Vec<ManifestMcpTool>> {
-        self.mcp_registry
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.tool_registry.manifest_tools()
     }
 
     /// Build a task-10 PluginApi handle for an installed/loaded plugin,
@@ -1209,10 +1224,7 @@ impl PluginLoader {
         if let Some(hooks) = &self.hooks {
             hooks.unregister_plugin(name);
         }
-        self.mcp_registry
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(name);
+        self.tool_registry.remove_plugin(name);
         Ok(())
     }
 
@@ -1279,10 +1291,7 @@ impl PluginLoader {
         if let Some(hooks) = &self.hooks {
             hooks.unregister_plugin(name);
         }
-        self.mcp_registry
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(name);
+        self.tool_registry.remove_plugin(name);
         Ok(())
     }
 
@@ -1746,59 +1755,69 @@ impl PluginLoader {
     }
 
     fn register_descriptor(&self, descriptor: &PluginDescriptor) -> Result<(), PluginError> {
-        let Some(engine) = &self.hooks else {
-            return Ok(());
-        };
         let manifest = &descriptor.manifest;
-        engine.unregister_plugin(&manifest.name);
-        if manifest.kind == PluginKind::Builtin {
-            for hook in &manifest.hooks {
-                if hook.handler != "internal" {
-                    return Err(PluginError::Manifest {
-                        path: descriptor.root.join("manifest.yaml"),
-                        message: "builtin hooks must use handler: internal".into(),
+        if let Some(engine) = &self.hooks {
+            engine.unregister_plugin(&manifest.name);
+            if manifest.kind == PluginKind::Builtin {
+                for hook in &manifest.hooks {
+                    if hook.handler != "internal" {
+                        return Err(PluginError::Manifest {
+                            path: descriptor.root.join("manifest.yaml"),
+                            message: "builtin hooks must use handler: internal".into(),
+                        });
+                    }
+                    let phase = convert_phase(hook.phase);
+                    let builtin = self
+                        .builtins
+                        .get(&manifest.name)
+                        .and_then(|handlers| {
+                            handlers.iter().find(|binding| {
+                                binding.event == hook.event && binding.phase == phase
+                            })
+                        })
+                        .ok_or_else(|| PluginError::InternalHandlerMissing {
+                            plugin: manifest.name.clone(),
+                            event: hook.event.clone(),
+                        })?;
+                    let registration = hook_registration(manifest, hook);
+                    let handler = match &builtin.handler {
+                        BuiltinHandler::Shared(handler) => handler.clone(),
+                        BuiltinHandler::Factory(factory) => factory(descriptor)?,
+                    };
+                    engine.register_shared(registration, handler);
+                }
+            } else {
+                for hook in &manifest.hooks {
+                    if hook.handler == "internal" {
+                        return Err(PluginError::Manifest {
+                            path: descriptor.root.join("manifest.yaml"),
+                            message:
+                                "declarative plugins cannot declare executable internal handlers"
+                                    .into(),
+                        });
+                    }
+                    let registration = hook_registration(manifest, hook);
+                    engine.register_preprocessor(PreprocessorBinding {
+                        registration,
+                        config_ref: hook.handler.clone(),
                     });
                 }
-                let phase = convert_phase(hook.phase);
-                let builtin = self
-                    .builtins
-                    .get(&manifest.name)
-                    .and_then(|handlers| {
-                        handlers
-                            .iter()
-                            .find(|binding| binding.event == hook.event && binding.phase == phase)
-                    })
-                    .ok_or_else(|| PluginError::InternalHandlerMissing {
-                        plugin: manifest.name.clone(),
-                        event: hook.event.clone(),
-                    })?;
-                let registration = hook_registration(manifest, hook);
-                let handler = match &builtin.handler {
-                    BuiltinHandler::Shared(handler) => handler.clone(),
-                    BuiltinHandler::Factory(factory) => factory(descriptor)?,
-                };
-                engine.register_shared(registration, handler);
-            }
-        } else {
-            for hook in &manifest.hooks {
-                if hook.handler == "internal" {
-                    return Err(PluginError::Manifest {
-                        path: descriptor.root.join("manifest.yaml"),
-                        message: "declarative plugins cannot declare executable internal handlers"
-                            .into(),
-                    });
-                }
-                let registration = hook_registration(manifest, hook);
-                engine.register_preprocessor(PreprocessorBinding {
-                    registration,
-                    config_ref: hook.handler.clone(),
-                });
             }
         }
-        self.mcp_registry
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(manifest.name.clone(), manifest.mcp_tools.clone());
+        let compiled_tools = crate::plugin_tools::load_plugin_tools(
+            &manifest.name,
+            &manifest.tables,
+            &manifest.mcp_tools,
+            &descriptor.root,
+        )
+        .map_err(|error| {
+            crate::plugin_tools::plugin_error_from_api(&manifest.name, "<mcp>", error)
+        })?;
+        self.tool_registry
+            .register_plugin(&manifest.name, manifest.mcp_tools.clone(), compiled_tools)
+            .map_err(|error| {
+                crate::plugin_tools::plugin_error_from_api(&manifest.name, "<mcp>", error)
+            })?;
         Ok(())
     }
 
@@ -1902,6 +1921,12 @@ fn validate_plugin_files(descriptor: &PluginDescriptor) -> Result<(), PluginErro
             });
         }
     }
+    crate::plugin_tools::validate_plugin_tools(
+        &manifest.name,
+        &manifest.tables,
+        &manifest.mcp_tools,
+        &descriptor.root,
+    )?;
     for (directory, extension) in [
         ("preprocessors", "yaml"),
         ("schemas", "yaml"),

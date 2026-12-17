@@ -606,6 +606,7 @@ async fn lists_projects_sources_chats_participants_and_chat_info() {
     let participants = tools::list_participants(
         pool,
         ListParticipantsParams {
+            project_id: None,
             chat_id: CHAT_TG.into(),
             limit: None,
         },
@@ -625,6 +626,7 @@ async fn lists_projects_sources_chats_participants_and_chat_info() {
     let limited = tools::list_participants(
         pool,
         ListParticipantsParams {
+            project_id: None,
             chat_id: CHAT_TG.into(),
             limit: Some(1),
         },
@@ -635,6 +637,7 @@ async fn lists_projects_sources_chats_participants_and_chat_info() {
     let unknown_chat = tools::list_participants(
         pool,
         ListParticipantsParams {
+            project_id: None,
             chat_id: "missing-chat".into(),
             limit: None,
         },
@@ -646,6 +649,7 @@ async fn lists_projects_sources_chats_participants_and_chat_info() {
     let info = tools::get_chat_info(
         pool,
         GetChatInfoParams {
+            project_id: None,
             chat_id: CHAT_TG.into(),
         },
     )
@@ -664,6 +668,7 @@ async fn lists_projects_sources_chats_participants_and_chat_info() {
         tools::get_chat_info(
             pool,
             GetChatInfoParams {
+                project_id: None,
                 chat_id: "missing".into(),
             }
         )
@@ -1011,6 +1016,7 @@ async fn context_and_thread_cover_checkpoint_inherited_ranges() {
     let window = tools::get_context(
         pool,
         GetContextParams {
+            project_id: None,
             event_id: "e2".into(),
             before: Some(1),
             after: Some(2),
@@ -1022,6 +1028,7 @@ async fn context_and_thread_cover_checkpoint_inherited_ranges() {
     let full = tools::get_context(
         pool,
         GetContextParams {
+            project_id: None,
             event_id: "e2".into(),
             before: Some(999),
             after: Some(999),
@@ -1034,6 +1041,7 @@ async fn context_and_thread_cover_checkpoint_inherited_ranges() {
     let only_anchor = tools::get_context(
         pool,
         GetContextParams {
+            project_id: None,
             event_id: "e3".into(),
             before: Some(0),
             after: Some(0),
@@ -1045,6 +1053,7 @@ async fn context_and_thread_cover_checkpoint_inherited_ranges() {
     let tie_before = tools::get_context(
         pool,
         GetContextParams {
+            project_id: None,
             event_id: "e3".into(),
             before: Some(1),
             after: Some(1),
@@ -1057,6 +1066,7 @@ async fn context_and_thread_cover_checkpoint_inherited_ranges() {
         tools::get_context(
             pool,
             GetContextParams {
+                project_id: None,
                 event_id: "e-del".into(),
                 before: None,
                 after: None,
@@ -1069,6 +1079,7 @@ async fn context_and_thread_cover_checkpoint_inherited_ranges() {
         tools::get_context(
             pool,
             GetContextParams {
+                project_id: None,
                 event_id: "missing".into(),
                 before: None,
                 after: None,
@@ -1081,6 +1092,7 @@ async fn context_and_thread_cover_checkpoint_inherited_ranges() {
     let thread = tools::get_thread(
         pool,
         GetThreadParams {
+            project_id: None,
             event_id: "e-t3".into(),
             limit: None,
         },
@@ -1093,6 +1105,7 @@ async fn context_and_thread_cover_checkpoint_inherited_ranges() {
     let limited = tools::get_thread(
         pool,
         GetThreadParams {
+            project_id: None,
             event_id: "e-t2".into(),
             limit: Some(2),
         },
@@ -1104,6 +1117,7 @@ async fn context_and_thread_cover_checkpoint_inherited_ranges() {
         tools::get_thread(
             pool,
             GetThreadParams {
+                project_id: None,
                 event_id: "e-del".into(),
                 limit: None,
             }
@@ -1115,6 +1129,7 @@ async fn context_and_thread_cover_checkpoint_inherited_ranges() {
         tools::get_thread(
             pool,
             GetThreadParams {
+                project_id: None,
                 event_id: "missing".into(),
                 limit: None,
             }
@@ -1134,6 +1149,7 @@ async fn coverage_handles_empty_filters_counts_and_stats() {
     let chat_coverage = tools::get_coverage(
         pool,
         GetCoverageParams {
+            project_id: None,
             source_id: None,
             chat_id: Some(CHAT_TG.into()),
         },
@@ -1167,6 +1183,7 @@ async fn coverage_handles_empty_filters_counts_and_stats() {
     let source_coverage = tools::get_coverage(
         pool,
         GetCoverageParams {
+            project_id: None,
             source_id: Some(SRC_JIRA.into()),
             chat_id: None,
         },
@@ -1179,6 +1196,7 @@ async fn coverage_handles_empty_filters_counts_and_stats() {
     let empty = tools::get_coverage(
         pool,
         GetCoverageParams {
+            project_id: None,
             source_id: Some("unknown-source".into()),
             chat_id: None,
         },
@@ -1291,6 +1309,7 @@ async fn limits_are_clamped_on_large_result_sets() {
     let window = tools::get_context(
         &pool,
         GetContextParams {
+            project_id: None,
             event_id: anchor.into(),
             before: Some(999),
             after: Some(999),
@@ -1465,6 +1484,7 @@ async fn http_transport_requires_bearer_and_serves_mcp_core_tools() {
             "get_context",
             "get_coverage",
             "get_messages",
+            "get_project_stats",
             "get_thread",
             "list_chats",
             "list_participants",

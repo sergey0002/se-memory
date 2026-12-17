@@ -401,13 +401,14 @@ fn stdio_mcp_command_answers_initialize_tools_list_and_call() {
     }));
     let list = read_response(2);
     let tools = list["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 11);
     let names: Vec<_> = tools
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
     assert!(names.contains(&"list_projects"));
     assert!(names.contains(&"get_messages"));
+    assert!(names.contains(&"get_project_stats"));
     assert!(names.contains(&"search_messages"));
 
     send(&serde_json::json!({

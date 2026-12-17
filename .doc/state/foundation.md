@@ -1,6 +1,6 @@
 # Foundation: workspace, конфиг, лог, CLI, bootstrap (задача 01, M0)
 
-**Обновлено:** задача 01 (M0, скелет репозитория); сведения о SQL-слое актуализированы после задачи 02, см. [storage.md](storage.md).
+**Обновлено:** задача 01 (M0, скелет репозитория); сведения о SQL-слое актуализированы после задачи 02, см. [storage.md](storage.md); задачи 09–11, 15–16 (плагины, MCP core/plugin tools) отражены ниже.
 Фактическое состояние кода; планы — в `.doc/plan/`, здесь только реализованное
 и явно помеченное нереализованное.
 
@@ -30,7 +30,10 @@
 | `core/src/repo.rs` | Репозитории схемы и `SearchProvider` задачи 03; см. [schema.md](schema.md). |
 | `core/src/ingest.rs` | Matrix-нормализация, единый пакетный ingest и hook seam задачи 04; см. [ingest.md](ingest.md). |
 | `core/src/plugins.rs` | Manifest loader, semver/module checks, SQL AST prefix guard, config и lifecycle задачи 09; см. [plugins.md](plugins.md). |
-| `core/src/mcp/` | rmcp-сервер (stdio + Streamable HTTP с bearer), read-only core tools v1, read-side SQL/SearchProvider-интеграция задачи 15; см. [mcp.md](mcp.md). |
+| `core/src/plugin_api.rs` | Plugin API, declarative mapper `schemas/*.yaml`, template query engine `TemplateQuery` задачи 10; см. [plugin-api.md](plugin-api.md). |
+| `core/src/plugin_tools.rs` | Declarative plugin MCP-tools (`mcp/*.yaml`) и общий `PluginToolRegistry` задачи 16; см. [mcp.md](mcp.md). |
+| `core/src/projects.rs` | Привязки проектов (`ProjectRepository`) и пересчёт `messages.project_id`/hook `project.assigned` задачи 16; см. [mcp.md](mcp.md). |
+| `core/src/mcp/` | rmcp-сервер (stdio + Streamable HTTP с bearer), read-only core tools v1 (11 шт.), `get_project_stats`, динамические plugin-tools, read-side SQL/SearchProvider-интеграция задач 15–16; см. [mcp.md](mcp.md). |
 | `tests/cli.rs` | Интеграционные тесты реального бинаря. |
 | `config.yaml` | Конфиг по §17, без секретов (только имена env-переменных). |
 | `core/migrations/{common,sqlite,postgres,mysql}/` | Common core schema и per-backend FTS migrations из задачи 03; раннер миграций реализован в задаче 02. |
@@ -159,8 +162,8 @@ Builtin-плагины по аудиту A1 будут жить модулями
 
 | Подкоманда | Поведение сейчас |
 |---|---|
-| `serve [--config <path>]` (дефолт `config.yaml`) | Читает YAML, bootstrap валидирует конфиг, ставит лог, подключает/мигрирует БД, сканирует `connectors_dir`, поднимает объединённый Matrix CS/HS-shim router на `bind:appservice_port` и (при `modules.mcp` + feature `mcp`) MCP HTTP router на `bind:mcp_port` с bearer из `server.mcp_bearer_env` (без env — ошибка старта, код 1), CAS root берёт из `files_dir`; при сборке с `--features media` и `modules.media=true` регистрирует post-commit обработчик `attachment.stored`; обслуживает запросы до Ctrl-C и выполняет graceful shutdown. Startup-ошибки — stderr и код 1. |
-| `mcp [--config <path>]` | Только при feature `mcp`: подключает/мигрирует БД и обслуживает read-only core tools по stdio (rmcp); bearer не нужен, выход по EOF с кодом 0. |
+| `serve [--config <path>]` (дефолт `config.yaml`) | Читает YAML, bootstrap валидирует конфиг, ставит лог, подключает/мигрирует БД, сканирует `connectors_dir`, загружает enabled-плагины (подписки хуков + declarative MCP-tools в общем registry), поднимает объединённый Matrix CS/HS-shim router на `bind:appservice_port` и (при `modules.mcp` + feature `mcp`) MCP HTTP router `router_with_registry` на `bind:mcp_port` с bearer из `server.mcp_bearer_env` (без env — ошибка старта, код 1) и plugin-tools из registry, CAS root берёт из `files_dir`; при сборке с `--features media` и `modules.media=true` регистрирует post-commit обработчик `attachment.stored`; обслуживает запросы до Ctrl-C и выполняет graceful shutdown. Startup-ошибки — stderr и код 1. |
+| `mcp [--config <path>]` | Только при feature `mcp`: подключает/мигрирует БД, загружает enabled-плагины и их declarative MCP-tools, обслуживает read-only core tools + plugin-tools по stdio (rmcp); bearer не нужен, выход по EOF с кодом 0. |
 | `install-plugin <path> [--config <path>]` | Устанавливает каталог через SQL lifecycle loader задачи 09; ошибки операции — код 1. |
 | `list-plugins [--config <path>]` | Выводит установленные плагины, версии, schema_version и enabled. |
 | `enable-plugin <name> [--config <path>]` | Включает ранее установленный plugin и восстанавливает его subscriptions. |
@@ -299,15 +302,18 @@ Ctrl-C/shutdown) покрыты интеграционным smoke с реаль
 - **Схема, FTS, базовые репозитории и ingest** реализованы в задачах 03–04 —
   см. [schema.md](schema.md) и [ingest.md](ingest.md).
 - **HTTP**: Matrix CS sink и HS-shim реализованы в задачах 05–06; MCP HTTP/stdio
-  core tools v1 — задача 15 ([mcp.md](mcp.md)); backfill API — задача 21.
+  core tools v1 (11, включая `get_project_stats`) и declarative plugin-tools —
+  задачи 15–16 ([mcp.md](mcp.md)); backfill API — задача 21.
 - **Плагины/коннекторы**: Hook Engine и plugin loader/lifecycle реализованы
   задачами 08–09 ([hooks.md](hooks.md), [plugins.md](plugins.md)); Plugin
   API/mapper — задача 10 ([plugin-api.md](plugin-api.md)); builtin-демо
   `demo_echo` — задача 11 (data-only каталог `plugins/demo_echo/` и
-  Rust-хендлеры в `core/src/builtin_plugins.rs`). AI preprocessor execution —
+  Rust-хендлеры в `core/src/builtin_plugins.rs`; в задаче 16 добавлен
+  declarative tool `demo_echo_get_seen`). AI preprocessor execution —
   задача 13. `matrix_connectors/` не содержит bundled process code.
 - **Модули ai/mcp/kv/vectorizer/semantic/graph**: `mcp` реализован в
-  задаче 15 (feature `mcp`, rmcp; plugin/session/semantic tools отложены);
+  задаче 15 (feature `mcp`, rmcp; core tools 11 + declarative plugin-tools в
+  задаче 16; session/semantic tools отложены);
   `media` реализован в задаче 25 при `--features media` и `modules.media=true`
   (см. [media.md](media.md)); остальные (`ai`, `kv`, `vectorizer`,
   `semantic`, `graph`) — пока feature-флаги и runtime-тогглы конфига (задачи 13/23…).
@@ -320,3 +326,13 @@ Ctrl-C/shutdown) покрыты интеграционным smoke с реаль
 - `Cargo.toml`: `[profile.dev]`/`[profile.test]` — `debug = 0`, `incremental = false`; `.cargo/config.toml`: `jobs = 2`. Цель — меньше писать в `target/` и `ext4.vhdx` на WSL.
 - Зависимости уже в локальном кэше Cargo; при неизменном `Cargo.lock` допустимы `cargo test --offline --locked` и точечные `--test <target>`.
 - Регламент очистки `target/` и `tmp/` для агентов — в [AGENTS.md](../../AGENTS.md): проверять `du -sh target tmp`, удалять старые `*-target`/worktree после задачи, полные прогоны — только финально.
+
+## Задачи 15–16: точечные проверки MCP
+
+После задачи 16 (ветка `feat/16-projects-mcp`) на SQLite пройдены
+`cargo test --offline --locked --test mcp_projects --test mcp_plugin_tools`
+(6 тестов), `--test mcp_core --test plugins_lifecycle --test demo_plugin`
+(37 тестов), `--test cli` (12, включая stdio `tools/list` = 11 core tools),
+`cargo fmt --all -- --check`, `cargo clippy --offline --locked --all-targets -- -D warnings`, `cargo check --offline --locked --no-default-features`; `mcp_projects`/`mcp_plugin_tools` (6) также пройдены с `--features media`.
+Полный workspace-прогон/coverage в рамках задачи 16 не пересчитывался;
+живые PG/MySQL ветки новых запросов требуют env-gated стендов.

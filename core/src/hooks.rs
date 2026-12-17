@@ -323,6 +323,13 @@ impl HookEngine {
         }) {
             hydrate_project_ids_in_tx(tx, &mut events).await?;
         }
+        for event in &events {
+            if event.name == "project.assigned"
+                && let Some(chat_id) = event.payload.get("chat_id").and_then(Value::as_str)
+            {
+                crate::projects::recalculate_chat_messages_in_tx(tx, chat_id).await?;
+            }
+        }
 
         for event in &events {
             for subscriber in subscribers.iter().filter(|subscriber| {

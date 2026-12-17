@@ -803,7 +803,11 @@ async fn enable_disable_and_mcp_placeholder_cover_empty_registry_operations() {
         "",
     );
     std::fs::create_dir_all(plugin_dir.join("mcp")).unwrap();
-    std::fs::write(plugin_dir.join("mcp/list.yaml"), "name: list_items\n").unwrap();
+    std::fs::write(
+        plugin_dir.join("mcp/list.yaml"),
+        "name: list_items\ndescription: List mcp_demo items\nsql: SELECT id FROM mcp_demo_items ORDER BY id LIMIT :limit\nparams:\n  limit: {type: integer, max: 10}\nresponse:\n  type: array\n",
+    )
+    .unwrap();
     let manifest = std::fs::read_to_string(plugin_dir.join("manifest.yaml")).unwrap();
     std::fs::write(
         plugin_dir.join("manifest.yaml"),

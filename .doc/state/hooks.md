@@ -36,7 +36,11 @@
 по §9.1: для created — event/chat/sender IDs, project IDs, тип/текст сообщения,
 timestamp, reply и исходный JSON; для updated/deleted — target event ID и
 время изменения. `project_ids` подгружаются из `project_chats`, если есть
-подписчик на событие. Задача 25 добавила фактическую эмиссию
+подписчик на событие. Задача 16 добавила в `dispatch_pre_commit` обработку
+`project.assigned`: при наличии `chat_id` в payload чат пересчитывает
+`messages.project_id` (`projects::recalculate_chat_messages_in_tx`) до вызова
+подписчиков в той же TX; `ProjectRepository` эмитит это событие при
+assign/unassign чата/источника/участника. Задача 25 добавила фактическую эмиссию
 post-commit `attachment.stored` через `HookDispatcher::post_commit_attachments`:
 ingest собирает только что вставленные `attachments` в TX и после commit
 передаёт в `HookEngine`, который формирует payload §9.1
