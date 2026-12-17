@@ -70,6 +70,13 @@ enum Command {
         #[arg(long)]
         purge_data: bool,
     },
+    /// Serve read-only MCP core tools over stdio (for CLI agents)
+    #[cfg(feature = "mcp")]
+    Mcp {
+        /// Path to the YAML config file
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+    },
     /// Run backfill orchestration (not implemented yet, task 21)
     Backfill,
     /// Import an export into the store (not implemented yet, task 22)
@@ -155,6 +162,8 @@ pub fn run_cli(args: Vec<String>) -> i32 {
             println!("uninstalled plugin {name}");
             Ok(())
         }),
+        #[cfg(feature = "mcp")]
+        Command::Mcp { config } => mcp_stdio(&config),
         Command::Backfill => {
             println!("backfill: not implemented");
             2
@@ -207,6 +216,46 @@ where
     }
 }
 
+/// `mcp` implementation: connect/migrate the configured database and serve
+/// the read-only MCP core tools over stdio. No bearer token is required for
+/// the local stdio transport.
+#[cfg(feature = "mcp")]
+fn mcp_stdio(config_path: &std::path::Path) -> i32 {
+    let config = match AppConfig::load_from_path(config_path) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return 1;
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("error: failed to start async runtime: {error}");
+            return 1;
+        }
+    };
+    let result = runtime.block_on(async {
+        let pool = crate::db::init(
+            &config,
+            std::path::Path::new(crate::db::DEFAULT_MIGRATIONS_DIR),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        crate::mcp::ChatSinkMcp::run_stdio(Arc::new(pool)).await
+    });
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("error: {error}");
+            1
+        }
+    }
+}
+
 /// `serve` implementation: load + validate config, install file logging,
 /// run the bootstrap seam, initialize connectors, serve the Matrix CS API,
 /// then stop gracefully on Ctrl-C.
@@ -230,6 +279,33 @@ fn serve(config_path: &std::path::Path) -> i32 {
         }
     };
 
+    // NFR-6: the HTTP MCP transport requires a bearer token. Fail closed at
+    // startup when the runtime module is enabled but the secret env var is
+    // missing/empty; `modules.mcp: false` disables mounting the HTTP MCP
+    // router deliberately (stdio still needs no token).
+    #[cfg(feature = "mcp")]
+    let mcp_bearer = if config.modules.mcp {
+        match config
+            .mcp_bearer(&crate::config::env_lookup)
+            .filter(|token| !token.trim().is_empty())
+        {
+            Some(token) => Some(token),
+            None => {
+                let message = match config.server.mcp_bearer_env.as_deref() {
+                    Some(name) => format!(
+                        "required environment variable '{name}' is not set (MCP HTTP bearer)"
+                    ),
+                    None => "server.mcp_bearer_env is not configured (MCP HTTP bearer is required)"
+                        .to_string(),
+                };
+                eprintln!("error: {message}");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+
     if let Err(err) = logging::init_logging(&config.logging) {
         eprintln!("error: {err}");
         return 1;
@@ -245,6 +321,24 @@ fn serve(config_path: &std::path::Path) -> i32 {
             return 1;
         }
     };
+
+    // Register the Ctrl-C listener before any startup log line is written so
+    // a client that reacts to "starting" cannot race the signal handler.
+    let signal_failed = Arc::new(AtomicBool::new(false));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (signal_ready_tx, signal_ready_rx) = tokio::sync::oneshot::channel();
+    let signal_task = runtime.spawn({
+        let signal_failed = signal_failed.clone();
+        async move {
+            let _ = signal_ready_tx.send(());
+            if let Err(err) = tokio::signal::ctrl_c().await {
+                eprintln!("error: failed to listen for Ctrl-C: {err}");
+                signal_failed.store(true, Ordering::SeqCst);
+            }
+            let _ = shutdown_tx.send(true);
+        }
+    });
+    let _ = runtime.block_on(signal_ready_rx);
 
     // Task 02: connect the SQL backend selected by `db.driver` and apply
     // the common + per-backend migrations before serving.
@@ -295,12 +389,30 @@ fn serve(config_path: &std::path::Path) -> i32 {
     if config.modules.media {
         crate::media::register_media_hook(&hooks, pool.clone(), PathBuf::from(&config.files_dir));
     }
+    #[cfg(feature = "mcp")]
+    let mcp_listener = match mcp_bearer {
+        Some(_) => match runtime.block_on(tokio::net::TcpListener::bind(SocketAddr::new(
+            info.bind,
+            info.mcp_port,
+        ))) {
+            Ok(listener) => Some(listener),
+            Err(err) => {
+                eprintln!("error: failed to bind MCP HTTP server: {err}");
+                return 1;
+            }
+        },
+        None => None,
+    };
+
+    let shared_pool = Arc::new(pool);
     let app = crate::sink::matrix_cs::router_with_hooks_and_files_dir(
-        Arc::new(pool),
+        shared_pool.clone(),
         config.server.server_name.clone(),
         config.files_dir.clone(),
         hooks,
     );
+    #[cfg(feature = "mcp")]
+    let mcp_app = mcp_bearer.map(|token| crate::mcp::http::router(shared_pool.clone(), token));
 
     tracing::info!(
         plugin = %"core",
@@ -319,18 +431,36 @@ fn serve(config_path: &std::path::Path) -> i32 {
         "se-memory (ChatSink) starting"
     );
 
-    let signal_failed = Arc::new(AtomicBool::new(false));
-    let signal_failed_for_shutdown = signal_failed.clone();
     let result = runtime.block_on(async {
-        axum::serve(listener, app)
+        #[cfg(feature = "mcp")]
+        let mcp_task = match (mcp_listener, mcp_app) {
+            (Some(listener), Some(app)) => {
+                let mut rx = shutdown_rx.clone();
+                Some(tokio::spawn(async move {
+                    axum::serve(listener, app)
+                        .with_graceful_shutdown(async move {
+                            let _ = rx.wait_for(|value| *value).await;
+                        })
+                        .await
+                }))
+            }
+            _ => None,
+        };
+        let mut main_shutdown = shutdown_rx.clone();
+        let result = axum::serve(listener, app)
             .with_graceful_shutdown(async move {
-                if let Err(err) = tokio::signal::ctrl_c().await {
-                    eprintln!("error: failed to listen for Ctrl-C: {err}");
-                    signal_failed_for_shutdown.store(true, Ordering::SeqCst);
-                }
+                let _ = main_shutdown.wait_for(|value| *value).await;
             })
-            .await
+            .await;
+        #[cfg(feature = "mcp")]
+        if let Some(task) = mcp_task
+            && let Ok(Err(err)) = task.await
+        {
+            eprintln!("error: MCP HTTP server failed: {err}");
+        }
+        result
     });
+    signal_task.abort();
     shutdown_exit_code(result, signal_failed.load(Ordering::SeqCst))
 }
 
@@ -402,6 +532,42 @@ mod tests {
             assert_eq!(run_cli(args(&[sub, "--help"])), 0, "{sub} --help");
             assert_eq!(run_cli(args(&["help", sub])), 0, "help {sub}");
         }
+        #[cfg(feature = "mcp")]
+        {
+            assert_eq!(run_cli(args(&["mcp", "--help"])), 0);
+            assert_eq!(run_cli(args(&["help", "mcp"])), 0);
+        }
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn mcp_subcommand_missing_config_fails_with_code_one() {
+        let path = test_dir("mcpmissing").join("absent.yaml");
+        let code = run_cli(vec![
+            "mcp".to_string(),
+            "--config".to_string(),
+            path.display().to_string(),
+        ]);
+        assert_eq!(code, 1);
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn serve_without_mcp_bearer_token_refuses_startup() {
+        let dir = test_dir("nomcptoken");
+        let path = dir.join("config.yaml");
+        std::fs::write(
+            &path,
+            "server:\n  mcp_bearer_env: SE_MEMORY_TEST_DEFINITELY_UNSET_MCP_TOKEN_7K2\n",
+        )
+        .expect("write config");
+        let code = run_cli(vec![
+            "serve".to_string(),
+            "--config".to_string(),
+            path.display().to_string(),
+        ]);
+        assert_eq!(code, 1);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

@@ -30,6 +30,7 @@
 | `core/src/repo.rs` | Репозитории схемы и `SearchProvider` задачи 03; см. [schema.md](schema.md). |
 | `core/src/ingest.rs` | Matrix-нормализация, единый пакетный ingest и hook seam задачи 04; см. [ingest.md](ingest.md). |
 | `core/src/plugins.rs` | Manifest loader, semver/module checks, SQL AST prefix guard, config и lifecycle задачи 09; см. [plugins.md](plugins.md). |
+| `core/src/mcp/` | rmcp-сервер (stdio + Streamable HTTP с bearer), read-only core tools v1, read-side SQL/SearchProvider-интеграция задачи 15; см. [mcp.md](mcp.md). |
 | `tests/cli.rs` | Интеграционные тесты реального бинаря. |
 | `config.yaml` | Конфиг по §17, без секретов (только имена env-переменных). |
 | `core/migrations/{common,sqlite,postgres,mysql}/` | Common core schema и per-backend FTS migrations из задачи 03; раннер миграций реализован в задаче 02. |
@@ -64,9 +65,10 @@ Builtin-плагины по аудиту A1 будут жить модулями
   `image` (+webp) и `kamadak-exif` включены только при `--features media`,
   код модуля — `#[cfg(feature = "media")] pub mod media;`, регистрация хука в
   `serve` также под `cfg`; при выключенном флаге зависимостей модуля в
-  бинаре нет (подробности — [media.md](media.md)). Остальные флаги (`ai`,
-  `mcp`, `kv`, `vectorizer`, `semantic`, `graph`) пока декларативны:
-  бэкенд-крейты (rmcp, redb и т.д.) подключают их владельцы-задачи (13/15/23 и др.).
+  бинаре нет (подробности — [media.md](media.md)).
+- `mcp` гейтит `rmcp` и `core/src/mcp/` (задача 15): CLI `mcp`, HTTP MCP в
+  `serve`; `ai` пока только в `compiled_modules()`/плагинных проверках.
+  Остальные бэкенд-крейты (redb и т.д.) подключают их владельцы-задачи (23 и др.).
 
 ## Конфиг (`config.yaml`, §17)
 
@@ -157,7 +159,8 @@ Builtin-плагины по аудиту A1 будут жить модулями
 
 | Подкоманда | Поведение сейчас |
 |---|---|
-| `serve [--config <path>]` (дефолт `config.yaml`) | Читает YAML, bootstrap валидирует конфиг, ставит лог, подключает/мигрирует БД, сканирует `connectors_dir`, поднимает объединённый Matrix CS/HS-shim router на `bind:appservice_port`, CAS root берёт из `files_dir`; при сборке с `--features media` и `modules.media=true` регистрирует post-commit обработчик `attachment.stored`; обслуживает запросы до Ctrl-C и выполняет graceful shutdown. Startup-ошибки — stderr и код 1. |
+| `serve [--config <path>]` (дефолт `config.yaml`) | Читает YAML, bootstrap валидирует конфиг, ставит лог, подключает/мигрирует БД, сканирует `connectors_dir`, поднимает объединённый Matrix CS/HS-shim router на `bind:appservice_port` и (при `modules.mcp` + feature `mcp`) MCP HTTP router на `bind:mcp_port` с bearer из `server.mcp_bearer_env` (без env — ошибка старта, код 1), CAS root берёт из `files_dir`; при сборке с `--features media` и `modules.media=true` регистрирует post-commit обработчик `attachment.stored`; обслуживает запросы до Ctrl-C и выполняет graceful shutdown. Startup-ошибки — stderr и код 1. |
+| `mcp [--config <path>]` | Только при feature `mcp`: подключает/мигрирует БД и обслуживает read-only core tools по stdio (rmcp); bearer не нужен, выход по EOF с кодом 0. |
 | `install-plugin <path> [--config <path>]` | Устанавливает каталог через SQL lifecycle loader задачи 09; ошибки операции — код 1. |
 | `list-plugins [--config <path>]` | Выводит установленные плагины, версии, schema_version и enabled. |
 | `enable-plugin <name> [--config <path>]` | Включает ранее установленный plugin и восстанавливает его subscriptions. |
@@ -207,15 +210,13 @@ api_port=8085 mcp_port=8090`), SIGINT → строка shutdown, код 0.
 
 ## Тесты
 
-Всего **240** при дефолтных фичах (`ai`+`mcp`): 151 unit в `core` + 89
-интеграционных (11 против бинаря `tests/cli.rs`, 2 env-gated DB smoke
-`core/tests/db_integration.rs`, 8 `core/tests/cs_ingest.rs`,
-17 `core/tests/hooks.rs`, 4 `core/tests/hs_shim.rs`,
-4 `core/tests/ingest.rs`, 1 cross-process `core/tests/logging_init.rs`,
-15 `core/tests/plugin_mapper.rs`, 24 `core/tests/plugins_lifecycle.rs`,
-3 `core/tests/schema.rs`). Doc-тестов нет.
-`cargo test --no-default-features` — **239** (150 unit + 89): без
-`ai`/`mcp` на один cfg-тест меньше в `bootstrap::compiled_modules`.
+Всего **256** при дефолтных фичах (`ai`+`mcp`): 159 unit в `core` + 97
+интеграционных (12 `tests/cli.rs`, 2 env-gated DB smoke, 8 `cs_ingest`,
+17 `hooks`, 4 `hs_shim`, 4 `ingest`, 1 `logging_init`, 7 `mcp_core`,
+15 `plugin_mapper`, 24 `plugins_lifecycle`, 3 `schema`). Doc-тестов нет.
+`cargo test --features media` — **276** (159+9 unit + 97 интеграционных,
+включая 11 `media_module`). `--no-default-features` отключает
+`mcp`-unit/`mcp_core`, CLI-тест stdio и cfg-тесты `ai`/`mcp`.
 `--all-features` проверяется CI; cfg-тесты `compiled_modules` проверяют
 включённые и выключенные `ai`/`mcp`/`kv`.
 Задача 25 добавила модуль media: `cargo test --workspace --all-targets` —
@@ -286,8 +287,9 @@ Ctrl-C/shutdown) покрыты интеграционным smoke с реаль
 ## Известные ограничения M0
 
 - Резолв `db_url` в `serve` теперь выполняется при `db::init` (задача 02);
-  `ai_api_key` и `mcp_bearer` пока не вызываются — нет AI/HTTP/MCP-клиентов
-  (задачи 12, 15); функции резолва покрыты тестами конфига.
+  `mcp_bearer` резолвится в `serve` для HTTP MCP (задача 15), `ai_api_key` пока
+  не вызывается — нет AI-клиента (задача 12); функции резолва покрыты тестами
+  конфига.
 - Runtime/compile module validation and plugin lifecycle are implemented in
   task 09; Plugin API/mapper is implemented in task 10 ([plugin-api.md](plugin-api.md));
   AI queue execution remains deferred to task 13.
@@ -296,16 +298,17 @@ Ctrl-C/shutdown) покрыты интеграционным smoke с реаль
 
 - **Схема, FTS, базовые репозитории и ingest** реализованы в задачах 03–04 —
   см. [schema.md](schema.md) и [ingest.md](ingest.md).
-- **HTTP**: Matrix CS sink реализован в задаче 05; остальной HS-shim,
-  backfill API и MCP — задачи 06/15/21.
+- **HTTP**: Matrix CS sink и HS-shim реализованы в задачах 05–06; MCP HTTP/stdio
+  core tools v1 — задача 15 ([mcp.md](mcp.md)); backfill API — задача 21.
 - **Плагины/коннекторы**: Hook Engine и plugin loader/lifecycle реализованы
   задачами 08–09 ([hooks.md](hooks.md), [plugins.md](plugins.md)); Plugin
   API/mapper, AI execution и builtin demo — задачи 10/13/11. Runtime каталоги
   `plugins/` и `matrix_connectors/` не содержат bundled plugin/process code.
-- **Модули ai/mcp/kv/vectorizer/semantic/graph**: только feature-флаги
-  и runtime-тогглы конфига; самого кода модулей нет (задачи 13/15/23…).
-  **media** реализован в задаче 25 при `--features media` и
-  `modules.media=true` (см. [media.md](media.md)).
+- **Модули ai/mcp/kv/vectorizer/semantic/graph**: `mcp` реализован в
+  задаче 15 (feature `mcp`, rmcp; plugin/session/semantic tools отложены);
+  `media` реализован в задаче 25 при `--features media` и `modules.media=true`
+  (см. [media.md](media.md)); остальные (`ai`, `kv`, `vectorizer`,
+  `semantic`, `graph`) — пока feature-флаги и runtime-тогглы конфига (задачи 13/23…).
 - **Backfill/import orchestration** — задачи 21/22; ingest API готов, CLI всё
   ещё заглушки до подключения этих задач.
 - **tracing-appender** — не подключён сознательно (см. «Единый лог»).

@@ -16,6 +16,8 @@ pub mod db;
 pub mod hooks;
 pub mod ingest;
 pub mod logging;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 #[cfg(feature = "media")]
 pub mod media;
 pub mod plugin_api;
@@ -29,7 +31,9 @@ pub use config::{AppConfig, DbDriver};
 pub use db::{DbPool, Dialect};
 pub use hooks::{HookEngine, HookEvent, HookPhase, HookRegistration, InternalHandler, OnError};
 pub use ingest::{HookDispatcher, Ingestor, NoopHookDispatcher, NormalizedEvent};
-pub use repo::{Hit, MessageFilters, Repository, SearchProvider};
+pub use repo::{
+    Hit, MessageFilters, Repository, SearchFilters, SearchMatch, SearchOutcome, SearchProvider,
+};
 
 /// Thin process entry point used by the root binary's `main`: collect
 /// process arguments (minus argv[0]) and delegate to [`run_cli`].

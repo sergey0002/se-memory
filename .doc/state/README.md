@@ -2,7 +2,7 @@
 
 **Правило:** файлы в этом каталоге всегда отражают *фактическое* состояние кода в репозитории, а не планы из `.doc/plan/`. Если код изменился — обнови соответствующий state-файл в том же коммите. Не пиши сюда то, чего в коде нет: нереализованное помечай явно как «не реализовано» со ссылкой на задачу плана.
 
-**Обновлено:** задачи 05–10 (CS ingest, HS-shim, Hook Engine, plugin loader, Plugin API/mapper) и 25 (модуль media), ветка `main`.
+**Обновлено:** задачи 05–10 (CS ingest, HS-shim, Hook Engine, plugin loader, Plugin API/mapper), 15 (MCP core tools) и 25 (модуль media), ветка `main`.
 
 ## Домены
 
@@ -18,5 +18,6 @@
 | [matrix-cs-ingest.md](matrix-cs-ingest.md) | CS API sink, appservice auth/registry и идемпотентность send | Реализовано в задаче 05 |
 | [hs-shim.md](hs-shim.md) | Matrix homeserver shim, media upload/download и локальный CAS; живой mautrix-гейт | Shim реализован в задаче 06; фаза A ожидает стенд задачи 07 |
 | [media.md](media.md) | Опциональный модуль `media`: feature flag, WebP-превью, метаданные и post-commit триггер `attachment.stored` | Реализовано в задаче 25; ffmpeg/видео duration и транскрипция не входят |
+| [mcp.md](mcp.md) | MCP-сервер rmcp (stdio + Streamable HTTP с bearer), read-only core tools v1, лимиты/курсоры/проекции, SearchProvider-поиск | Реализовано в задаче 15; stats/plugin-tools (16), session-tools (20), semantic (24) отложены |
 
 Каждый новый домен добавляется строкой в эту таблицу и создаётся в коммите своей задачи.

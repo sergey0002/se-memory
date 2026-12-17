@@ -62,6 +62,9 @@ fn help_lists_subcommands() {
     ] {
         assert!(text.contains(sub), "help must list '{sub}':\n{text}");
     }
+    if cfg!(feature = "mcp") {
+        assert!(text.contains("mcp"), "help must list 'mcp':\n{text}");
+    }
 }
 
 #[test]
@@ -229,6 +232,7 @@ fn serve_writes_startup_line_to_log_and_waits() {
 
     let mut child = Command::new(binary())
         .args(["serve", "--config", cfg.to_str().unwrap()])
+        .env("CHATSINK_MCP_TOKEN", "serve-test-token")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -300,6 +304,141 @@ fn serve_writes_startup_line_to_log_and_waits() {
         final_log.contains("shutdown requested, stopping"),
         "log must contain shutdown line:\n{final_log}"
     );
+    cleanup(&dir);
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn stdio_mcp_command_answers_initialize_tools_list_and_call() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = test_dir("mcp-stdio");
+    let cfg = dir.join("config.yaml");
+    let db_path = dir.join("db.sqlite");
+    std::fs::write(
+        &cfg,
+        format!(
+            "db:\n  driver: sqlite\n  sqlite:\n    path: {}\n    wal: true\n    pool: 2\n",
+            db_path.display()
+        ),
+    )
+    .expect("write config");
+
+    let mut child = Command::new(binary())
+        .args(["mcp", "--config", cfg.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp stdio server");
+    let mut stdin = child.stdin.take().expect("stdin pipe");
+    let stdout = child.stdout.take().expect("stdout pipe");
+    let (tx, rx) = mpsc::channel::<String>();
+    let reader = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        let _ = tx.send(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    });
+
+    let mut send = |value: &serde_json::Value| {
+        writeln!(stdin, "{value}").expect("write JSON-RPC line");
+        stdin.flush().expect("flush stdin");
+    };
+    let read_response = |id: i64| -> serde_json::Value {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for response id={id}"
+            );
+            let line = rx
+                .recv_timeout(remaining)
+                .unwrap_or_else(|_| panic!("no MCP response for id={id}"));
+            let value: serde_json::Value =
+                serde_json::from_str(&line).unwrap_or_else(|_| panic!("bad JSON line: {line}"));
+            if value.get("id").and_then(serde_json::Value::as_i64) == Some(id) {
+                return value;
+            }
+        }
+    };
+
+    send(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "cli-stdio-test", "version": "0.1.0"}
+        }
+    }));
+    let init = read_response(1);
+    assert_eq!(init["result"]["serverInfo"]["name"], "se-memory");
+
+    send(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+    }));
+    send(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/list",
+        "params": {}
+    }));
+    let list = read_response(2);
+    let tools = list["result"]["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 10);
+    let names: Vec<_> = tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert!(names.contains(&"list_projects"));
+    assert!(names.contains(&"get_messages"));
+    assert!(names.contains(&"search_messages"));
+
+    send(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {"name": "list_projects", "arguments": {}}
+    }));
+    let call = read_response(3);
+    assert_eq!(call["result"]["isError"], false);
+    let text = call["result"]["content"][0]["text"].as_str().unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert!(parsed.as_array().unwrap().is_empty());
+
+    drop(stdin);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("mcp stdio server did not exit after stdin EOF");
+            }
+        }
+    };
+    assert_eq!(status.code(), Some(0));
+    let _ = reader.join();
     cleanup(&dir);
 }
 
