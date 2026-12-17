@@ -46,6 +46,6 @@ logging:
   keep_files: 7
 
 plugins_dir: plugins
-builtin_plugins: []                  # explicit opt-in; code registration is also required
+builtin_plugins: [demo_echo]         # explicit opt-in; code registration is also required
 connectors_dir: matrix_connectors
 files_dir: data/files

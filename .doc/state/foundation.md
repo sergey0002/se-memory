@@ -210,12 +210,12 @@ api_port=8085 mcp_port=8090`), SIGINT → строка shutdown, код 0.
 
 ## Тесты
 
-Всего **256** при дефолтных фичах (`ai`+`mcp`): 159 unit в `core` + 97
+Всего **262** при дефолтных фичах (`ai`+`mcp`): 159 unit в `core` + 103
 интеграционных (12 `tests/cli.rs`, 2 env-gated DB smoke, 8 `cs_ingest`,
-17 `hooks`, 4 `hs_shim`, 4 `ingest`, 1 `logging_init`, 7 `mcp_core`,
-15 `plugin_mapper`, 24 `plugins_lifecycle`, 3 `schema`). Doc-тестов нет.
-`cargo test --features media` — **276** (159+9 unit + 97 интеграционных,
-включая 11 `media_module`). `--no-default-features` отключает
+6 `demo_plugin`, 17 `hooks`, 4 `hs_shim`, 4 `ingest`, 1 `logging_init`,
+7 `mcp_core`, 15 `plugin_mapper`, 24 `plugins_lifecycle`, 3 `schema`).
+Doc-тестов нет. `cargo test --features media` — **282** (159+9 unit + 103
+базовых интеграционных + 11 `media_module`). `--no-default-features` отключает
 `mcp`-unit/`mcp_core`, CLI-тест stdio и cfg-тесты `ai`/`mcp`.
 `--all-features` проверяется CI; cfg-тесты `compiled_modules` проверяют
 включённые и выключенные `ai`/`mcp`/`kv`.
@@ -302,8 +302,10 @@ Ctrl-C/shutdown) покрыты интеграционным smoke с реаль
   core tools v1 — задача 15 ([mcp.md](mcp.md)); backfill API — задача 21.
 - **Плагины/коннекторы**: Hook Engine и plugin loader/lifecycle реализованы
   задачами 08–09 ([hooks.md](hooks.md), [plugins.md](plugins.md)); Plugin
-  API/mapper, AI execution и builtin demo — задачи 10/13/11. Runtime каталоги
-  `plugins/` и `matrix_connectors/` не содержат bundled plugin/process code.
+  API/mapper — задача 10 ([plugin-api.md](plugin-api.md)); builtin-демо
+  `demo_echo` — задача 11 (data-only каталог `plugins/demo_echo/` и
+  Rust-хендлеры в `core/src/builtin_plugins.rs`). AI preprocessor execution —
+  задача 13. `matrix_connectors/` не содержит bundled process code.
 - **Модули ai/mcp/kv/vectorizer/semantic/graph**: `mcp` реализован в
   задаче 15 (feature `mcp`, rmcp; plugin/session/semantic tools отложены);
   `media` реализован в задаче 25 при `--features media` и `modules.media=true`

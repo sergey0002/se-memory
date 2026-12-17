@@ -36,7 +36,7 @@ enum Command {
         #[arg(long, default_value = "config.yaml")]
         config: PathBuf,
     },
-    /// Install a declarative plugin from a directory
+    /// Install a plugin from a directory
     InstallPlugin {
         /// Path to the plugin directory
         path: PathBuf,
@@ -204,7 +204,8 @@ where
         )
         .await
         .map_err(|error| crate::plugins::PluginError::Operation(error.to_string()))?;
-        let loader = crate::plugins::PluginLoader::new(pool, None);
+        let mut loader = crate::plugins::PluginLoader::new(pool, None);
+        crate::builtin_plugins::register_builtin_plugins(&mut loader);
         command(loader, app_config).await
     });
     match result {
@@ -374,7 +375,8 @@ fn serve(config_path: &std::path::Path) -> i32 {
         }
     };
     let hooks = crate::hooks::HookEngine::new(pool.clone(), config.hooks.clone());
-    let plugin_loader = crate::plugins::PluginLoader::new(pool.clone(), Some(hooks.clone()));
+    let mut plugin_loader = crate::plugins::PluginLoader::new(pool.clone(), Some(hooks.clone()));
+    crate::builtin_plugins::register_builtin_plugins(&mut plugin_loader);
     if let Err(error) = runtime
         .block_on(plugin_loader.load_enabled(std::path::Path::new(&config.plugins_dir), &config))
     {

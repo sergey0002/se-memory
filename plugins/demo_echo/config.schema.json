@@ -1,0 +1,16 @@
+{
+  "description": "demo_echo plugin config is defaults-only: per-source/chat/project overrides are not supported by the builtin handler.",
+  "type": "object",
+  "properties": {
+    "defaults": {
+      "type": "object",
+      "properties": {
+        "fail_on_text": {
+          "type": ["string", "null"]
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

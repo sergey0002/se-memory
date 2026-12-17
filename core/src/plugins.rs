@@ -897,11 +897,22 @@ fn deep_merge(target: &mut Value, overlay: &Value) {
     }
 }
 
+/// Compiled-in builtin handler source. A factory is resolved when a plugin
+/// descriptor is registered so the handler can read that directory's config.
+pub type BuiltinHandlerFactory =
+    Arc<dyn Fn(&PluginDescriptor) -> Result<Arc<dyn InternalHandler>, PluginError> + Send + Sync>;
+
+#[derive(Clone)]
+enum BuiltinHandler {
+    Shared(Arc<dyn InternalHandler>),
+    Factory(BuiltinHandlerFactory),
+}
+
 #[derive(Clone)]
 struct BuiltinHook {
     event: String,
     phase: HookPhase,
-    handler: Arc<dyn InternalHandler>,
+    handler: BuiltinHandler,
 }
 
 /// Registration list is the executable-code boundary for builtin plugins.
@@ -938,7 +949,31 @@ impl PluginLoader {
             .push(BuiltinHook {
                 event: event.into(),
                 phase,
-                handler: Arc::new(handler),
+                handler: BuiltinHandler::Shared(Arc::new(handler)),
+            });
+    }
+
+    /// Register a compiled Rust handler factory for a builtin plugin. Unlike
+    /// `register_builtin_handler`, the factory is invoked with the verified
+    /// plugin descriptor during registration, so builtin handlers can derive
+    /// their settings from the plugin's validated `config.yaml`.
+    pub fn register_builtin_factory(
+        &mut self,
+        plugin: impl Into<String>,
+        event: impl Into<String>,
+        phase: HookPhase,
+        factory: impl Fn(&PluginDescriptor) -> Result<Arc<dyn InternalHandler>, PluginError>
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        self.builtins
+            .entry(plugin.into())
+            .or_default()
+            .push(BuiltinHook {
+                event: event.into(),
+                phase,
+                handler: BuiltinHandler::Factory(Arc::new(factory)),
             });
     }
 
@@ -1738,7 +1773,11 @@ impl PluginLoader {
                         event: hook.event.clone(),
                     })?;
                 let registration = hook_registration(manifest, hook);
-                engine.register_shared(registration, builtin.handler.clone());
+                let handler = match &builtin.handler {
+                    BuiltinHandler::Shared(handler) => handler.clone(),
+                    BuiltinHandler::Factory(factory) => factory(descriptor)?,
+                };
+                engine.register_shared(registration, handler);
             }
         } else {
             for hook in &manifest.hooks {
