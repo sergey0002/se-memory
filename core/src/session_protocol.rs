@@ -10,6 +10,7 @@
 //! never authenticates a request by itself. Tokens are never logged.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
@@ -118,6 +119,9 @@ type LatestCheckpointRow = (
     String,
     Option<String>,
 );
+
+static CHECKPOINT_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 #[derive(Clone)]
 pub struct ProtocolState {
@@ -405,6 +409,9 @@ pub async fn create_pre_compact_checkpoint(
     pool: &DbPool,
     session: &AgentSession,
 ) -> Result<CheckpointOutcome, ProtocolError> {
+    // Serialize check-then-insert so concurrent PreCompact/retry calls cannot
+    // create duplicate pre_compact checkpoints for the same coverage/state.
+    let _guard = CHECKPOINT_LOCK.lock().await;
     let dialect = pool.dialect();
     let last_sql = format!(
         "SELECT event_id FROM messages WHERE chat_id = {} ORDER BY origin_server_ts DESC, event_id DESC LIMIT 1",
@@ -855,6 +862,41 @@ pub fn router(pool: Arc<DbPool>, bearer_token: impl Into<String>, tailer: Tailer
         .layer(middleware::from_fn_with_state(auth_state, require_auth))
 }
 
+/// Run one incremental tailer scan with a bounded wait/error policy. The
+/// scan itself runs bounded file reads in `spawn_blocking`; this timeout only
+/// prevents a stuck filesystem from holding the HTTP handler indefinitely.
+async fn sync_tailer_for_protocol(state: &ProtocolState) {
+    let tailer = Tailer::new((*state.pool).clone(), (*state.tailer).clone());
+    match tokio::time::timeout(Duration::from_secs(30), tailer.scan_once()).await {
+        Ok(Ok(report)) => {
+            if report.errors > 0 {
+                tracing::warn!(
+                    plugin = "core",
+                    module = "session_protocol",
+                    errors = report.errors,
+                    messages = report.messages_processed,
+                    "tailer sync before checkpoint completed with errors"
+                );
+            }
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(
+                plugin = "core",
+                module = "session_protocol",
+                error = %error,
+                "tailer sync before checkpoint failed; creating checkpoint from stored events"
+            );
+        }
+        Err(_) => {
+            tracing::warn!(
+                plugin = "core",
+                module = "session_protocol",
+                "tailer sync before checkpoint timed out"
+            );
+        }
+    }
+}
+
 fn checkpoint_response(outcome: CheckpointOutcome) -> Value {
     json!({
         "checkpoint_id": outcome.checkpoint_id,
@@ -873,6 +915,20 @@ async fn checkpoint_handler(
     Extension(auth): Extension<AuthScope>,
     Path(id): Path<String>,
 ) -> Response {
+    // A binding token only authorizes its own existing session; verify that
+    // before any filesystem sync. The global bearer authorizes syncing first so
+    // a brand-new transcript on disk can register its session before resolve.
+    if auth.0.is_some() {
+        let session = match resolve_session(&state.pool, &id).await {
+            Ok(Some(session)) => session,
+            Ok(None) => return not_found(&id),
+            Err(error) => return internal_error(error),
+        };
+        if let Err(response) = authorize_session(&auth, &session) {
+            return response;
+        }
+    }
+    sync_tailer_for_protocol(&state).await;
     let session = match resolve_session(&state.pool, &id).await {
         Ok(Some(session)) => session,
         Ok(None) => return not_found(&id),
@@ -880,18 +936,6 @@ async fn checkpoint_handler(
     };
     if let Err(response) = authorize_session(&auth, &session) {
         return response;
-    }
-    // Synchronously flush the transcript tail (PreCompact lossless guarantee)
-    // using persisted file cursors before creating the checkpoint.
-    let tailer = Tailer::new((*state.pool).clone(), (*state.tailer).clone());
-    if let Err(error) = tailer.scan_once().await {
-        tracing::warn!(
-            plugin = "core",
-            module = "session_protocol",
-            session_id = %session.session_id,
-            error = %error,
-            "tailer sync before checkpoint failed; creating checkpoint from stored events"
-        );
     }
     match create_pre_compact_checkpoint(&state.pool, &session).await {
         Ok(outcome) => (StatusCode::OK, Json(checkpoint_response(outcome))).into_response(),
@@ -987,7 +1031,9 @@ async fn hook_session_start_handler(
         }
     };
     let source = body.get("source").and_then(Value::as_str);
-    if source.is_some() && source != Some("compact") {
+    // Only SessionStart(source=compact) injects the post-compact hint;
+    // missing/startup/resume/clear/fork return an explicit empty object.
+    if source != Some("compact") {
         return (StatusCode::OK, Json(json!({}))).into_response();
     }
     let session_id = body
@@ -1003,20 +1049,16 @@ async fn hook_session_start_handler(
             .into_response();
     };
     let session = match resolve_session(&state.pool, session_id).await {
-        Ok(session) => session,
+        Ok(Some(session)) => session,
+        Ok(None) => return not_found(session_id),
         Err(error) => return internal_error(error),
     };
-    if let Some(session) = &session
-        && let Err(response) = authorize_session(&auth, session)
-    {
+    if let Err(response) = authorize_session(&auth, &session) {
         return response;
-    }
-    if auth.0.is_some() && session.is_none() {
-        return forbidden();
     }
     (
         StatusCode::OK,
-        Json(post_compact_context_json(session.as_ref(), session_id)),
+        Json(post_compact_context_json(Some(&session), session_id)),
     )
         .into_response()
 }

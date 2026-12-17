@@ -23,13 +23,19 @@ bulk-импортёром задачи 22). Экспорт: `TranscriptParser`, 
   `isSidechain` / `cwd` / `message.model` учитываются; subagent-файлы
   `.../<session>/subagents/agent-<id>.jsonl` получают внешний id
   `<parent>:agent-<id>`, `parent_session_id` = родительский внешний id,
-  `agent_kind=subagent`, `is_sidechain=true`. Compaction-маркеры:
+  `agent_kind=subagent`, `is_sidechain=true`; каталог `<parent>/subagents/`
+  авторитетен для parent-связи даже при отличии `sessionId` внутри записи
+  (точные live-поля subagent JSONL не верифицированы). Смешанный assistant-блок
+  `[text, tool_use]` сохраняет в body и текст, и краткую `tool_use`-сводку
+  (полный raw — в `events.json`). Compaction-маркеры:
   `type=system, subtype=compact_boundary` (также `type=compact_boundary`/`compaction`),
   `compact_metadata.trigger/pre_tokens`, `summary`/`compact_summary` при наличии.
 - **Codex:** `{timestamp, ordinal, type, payload}`. `session_meta` обновляет контекст
   (`payload.id`, `parent_thread_id`/`forked_from_id`/`source.subagent.thread_spawn.parent_thread_id`,
   `thread_source=subagent`/наличие parent → `agent_kind=subagent`, `cwd`).
-  `response_item` (`message` с role user/assistant/system→tool, `function_call`/
+  `response_item` (`message` с role user/assistant/system→tool,
+  `agent_message`/`assistant_message`/`user_message` — текст из `message`/`text`/`content`,
+  роль assistant/user, event_id по ordinal; `function_call`/
   `custom_tool_call`/`local_shell_call` → `tool_use`, `*_output` → `tool_result`),
   `event_msg` (`user_message`, `agent_message`), `compacted` (`payload.message` summary,
   `trigger`/`tokens_before`). `record_key` = `ordinal` (фолбэк `payload.id`/`call_id`),
@@ -53,7 +59,8 @@ bulk-импортёром задачи 22). Экспорт: `TranscriptParser`, 
 
 ## Watcher/tailer (`core/src/tailer.rs`)
 
-- **Отклонение:** используется переносимый **polling-watcher** вместо `notify`
+- **Отклонение (чекбокс `notify` в плане оставлен `[ ]`, требует принятия
+  владельцем):** используется переносимый **polling-watcher** вместо `notify`
   (крейт `notify` отсутствует в offline-кэше Cargo; новые тяжёлые зависимости не
   добавлялись). Интервал `tailer.poll_interval_ms`, в тестах 20 мс. `Tailer::scan_once()`
   — детерминированный один проход; `Tailer::run(shutdown)`/`spawn(shutdown)`
@@ -72,10 +79,21 @@ bulk-импортёром задачи 22). Экспорт: `TranscriptParser`, 
   `byte_offset`, `last_uuid`, `updated_at`; upsert диалектный
   (`ON CONFLICT ... DO UPDATE`/`ON DUPLICATE KEY UPDATE`). `get_file_cursor()` —
   read helper. Рестарт с существующим offset не перечитывает обработанное.
-  Неполная последняя строка без `\n` не парсится и не сдвигает offset (ждёт
-  завершения); при дописывании `\n` строка забирается. Строки больше
-  `max_line_bytes` и битый JSON/не-UTF8 логируются/пропускаются, курсор идёт
-  дальше; ошибка чтения/parsing одного файла не валит остальные (счётчик `errors`).
+  Неполная последняя строка без `\n` в пределах лимита не парсится и не сдвигает
+  offset (ждёт завершения); при дописывании `\n` строка забирается. Чтение
+  файла ограниченное (чанки 64 KiB, не `read_to_end`), буфер строки не растёт
+  больше `max_line_bytes`; строка с `\n` длиннее лимита пропускается + `errors++`.
+  Незавершённая строка, уже превысившая `max_line_bytes`, безопасно
+  пропускается без роста памяти: ошибка логируется/считается, её прочитанные
+  байты сдвигают курсор (после появления `\n` остаток продолжает обработку).
+  Битый JSON/не-UTF8 строки логируются/пропускаются и считаются в `errors`;
+  ошибка чтения/parsing одного файла не валит остальные. Файловые stat/read/parse
+  операции в `scan_once` выполняются в `spawn_blocking` (листинг корней — тоже),
+  async-исполнитель не блокируется; `scan_once` сериализован process-level tokio
+  `Mutex` (poll-цикл и checkpoint не гоняют курсор). После ingest деривация
+  сообщений и запись fallback-compaction — non-fatal: ошибка логируется
+  (`warn`) + `report.errors++`, курсор сохраняется/сдвигается, остальные строки и
+  файлы продолжаются (ingest уже закоммичен).
 - **Ротация/truncation:** если `size < byte_offset` или сменились `device`/`inode`,
   offset сбрасывается в 0 (курсор обновляется device/inode); повторная запись
   дедуплицируется `event_id` (events/messages идемпотентны). Пустой файл с reset
@@ -98,7 +116,11 @@ bulk-импортёром задачи 22). Экспорт: `TranscriptParser`, 
   `…[truncated tool args: N chars total; full text in events.json]`, class `tool_use_args`.
 - `tool` test log (эвристика по маркерам `test result:`/`failures:`/`running `+
   `cargo test|pytest|error[` и т.п.) — только строки ошибок/предупреждений/паник
-  + хвост 20 строк в бюджете `test_log_budget_chars`, class `test_log`.
+  + хвост 20 строк в бюджете `test_log_budget_chars`, class `test_log`;
+  маркер обрезки добавляется только при реально выкинутых строках и не выводит
+  тело за бюджет, короткий лог получает `truncated=false`; распознавание
+  покрывает cargo test/pytest/`running N tests`/`... ok`/`FAILED test_` без
+  ложных срабатываний на обычный код/дамп (unit-тесты).
 - `tool` большой вывод (длиннее `dump_budget_chars`) — голова-сниппет до бюджета
   + маркер `…[truncated dump: N chars omitted, M chars total; full text in events.json]`,
   class `file_dump`; иначе `tool_result` / `attachment` / `system`.
@@ -167,10 +189,14 @@ sha256 lookup) — только свою сессию (чужая сессия �
 внутренний `session_id` или уникальный `external_session_id` (через новый
 `SessionRegistry::find_session_by_external_any`).
 
-- `POST /sessions/{id}/checkpoint` (PreCompact): `{id}` резолвится (неизвестная →
-  `404`), проверяется scope binding; `Tailer::scan_once()` синхронно дотягивает
-  хвост транскрипта по `core_file_cursors` (ошибки логируются, checkpoint всё
-  равно создаётся из сохранённых событий); `create_pre_compact_checkpoint`
+- `POST /sessions/{id}/checkpoint` (PreCompact): для глобального bearer сначала
+  выполняется синхронный `Tailer::scan_once()` в `spawn_blocking`-чтении с
+  таймаутом 30 с (ошибки/таймаут логируются; хвост дотягивается по
+  `core_file_cursors`, новая сессия из файла успевает зарегистрироваться), затем
+  `resolve_session` (`{id}` — internal или уникальный external; неизвестная →
+  `404`); для binding-токена сессия/scope проверяются до скана. Создание
+  checkpoint сериализовано process-level `Mutex` (конкурентные/повторные вызовы
+  дедуплицируются в одну строку `deduplicated=true`). `create_pre_compact_checkpoint`
   вычисляет `covered_to_event_id` = последний event_id проекции `messages` чата
   (DESC ts,id), собирает детерминированный `state_json` из `session_state`
   (`current_task`, `decisions`, `constraints`, `open_questions`, `files_touched`)
@@ -222,8 +248,9 @@ sha256 lookup) — только свою сессию (чужая сессия �
 - **Подсказка после compact:** `POST /sessions/{id}/post-compact-context`
   (auth как выше) и `POST /hooks/session-start` (Claude `SessionStart` hook
   input JSON `{source, session_id}`; auth глобальный bearer или binding,
-  `source != "compact"` → `200 {}`, неизвестная session с глобальным bearer →
-  подсказка по переданному id). Ответ (`post_compact_context_json`):
+  подсказка только при `source == "compact"` (missing/startup/resume/fork/clear →
+  явный `200 {}` без инъекции), неизвестная session (в т.ч. с глобальным
+  bearer) → `404`). Ответ (`post_compact_context_json`):
   `{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":
   "Сессия <external> (session_id <internal>). После сжатия вызови
   session_brief() + session_recall(<текущая задача>), чтобы восстановить
@@ -248,7 +275,7 @@ test_log_budget_chars=3000, tool_args_budget_chars=500, repeated_min_chars=1024}
 
 ## Проверки задачи 19
 
-`core/tests/jsonl_tailer.rs` (target `jsonl_tailer`, 6 тестов, SQLite +
+`core/tests/jsonl_tailer.rs` (target `jsonl_tailer`, 10 тестов, SQLite +
 временные файлы в `std::env::temp_dir()`): incremental append/курсор
 `core_file_cursors`/роли+kind+metadata/decision>tool salience/model; sidechain
 Claude `subagents/agent-*.jsonl` и Codex `session_meta.parent_thread_id` +
@@ -268,11 +295,24 @@ tool-дамп >100 КБ: полный текст в `events.json`/`text_body`, `
 `search_messages` находят видимый маркер и не находят выкинутый шум; ingest
 без деривации оставляет `normalized_body=NULL`, `token_count=0`, `salience=NULL`
 и `metadata.role/kind`; polling watcher подхватывает дописанную строку и
-останавливается по shutdown.
+останавливается по shutdown. Ревью-дополнения: огромная строка без `\n`/с `\n`
+(1 МБ/4 КБ при `max_line_bytes=256`) читается bounded-чанками, ошибки учтены,
+валидные строки обработаны, курсор корректен; ошибка post-commit деривации
+(SQLite trigger на UPDATE) не фатальна — ingest обеих строк прошёл, `errors++`,
+курсор сдвинут, повторный poll не перечитывает; Codex `response_item`
+`agent_message`/`user_message` ингестятся с ordinal/role и raw в `events.json`;
+повторный fallback-compaction после replay через смену inode/truncation не
+плодит дубль; новая сессия только в файле при `tailer.enabled=false` +
+два конкурентных `POST /sessions/{external}/checkpoint` с глобальным bearer
+создают сессию/checkpoint без дублей, равные timestamp дают детерминированный
+`covered_to_event_id`; parser-тест смешанного `[text, tool_use]` и
+subagent-parent по каталогу; hook missing/startup source → `{}`, неизвестная
+session → `404`.
 
 Прогнано (общий `CARGO_TARGET_DIR=se-memory/tmp/shared-target`,
-`--offline --locked`): `cargo test --offline --locked --test jsonl_tailer`
-(6 passed) и `--test sessions_registry --test schema --test mcp_core --test
+`--offline --locked`): `cargo test --offline --locked -p se-memory-core --lib` (176 passed),
+`cargo test --offline --locked --test jsonl_tailer`
+(10 passed) и `--test sessions_registry --test schema --test mcp_core --test
 mcp_projects --test ai_queue --test backfill_jobs --test cli` (все passed),
 `cargo test --offline --locked --test ingest` (4 passed), `cargo fmt --all --
 --check`, `cargo clippy --offline --locked --all-targets -- -D warnings`,

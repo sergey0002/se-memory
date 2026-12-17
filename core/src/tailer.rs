@@ -20,6 +20,9 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+static SCAN_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
 use chrono::Utc;
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
@@ -129,6 +132,268 @@ pub struct Tailer {
     estimator: HeuristicTokenEstimator,
 }
 
+struct BlockingFileOutcome {
+    up_to_date: bool,
+    skipped: bool,
+    len: i64,
+    device: i64,
+    inode: i64,
+    reset: bool,
+    advanced: u64,
+    new_offset: i64,
+    items: Vec<ParsedItem>,
+    last_key: Option<String>,
+    errors: usize,
+}
+
+/// Bounded-memory, blocking file read/parse step (runs in `spawn_blocking`).
+/// Reads in 64 KiB chunks, never stores more than `max_line_bytes` of one
+/// line, and advances the cursor over an oversized partial line at EOF so a
+/// single huge line without `\n` cannot cause repeated full-file scans/polls.
+#[allow(clippy::too_many_arguments)]
+fn read_file_blocking(
+    path: &Path,
+    harness: &str,
+    cursor_exists: bool,
+    existing_device: Option<i64>,
+    existing_inode: Option<i64>,
+    existing_offset: i64,
+    max_line_bytes: usize,
+) -> Result<BlockingFileOutcome, String> {
+    let metadata =
+        std::fs::metadata(path).map_err(|error| format!("stat {}: {error}", path.display()))?;
+    if !metadata.is_file() {
+        return Ok(BlockingFileOutcome {
+            up_to_date: true,
+            skipped: true,
+            len: 0,
+            device: 0,
+            inode: 0,
+            reset: false,
+            advanced: 0,
+            new_offset: 0,
+            items: Vec::new(),
+            last_key: None,
+            errors: 0,
+        });
+    }
+    let len = metadata.len() as i64;
+    let (device, inode) = device_inode(&metadata);
+    let mut offset = existing_offset.max(0);
+    let reset = existing_device.is_some_and(|old| old != device)
+        || existing_inode.is_some_and(|old| old != inode)
+        || len < offset;
+    if reset {
+        offset = 0;
+    }
+    if cursor_exists && !reset && len == offset {
+        return Ok(BlockingFileOutcome {
+            up_to_date: true,
+            skipped: false,
+            len,
+            device,
+            inode,
+            reset,
+            advanced: 0,
+            new_offset: offset,
+            items: Vec::new(),
+            last_key: None,
+            errors: 0,
+        });
+    }
+    if len == 0 {
+        return Ok(BlockingFileOutcome {
+            up_to_date: false,
+            skipped: false,
+            len,
+            device,
+            inode,
+            reset,
+            advanced: 0,
+            new_offset: 0,
+            items: Vec::new(),
+            last_key: None,
+            errors: 0,
+        });
+    }
+
+    let mut file = File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
+    let mut parser = TranscriptParser::new(harness, Some(path));
+    if harness == HARNESS_CODEX {
+        let mut prefix = Vec::new();
+        let mut prefix_buf = [0u8; 8192];
+        let mut total = 0usize;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|error| format!("seek prefix {}: {error}", path.display()))?;
+        while total < 65_536 {
+            let read = file
+                .read(&mut prefix_buf)
+                .map_err(|error| format!("read prefix {}: {error}", path.display()))?;
+            if read == 0 {
+                break;
+            }
+            prefix.extend_from_slice(&prefix_buf[..read]);
+            total += read;
+            if read < prefix_buf.len() {
+                break;
+            }
+        }
+        parser.prime_from_prefix(&prefix);
+    }
+    file.seek(SeekFrom::Start(offset as u64))
+        .map_err(|error| format!("seek {}: {error}", path.display()))?;
+
+    let mut parsed_items: Vec<ParsedItem> = Vec::new();
+    let mut last_key: Option<String> = None;
+    let mut errors = 0usize;
+    let mut consumed_complete: u64 = 0;
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut line_total_bytes: u64 = 0;
+    let mut discard_until_newline = false;
+    let mut buffer = [0u8; 64 * 1024];
+
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| format!("read {}: {error}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        let mut pos = 0usize;
+        while pos < read {
+            if discard_until_newline {
+                if let Some(rel) = buffer[pos..read].iter().position(|byte| *byte == b'\n') {
+                    let bytes_before_newline = rel as u64;
+                    consumed_complete += line_total_bytes + bytes_before_newline + 1;
+                    line_total_bytes = 0;
+                    discard_until_newline = false;
+                    pos += rel + 1;
+                } else {
+                    line_total_bytes += (read - pos) as u64;
+                    pos = read;
+                }
+                continue;
+            }
+            if let Some(rel) = buffer[pos..read].iter().position(|byte| *byte == b'\n') {
+                let chunk_line_bytes = rel as u64;
+                let total_line = line_total_bytes + chunk_line_bytes;
+                if total_line > max_line_bytes as u64 {
+                    errors += 1;
+                    tracing::warn!(
+                        plugin = "core",
+                        module = "tailer",
+                        path = %path.display(),
+                        bytes = total_line,
+                        max_line_bytes,
+                        "skipping oversized transcript line"
+                    );
+                    consumed_complete += total_line + 1;
+                    line_total_bytes = 0;
+                    line_buf.clear();
+                    pos += rel + 1;
+                    continue;
+                }
+                line_buf.extend_from_slice(&buffer[pos..pos + rel]);
+                let mut line_bytes = line_buf.as_slice();
+                if line_bytes.ends_with(b"\r") {
+                    line_bytes = &line_bytes[..line_bytes.len() - 1];
+                }
+                match std::str::from_utf8(line_bytes) {
+                    Ok(line) => {
+                        if !line.trim().is_empty() {
+                            match parser.parse_line(line) {
+                                Ok(items) => {
+                                    for item in items {
+                                        match &item {
+                                            ParsedItem::Message(message) => {
+                                                last_key = Some(message.record_key.clone());
+                                            }
+                                            ParsedItem::Compaction(marker) => {
+                                                last_key = Some(marker.record_key.clone());
+                                            }
+                                        }
+                                        parsed_items.push(item);
+                                    }
+                                }
+                                Err(error) => {
+                                    errors += 1;
+                                    tracing::warn!(
+                                        plugin = "core",
+                                        module = "tailer",
+                                        path = %path.display(),
+                                        error = %error,
+                                        "skipping malformed transcript line"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        errors += 1;
+                        tracing::warn!(
+                            plugin = "core",
+                            module = "tailer",
+                            path = %path.display(),
+                            error = %error,
+                            "skipping non-UTF8 transcript line"
+                        );
+                    }
+                }
+                consumed_complete += total_line + 1;
+                line_total_bytes = 0;
+                line_buf.clear();
+                pos += rel + 1;
+            } else {
+                let chunk_len = (read - pos) as u64;
+                if line_total_bytes + chunk_len > max_line_bytes as u64 {
+                    if !discard_until_newline {
+                        errors += 1;
+                        tracing::warn!(
+                            plugin = "core",
+                            module = "tailer",
+                            path = %path.display(),
+                            bytes = line_total_bytes + chunk_len,
+                            max_line_bytes,
+                            "skipping oversized incomplete transcript line"
+                        );
+                    }
+                    line_total_bytes += chunk_len;
+                    line_buf.clear();
+                    discard_until_newline = true;
+                } else {
+                    line_buf.extend_from_slice(&buffer[pos..read]);
+                    line_total_bytes += chunk_len;
+                }
+                pos = read;
+            }
+        }
+    }
+
+    // If an oversized partial line ended at EOF without a newline, its bytes
+    // are already marked oversized/error: advance past them to avoid
+    // re-reading the huge prefix on every poll. Normal partial lines stay
+    // unread (wait for newline).
+    let skipped_partial = if discard_until_newline {
+        line_total_bytes
+    } else {
+        0
+    };
+    let advanced = consumed_complete + skipped_partial;
+    Ok(BlockingFileOutcome {
+        up_to_date: false,
+        skipped: false,
+        len,
+        device,
+        inode,
+        reset,
+        advanced,
+        new_offset: offset + advanced as i64,
+        items: parsed_items,
+        last_key,
+        errors,
+    })
+}
+
 impl Tailer {
     pub fn new(pool: DbPool, config: TailerConfig) -> Self {
         Self {
@@ -196,6 +461,13 @@ impl Tailer {
     /// One incremental scan of all configured harness roots. Safe when
     /// directories are absent (treated as empty).
     pub async fn scan_once(&self) -> Result<ScanReport, TailerError> {
+        // Serialize poll-loop and checkpoint/pre-compact scans in this process
+        // so cursor updates and replay dedup cannot race.
+        let _guard = SCAN_LOCK.lock().await;
+        self.scan_once_locked().await
+    }
+
+    async fn scan_once_locked(&self) -> Result<ScanReport, TailerError> {
         let mut report = ScanReport::default();
         let mut seen = HashSet::new();
         let roots = [
@@ -216,12 +488,18 @@ impl Tailer {
                 );
                 continue;
             };
-            if !root.is_dir() {
-                continue;
-            }
-            let mut files = Vec::new();
-            collect_jsonl_files(&root, &mut files);
-            files.sort();
+            let root_for_scan = root.clone();
+            let files = tokio::task::spawn_blocking(move || {
+                if !root_for_scan.is_dir() {
+                    return Vec::new();
+                }
+                let mut files = Vec::new();
+                collect_jsonl_files(&root_for_scan, &mut files);
+                files.sort();
+                files
+            })
+            .await
+            .unwrap_or_default();
             for file in files {
                 if !seen.insert((harness.to_string(), file.clone())) {
                     continue;
@@ -256,13 +534,6 @@ impl Tailer {
 
     async fn process_file(&self, path: &Path, harness: &str) -> Result<ScanReport, TailerError> {
         let mut report = ScanReport::default();
-        let metadata = std::fs::metadata(path)
-            .map_err(|error| TailerError::Io(format!("stat {}: {error}", path.display())))?;
-        if !metadata.is_file() {
-            return Ok(report);
-        }
-        let len = metadata.len() as i64;
-        let (device, inode) = device_inode(&metadata);
         let path_string = path.to_string_lossy().into_owned();
         let source_id = format!("sessions:{harness}");
         let dialect = self.pool.dialect();
@@ -277,155 +548,61 @@ impl Tailer {
             CursorRow,
             [&source_id, &path_string]
         );
-        let mut offset = existing.as_ref().map(|row| row.2.max(0)).unwrap_or(0);
-        let reset = match &existing {
-            Some((old_device, old_inode, _, _)) => {
-                old_device.is_some_and(|old| old != device)
-                    || old_inode.is_some_and(|old| old != inode)
-                    || len < offset
-            }
-            None => false,
-        };
-        if reset {
-            offset = 0;
-        }
+        let existing_device = existing.as_ref().and_then(|row| row.0);
+        let existing_inode = existing.as_ref().and_then(|row| row.1);
+        let existing_offset = existing.as_ref().map(|row| row.2).unwrap_or(0);
         let cursor_exists = existing.is_some();
-        if cursor_exists && !reset && len == offset {
+        let old_last_uuid = existing.as_ref().and_then(|row| row.3.clone());
+
+        let path_for_blocking = path.to_path_buf();
+        let harness_owned = harness.to_string();
+        let max_line_bytes = self.config.max_line_bytes;
+        let outcome = tokio::task::spawn_blocking(move || {
+            read_file_blocking(
+                &path_for_blocking,
+                &harness_owned,
+                cursor_exists,
+                existing_device,
+                existing_inode,
+                existing_offset,
+                max_line_bytes,
+            )
+        })
+        .await
+        .map_err(|error| TailerError::Io(format!("tailer blocking read task failed: {error}")))?
+        .map_err(TailerError::Io)?;
+
+        if outcome.up_to_date || outcome.skipped {
             return Ok(report);
         }
-        if len == 0 {
-            if reset {
+        if outcome.len == 0 {
+            if outcome.reset {
                 self.save_cursor(
                     &source_id,
                     &path_string,
-                    device,
-                    inode,
+                    outcome.device,
+                    outcome.inode,
                     0,
-                    existing.as_ref().and_then(|row| row.3.clone()),
+                    old_last_uuid,
                 )
                 .await?;
             }
             return Ok(report);
         }
-
-        // Prime Codex metadata from the beginning of the file so a restart
-        // starting at a non-zero offset still knows session/parent ids.
-        let mut parser = TranscriptParser::new(harness, Some(path));
-        if harness == HARNESS_CODEX {
-            let mut prefix = Vec::new();
-            if let Ok(mut file) = File::open(path) {
-                let mut buffer = [0u8; 8192];
-                let mut total = 0usize;
-                while total < 65_536 {
-                    match file.read(&mut buffer) {
-                        Ok(0) | Err(_) => break,
-                        Ok(read) => {
-                            prefix.extend_from_slice(&buffer[..read]);
-                            total += read;
-                            if read < buffer.len() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            parser.prime_from_prefix(&prefix);
-        }
-
-        let mut file = File::open(path)
-            .map_err(|error| TailerError::Io(format!("open {}: {error}", path.display())))?;
-        file.seek(SeekFrom::Start(offset as u64))
-            .map_err(|error| TailerError::Io(format!("seek {}: {error}", path.display())))?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .map_err(|error| TailerError::Io(format!("read {}: {error}", path.display())))?;
-        if bytes.is_empty() {
-            return Ok(report);
-        }
-
-        let mut consumed = 0usize;
-        let mut parsed_items: Vec<ParsedItem> = Vec::new();
-        let mut last_key: Option<String> = None;
-        for line_slice in bytes.split_inclusive(|byte| *byte == b'\n') {
-            if !line_slice.ends_with(b"\n") {
-                // Incomplete last line: leave it unread (offset stays before it).
-                break;
-            }
-            let line_len = line_slice.len();
-            if line_len > self.config.max_line_bytes {
-                tracing::warn!(
-                    plugin = "core",
-                    module = "tailer",
-                    path = %path.display(),
-                    bytes = line_len,
-                    "skipping oversized transcript line"
-                );
-                consumed += line_len;
-                continue;
-            }
-            consumed += line_len;
-            let mut line_bytes = &line_slice[..line_len - 1];
-            if line_bytes.ends_with(b"\r") {
-                line_bytes = &line_bytes[..line_bytes.len() - 1];
-            }
-            let line = match std::str::from_utf8(line_bytes) {
-                Ok(text) => text,
-                Err(error) => {
-                    tracing::warn!(
-                        plugin = "core",
-                        module = "tailer",
-                        path = %path.display(),
-                        error = %error,
-                        "skipping non-UTF8 transcript line"
-                    );
-                    report.errors += 1;
-                    continue;
-                }
-            };
-            if line.trim().is_empty() {
-                continue;
-            }
-            match parser.parse_line(line) {
-                Ok(items) => {
-                    for item in items {
-                        match &item {
-                            ParsedItem::Message(message) => {
-                                last_key = Some(message.record_key.clone());
-                            }
-                            ParsedItem::Compaction(marker) => {
-                                last_key = Some(marker.record_key.clone());
-                            }
-                        }
-                        parsed_items.push(item);
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        plugin = "core",
-                        module = "tailer",
-                        path = %path.display(),
-                        error = %error,
-                        "skipping malformed transcript line"
-                    );
-                    report.errors += 1;
-                }
-            }
-        }
+        report.errors += outcome.errors;
 
         let mut sessions_by_external: HashMap<String, AgentSession> = HashMap::new();
         let mut normalized_events = Vec::new();
         let mut derived_messages: Vec<TranscriptMessage> = Vec::new();
         let mut fallback_compactions: Vec<(AgentSession, CompactionRecord)> = Vec::new();
 
-        for item in &parsed_items {
+        for item in &outcome.items {
             match item {
                 ParsedItem::Message(message) => {
                     let session = self
                         .ensure_session(message, &mut sessions_by_external)
                         .await?;
                     let event = message.to_normalized_event(&message.session_id);
-                    // `event.chat` is the external session id; ingest resolves
-                    // it via (source `sessions:<harness>`, chats.external_id).
                     let _ = &session;
                     normalized_events.push(event);
                     derived_messages.push(message.clone());
@@ -448,30 +625,57 @@ impl Tailer {
             report.events_inserted += ingest_report.inserted_events;
             report.projections_created += ingest_report.projected_messages;
             for message in &derived_messages {
-                self.derive_message(message).await?;
+                // Ingest is already committed: a derivation failure must not
+                // abort the file/cursor (otherwise every poll replays the file
+                // and later lines stall). Log, count, and continue.
+                match self.derive_message(message).await {
+                    Ok(()) => {}
+                    Err(error) => {
+                        report.errors += 1;
+                        tracing::warn!(
+                            plugin = "core",
+                            module = "tailer",
+                            path = %path.display(),
+                            event_id = %message.event_id,
+                            error = %error,
+                            "post-commit message derivation failed; continuing"
+                        );
+                    }
+                }
                 report.messages_processed += 1;
             }
             for (session, marker) in &fallback_compactions {
-                if self.record_fallback_compaction(session, marker).await? {
-                    report.compactions_detected += 1;
+                match self.record_fallback_compaction(session, marker).await {
+                    Ok(true) => report.compactions_detected += 1,
+                    Ok(false) => {}
+                    Err(error) => {
+                        report.errors += 1;
+                        tracing::warn!(
+                            plugin = "core",
+                            module = "tailer",
+                            path = %path.display(),
+                            compaction_key = %marker.record_key,
+                            error = %error,
+                            "fallback compaction record failed; continuing"
+                        );
+                    }
                 }
             }
         }
 
-        if consumed > 0 || reset {
-            let new_offset = offset + consumed as i64;
+        if outcome.advanced > 0 || outcome.reset {
             self.save_cursor(
                 &source_id,
                 &path_string,
-                device,
-                inode,
-                new_offset,
-                last_key.or_else(|| existing.as_ref().and_then(|row| row.3.clone())),
+                outcome.device,
+                outcome.inode,
+                outcome.new_offset,
+                outcome.last_key.or(old_last_uuid),
             )
             .await?;
-            report.bytes_processed += consumed as u64;
+            report.bytes_processed += outcome.advanced;
         }
-        if !parsed_items.is_empty() {
+        if !outcome.items.is_empty() {
             report.files_processed += 1;
         }
         Ok(report)

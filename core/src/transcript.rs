@@ -328,20 +328,16 @@ fn claude_identity(
         || path_context.subagent_parent.is_some();
 
     if let Some(parent_from_path) = path_context.subagent_parent.as_deref() {
-        let parent = json_session
-            .clone()
-            .filter(|session| session != parent_from_path)
-            .or_else(|| Some(parent_from_path.to_string()))
-            .or_else(|| json_session.clone());
+        // The directory `<parent>/subagents/agent-<id>.jsonl` is authoritative
+        // for the parent link (exact subagent JSONL fields are unverified live;
+        // Claude Code docs describe the same layout). A differing `sessionId`
+        // inside the subagent record does not override the directory parent.
+        let parent = Some(parent_from_path.to_string());
         let agent = json_agent
             .or_else(|| path_context.subagent_agent.clone())
             .unwrap_or_else(|| "unknown".to_string());
-        let base = parent
-            .clone()
-            .or_else(|| json_session.clone())
-            .unwrap_or_else(|| "subagent".to_string());
         return Some((
-            format!("{base}:agent-{agent}"),
+            format!("{parent_from_path}:agent-{agent}"),
             parent,
             "subagent".to_string(),
             true,
@@ -715,6 +711,10 @@ impl TranscriptParser {
                         "assistant".to_string()
                     };
                     text = analysis.texts.join("\n");
+                    if !analysis.tool_uses.is_empty() && !analysis.tool_use_text.is_empty() {
+                        text.push('\n');
+                        text.push_str(&analysis.tool_use_text);
+                    }
                     kind = if !is_user && looks_like_decision(&text) {
                         "decision".to_string()
                     } else {
@@ -882,6 +882,30 @@ impl TranscriptParser {
                         if text.is_empty() {
                             return Ok(Vec::new());
                         }
+                        let kind = if role == "assistant" && looks_like_decision(&text) {
+                            "decision"
+                        } else {
+                            "message"
+                        };
+                        Ok(vec![ParsedItem::Message(make_message(
+                            role,
+                            kind,
+                            text,
+                            None,
+                            None,
+                            Vec::new(),
+                        ))])
+                    }
+                    "agent_message" | "assistant_message" | "user_message" => {
+                        let text = extract_codex_response_text(&payload);
+                        if text.is_empty() {
+                            return Ok(Vec::new());
+                        }
+                        let role = if payload_type == "user_message" {
+                            "user"
+                        } else {
+                            "assistant"
+                        };
                         let kind = if role == "assistant" && looks_like_decision(&text) {
                             "decision"
                         } else {
@@ -1100,6 +1124,23 @@ fn analyze_content(content: &Value) -> ContentAnalysis {
     }
     analysis.tool_use_text = analysis.tool_use_text.trim_end().to_string();
     analysis
+}
+
+fn extract_codex_response_text(payload: &Value) -> String {
+    if let Some(text) = payload
+        .get("message")
+        .and_then(Value::as_str)
+        .or_else(|| payload.get("text").and_then(Value::as_str))
+    {
+        let text = text.trim();
+        if !text.is_empty() {
+            return text.to_string();
+        }
+    }
+    payload
+        .get("content")
+        .map(extract_content_text)
+        .unwrap_or_default()
 }
 
 fn summarize_tool_use(name: &str, args: Option<&Value>) -> String {

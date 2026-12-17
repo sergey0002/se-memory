@@ -49,26 +49,118 @@ pub fn tool_output_hash(role: &str, kind: &str, text: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
+fn head_has_running_tests(head: &str) -> bool {
+    for line in head.lines().take(80) {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("running ") {
+            let tokens: Vec<&str> = rest.split_whitespace().collect();
+            if tokens.len() >= 2
+                && tokens[0].chars().all(|ch| ch.is_ascii_digit())
+                && tokens[1].starts_with("test")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn looks_like_test_log(text: &str) -> bool {
     let lower = text.to_lowercase();
-    let head: String = lower.chars().take(8000).collect();
-    let markers = [
+    let head: String = lower.chars().take(16_000).collect();
+    // Strong signals of a test runner output.
+    if [
         "test result:",
-        "running ",
-        "tests failed",
         "failures:",
+        "tests failed",
+        "tests passed",
+        "=== test session starts ===",
+        "short test summary info",
+        "collected ",
         "pytest",
-        "cargo test",
-        "error[",
-        "--- fail:",
-    ];
-    markers
+    ]
+    .iter()
+    .any(|marker| head.contains(marker))
+        && [
+            "passed",
+            "failed",
+            "error",
+            "test result:",
+            "running ",
+            "collected ",
+            "test session starts",
+            "pytest",
+        ]
         .iter()
-        .filter(|marker| head.contains(**marker))
-        .count()
-        >= 2
-        || head.contains("test result:")
-        || head.contains("failures:")
+        .any(|marker| head.contains(marker))
+    {
+        // `pytest` alone in an arbitrary file dump is not enough: require a
+        // test-like summary/result marker or test result lines below.
+        if head.contains("test result:")
+            || head.contains("failures:")
+            || head.contains("tests failed")
+            || head.contains("tests passed")
+            || head.contains("=== test session starts ===")
+            || head.contains("short test summary info")
+            || head_has_running_tests(&head)
+            || head
+                .lines()
+                .any(|line| line.trim_start().starts_with("failed test_"))
+            || head.lines().any(|line| {
+                let line = line.trim();
+                line.starts_with("test ")
+                    && (line.contains("... ok")
+                        || line.contains("... failed")
+                        || line.contains(" ... ok")
+                        || line.contains(" ... failed"))
+            })
+        {
+            return true;
+        }
+    }
+    if head_has_running_tests(&head) {
+        return true;
+    }
+    let mut result_lines = 0usize;
+    let mut failed_lines = 0usize;
+    let mut has_pytest_summary = false;
+    for line in head.lines().take(400) {
+        let trimmed = line.trim();
+        if trimmed.starts_with("test ")
+            && (trimmed.contains("... ok")
+                || trimmed.contains("... failed")
+                || trimmed.contains("... ignored")
+                || trimmed.ends_with(" ok"))
+        {
+            result_lines += 1;
+        }
+        if trimmed.starts_with("failed test_")
+            || trimmed.starts_with("failed ") && trimmed.contains("::test_")
+        {
+            failed_lines += 1;
+        }
+        if (trimmed.contains(" passed") || trimmed.contains(" failed"))
+            && (trimmed.starts_with("=")
+                || trimmed.contains("in ")
+                || trimmed.contains("collected"))
+        {
+            has_pytest_summary = true;
+        }
+    }
+    if result_lines >= 2 || (result_lines >= 1 && failed_lines >= 1) {
+        return true;
+    }
+    if failed_lines >= 1 && head.contains("test_") {
+        return true;
+    }
+    // Pytest-style summary plus explicit failure/pass counts.
+    if has_pytest_summary
+        && (head.contains(" failed") || head.contains(" passed"))
+        && head.contains("test")
+    {
+        return true;
+    }
+    false
 }
 
 fn normalize_test_log(text: &str, budget: usize) -> (String, bool) {
@@ -105,20 +197,33 @@ fn normalize_test_log(text: &str, budget: usize) -> (String, bool) {
         selected.len(),
         total
     );
+    let marker = "\n…[truncated test log; full text in events.json]";
+    if header.chars().count() > budget {
+        let kept: String = header.chars().take(budget).collect();
+        return (kept, true);
+    }
     let mut result = header;
-    let mut truncated = false;
+    let mut omitted = false;
     for line in selected {
-        if result.chars().count() + line.chars().count() + 1 > budget {
-            truncated = true;
+        let addition = 1 + line.chars().count();
+        if result.chars().count() + addition > budget {
+            omitted = true;
             break;
         }
         result.push('\n');
         result.push_str(&line);
     }
-    if truncated {
-        result.push_str("\n…[truncated test log; full text in events.json]");
+    if omitted {
+        let max_body = budget.saturating_sub(marker.chars().count());
+        if result.chars().count() > max_body {
+            result = result.chars().take(max_body).collect();
+        }
+        result.push_str(marker);
+        if result.chars().count() > budget {
+            result = result.chars().take(budget).collect();
+        }
     }
-    (result, truncated || total > 0)
+    (result, omitted)
 }
 
 /// Normalize one message for `messages.normalized_body`. Pure/deterministic;
@@ -334,6 +439,28 @@ mod tests {
         assert_eq!(normalized.class, "test_log");
         assert!(normalized.text.contains("FAILED test_broken"));
         assert!(!normalized.text.contains("case_10 "));
-        assert!(normalized.text.chars().count() <= 400);
+        assert!(normalized.truncated);
+        assert!(normalized.text.chars().count() <= 150);
+    }
+
+    #[test]
+    fn test_log_detection_handles_pytest_failed_and_short_logs() {
+        let cfg = cfg();
+        let pytest = "=== test session starts ===\ncollected 3 items\ntests/test_a.py F\nFAILED tests/test_a.py::test_x - assert 1 == 2\n1 failed, 2 passed in 0.12s\n";
+        let normalized = normalize_message("tool", "tool_result", pytest, &cfg, None);
+        assert_eq!(normalized.class, "test_log");
+        assert!(normalized.text.contains("FAILED"));
+
+        let fixture = "running 3 tests\nFAILED test_broken\n";
+        let short = normalize_message("tool", "tool_result", fixture, &cfg, None);
+        assert_eq!(short.class, "test_log");
+        assert!(!short.truncated, "short log must not be marked truncated");
+        assert!(!short.text.contains("truncated test log"));
+
+        // Ordinary code/file dump is not misclassified as a test log.
+        let code = "fn main() {\n    let value = compute();\n    println!(\"{value}\");\n}\n";
+        let dump = normalize_message("tool", "tool_result", code, &cfg, None);
+        assert_eq!(dump.class, "tool_result");
+        assert!(!dump.text.contains("test log normalized"));
     }
 }

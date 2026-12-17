@@ -544,6 +544,27 @@ async fn codex_tailer_links_parent_and_detects_compaction_fallback_gap() {
             "payload": {"type": "function_call_output", "output": "command output"}
         }),
     );
+    append_line(
+        &parent_path,
+        &json!({
+            "timestamp": "2026-12-17T10:00:05Z",
+            "ordinal": 5,
+            "type": "response_item",
+            "payload": {"type": "agent_message", "message": "response item agent message"}
+        }),
+    );
+    append_line(
+        &parent_path,
+        &json!({
+            "timestamp": "2026-12-17T10:00:06Z",
+            "ordinal": 6,
+            "type": "response_item",
+            "payload": {
+                "type": "user_message",
+                "content": [{"type": "input_text", "text": "response item user message"}]
+            }
+        }),
+    );
     append_line(&child_path, &meta_child);
     append_line(
         &child_path,
@@ -582,20 +603,45 @@ async fn codex_tailer_links_parent_and_detects_compaction_fallback_gap() {
         child.parent_session_id.as_deref(),
         Some(parent.session_id.as_str())
     );
-    assert_eq!(count_messages(&pool, &parent.chat_id).await, 4);
+    assert_eq!(count_messages(&pool, &parent.chat_id).await, 6);
     assert_eq!(count_messages(&pool, &child.chat_id).await, 1);
     let decision_id = se_memory_core::deterministic_event_id(parent_id, "2");
     assert_eq!(
         metadata_for_event(&pool, &decision_id).await["kind"],
         "decision"
     );
+    // response_item agent_message/user_message are no longer dropped.
+    let agent_item_id = se_memory_core::deterministic_event_id(parent_id, "5");
+    let agent_item_meta = metadata_for_event(&pool, &agent_item_id).await;
+    assert_eq!(agent_item_meta["role"], "assistant");
+    assert_eq!(agent_item_meta["kind"], "message");
+    let user_item_id = se_memory_core::deterministic_event_id(parent_id, "6");
+    let user_item_meta = metadata_for_event(&pool, &user_item_id).await;
+    assert_eq!(user_item_meta["role"], "user");
+    let DbPool::Sqlite(sqlite) = &pool else {
+        panic!("expected sqlite")
+    };
+    let agent_raw: String = sqlx::query_scalar("SELECT json FROM events WHERE event_id = ?")
+        .bind(&agent_item_id)
+        .fetch_one(sqlite)
+        .await
+        .unwrap();
+    assert!(agent_raw.contains("response item agent message"));
+    assert!(agent_raw.contains("agent_message"));
+    let agent_text: String =
+        sqlx::query_scalar("SELECT text_body FROM messages WHERE event_id = ?")
+            .bind(&agent_item_id)
+            .fetch_one(sqlite)
+            .await
+            .unwrap();
+    assert!(agent_text.contains("response item agent message"));
 
     // Fallback compaction marker without PreCompact hook: empty summary + gap.
     append_line(
         &parent_path,
         &json!({
             "timestamp": "2026-12-17T10:06:00Z",
-            "ordinal": 5,
+            "ordinal": 7,
             "type": "compacted",
             "payload": {"message": ""}
         }),
@@ -612,11 +658,27 @@ async fn codex_tailer_links_parent_and_detects_compaction_fallback_gap() {
     assert!(compactions[0]["to_event_id"].is_string());
     assert_eq!(
         compactions[0]["compaction_id"].as_str().unwrap(),
-        session_protocol::fallback_compaction_id(&parent.session_id, "5")
+        session_protocol::fallback_compaction_id(&parent.session_id, "7")
     );
 
     // Re-scan does not create a second fallback compaction row.
     tailer.scan_once().await.unwrap();
+    let compactions = session_protocol::list_compactions(&pool, &parent.session_id)
+        .await
+        .unwrap();
+    assert_eq!(compactions.len(), 1);
+
+    // Replay the whole file via inode change/truncation: duplicate events and
+    // the fallback compaction marker are idempotent (ON CONFLICT branch runs).
+    let full_content = std::fs::read(&parent_path).unwrap();
+    std::fs::remove_file(&parent_path).unwrap();
+    std::fs::write(&parent_path, &full_content).unwrap();
+    let replay_report = tailer.scan_once().await.unwrap();
+    assert!(
+        replay_report.messages_processed >= 6,
+        "report={replay_report:?}"
+    );
+    assert_eq!(count_messages(&pool, &parent.chat_id).await, 6);
     let compactions = session_protocol::list_compactions(&pool, &parent.session_id)
         .await
         .unwrap();
@@ -990,6 +1052,29 @@ async fn checkpoint_compaction_hook_endpoints_auth_and_precompact_tail_sync() {
         .unwrap();
     assert_eq!(non_compact.status(), StatusCode::OK);
     assert_eq!(json_body(non_compact).await, json!({}));
+    let missing_source = app
+        .clone()
+        .oneshot(bearer_request(
+            "POST",
+            "/hooks/session-start",
+            Some(BEARER),
+            Some(json!({"session_id": session_ext})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(missing_source.status(), StatusCode::OK);
+    assert_eq!(json_body(missing_source).await, json!({}));
+    let unknown_hook_session = app
+        .clone()
+        .oneshot(bearer_request(
+            "POST",
+            "/hooks/session-start",
+            Some(BEARER),
+            Some(json!({"source": "compact", "session_id": "no-such-session"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(unknown_hook_session.status(), StatusCode::NOT_FOUND);
     let hook_no_auth = app
         .clone()
         .oneshot(bearer_request(
@@ -1286,4 +1371,308 @@ async fn polling_watcher_ingests_appended_lines_and_stops_gracefully() {
         .unwrap();
     pool.close().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn checkpoint_registers_new_session_from_disk_with_tailer_disabled_and_is_race_safe() {
+    let dir = temp_dir("new-session");
+    let claude_root = dir.join("claude");
+    let codex_root = dir.join("codex");
+    let pool = fresh_pool(&dir).await;
+    let session_ext = "brand-new-session";
+    let source = claude_main_path(&claude_root, "proj-new", session_ext);
+    // Equal timestamps: checkpoint coverage uses deterministic (ts, event_id)
+    // ordering; both records are ingested from disk on the first sync.
+    append_line(
+        &source,
+        &claude_user(
+            "n1",
+            session_ext,
+            "2026-12-17T14:00:00Z",
+            "first tied message",
+        ),
+    );
+    append_line(
+        &source,
+        &claude_user(
+            "n2",
+            session_ext,
+            "2026-12-17T14:00:00Z",
+            "second tied message",
+        ),
+    );
+    // Session does not exist in the DB and the polling watcher is disabled.
+    let mut config = tailer_config(&claude_root, &codex_root);
+    config.enabled = false;
+    let app = session_protocol::router(Arc::new(pool.clone()), BEARER, config);
+
+    let request = || {
+        bearer_request(
+            "POST",
+            &format!("/sessions/{session_ext}/checkpoint"),
+            Some(BEARER),
+            None,
+        )
+    };
+    let (first, second) = tokio::join!(
+        app.clone().oneshot(request()),
+        app.clone().oneshot(request())
+    );
+    let first = first.unwrap();
+    let second = second.unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(second.status(), StatusCode::OK);
+    let first_json = json_body(first).await;
+    let second_json = json_body(second).await;
+    assert_eq!(
+        first_json["checkpoint_id"], second_json["checkpoint_id"],
+        "concurrent checkpoint must deduplicate to the same checkpoint row"
+    );
+    let dedup_count = [
+        first_json["deduplicated"].as_bool().unwrap(),
+        second_json["deduplicated"].as_bool().unwrap(),
+    ]
+    .into_iter()
+    .filter(|value| *value)
+    .count();
+    assert_eq!(dedup_count, 1);
+
+    let e1 = se_memory_core::deterministic_event_id(session_ext, "n1");
+    let e2 = se_memory_core::deterministic_event_id(session_ext, "n2");
+    let expected_covered = std::cmp::max(e1.clone(), e2.clone());
+    assert_eq!(first_json["covered_to_event_id"], expected_covered);
+    assert_eq!(first_json["state_json"]["task"], Value::Null);
+    assert_eq!(first_json["state_json"]["sources"]["task"], "unset");
+
+    let registry = SessionRegistry::new(&pool);
+    let session = registry
+        .find_session_by_external(HARNESS_CLAUDE_CODE, session_ext)
+        .await
+        .unwrap()
+        .expect("session registered during checkpoint sync");
+    assert_eq!(count_messages(&pool, &session.chat_id).await, 2);
+    let checkpoints: i64 = pool
+        .fetch(&format!(
+            "SELECT COUNT(*) FROM session_checkpoints WHERE session_id = '{}'",
+            session.session_id
+        ))
+        .await
+        .unwrap();
+    assert_eq!(checkpoints, 1);
+    let cursor = get_file_cursor(&pool, "sessions:claude_code", &source.to_string_lossy())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cursor.byte_offset,
+        std::fs::metadata(&source).unwrap().len() as i64
+    );
+
+    pool.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn oversized_line_is_bounded_skipped_counted_and_does_not_block_later_lines() {
+    let dir = temp_dir("oversized");
+    let claude_root = dir.join("claude");
+    let codex_root = dir.join("codex");
+    let pool = fresh_pool(&dir).await;
+    let session_ext = "oversized-session";
+    let source = claude_main_path(&claude_root, "proj-big", session_ext);
+    let mut config = tailer_config(&claude_root, &codex_root);
+    config.max_line_bytes = 256;
+    let tailer = Tailer::new(pool.clone(), config);
+
+    // Huge incomplete line without newline: must not be read into memory as a
+    // whole; bounded reader skips/advances cursor and counts an error.
+    let huge_partial = "x".repeat(1_000_000);
+    append_raw(&source, &huge_partial);
+    let report = tokio::time::timeout(Duration::from_secs(5), tailer.scan_once())
+        .await
+        .expect("bounded scan must not hang")
+        .unwrap();
+    assert!(
+        report.errors >= 1,
+        "oversized partial error not counted: {report:?}"
+    );
+    assert_eq!(
+        pool.fetch("SELECT COUNT(*) FROM messages").await.unwrap(),
+        0
+    );
+    let cursor = get_file_cursor(&pool, "sessions:claude_code", &source.to_string_lossy())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cursor.byte_offset, huge_partial.len() as i64);
+
+    // Append newline + valid line, then a complete oversized line with newline,
+    // then another valid line: errors counted, valid lines still ingested.
+    append_raw(&source, "\n");
+    append_line(
+        &source,
+        &claude_user("u1", session_ext, "2026-12-17T15:00:00Z", "valid one"),
+    );
+    let huge_complete = format!("{}\n", "y".repeat(4096));
+    append_raw(&source, &huge_complete);
+    append_line(
+        &source,
+        &claude_user("u2", session_ext, "2026-12-17T15:01:00Z", "valid two"),
+    );
+    let report2 = tokio::time::timeout(Duration::from_secs(5), tailer.scan_once())
+        .await
+        .expect("bounded scan must not hang")
+        .unwrap();
+    assert!(
+        report2.errors >= 1,
+        "oversized complete line error not counted: {report2:?}"
+    );
+    assert_eq!(report2.messages_processed, 2);
+    let registry = SessionRegistry::new(&pool);
+    let session = registry
+        .find_session_by_external(HARNESS_CLAUDE_CODE, session_ext)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(count_messages(&pool, &session.chat_id).await, 2);
+    let cursor = get_file_cursor(&pool, "sessions:claude_code", &source.to_string_lossy())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cursor.byte_offset,
+        std::fs::metadata(&source).unwrap().len() as i64
+    );
+
+    pool.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn derivation_error_is_non_fatal_ingest_completes_and_cursor_advances() {
+    let dir = temp_dir("derive-fail");
+    let claude_root = dir.join("claude");
+    let codex_root = dir.join("codex");
+    let pool = fresh_pool(&dir).await;
+    let session_ext = "derive-fail-session";
+    let source = claude_main_path(&claude_root, "proj-fail", session_ext);
+    append_line(
+        &source,
+        &claude_user("u1", session_ext, "2026-12-17T16:00:00Z", "first message"),
+    );
+    append_line(
+        &source,
+        &claude_user("u2", session_ext, "2026-12-17T16:01:00Z", "second message"),
+    );
+    let failing_id = se_memory_core::deterministic_event_id(session_ext, "u1");
+    let ok_id = se_memory_core::deterministic_event_id(session_ext, "u2");
+    // Inject a derivation-only failure: ingest INSERT succeeds, the post-commit
+    // UPDATE on messages for u1 raises an error.
+    pool.execute(&format!(
+        "CREATE TRIGGER fail_derive BEFORE UPDATE ON messages WHEN NEW.event_id = '{failing_id}' \
+         BEGIN SELECT RAISE(ABORT, 'derive boom'); END;"
+    ))
+    .await
+    .unwrap();
+
+    let config = tailer_config(&claude_root, &codex_root);
+    let tailer = Tailer::new(pool.clone(), config);
+    let report = tailer.scan_once().await.unwrap();
+    assert!(
+        report.errors >= 1,
+        "derivation error not reported: {report:?}"
+    );
+    assert_eq!(report.messages_processed, 2);
+    let registry = SessionRegistry::new(&pool);
+    let session = registry
+        .find_session_by_external(HARNESS_CLAUDE_CODE, session_ext)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(count_messages(&pool, &session.chat_id).await, 2);
+    let cursor = get_file_cursor(&pool, "sessions:claude_code", &source.to_string_lossy())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cursor.byte_offset,
+        std::fs::metadata(&source).unwrap().len() as i64
+    );
+    let DbPool::Sqlite(sqlite) = &pool else {
+        panic!("expected sqlite")
+    };
+    let failed_normalized: Option<String> =
+        sqlx::query_scalar("SELECT normalized_body FROM messages WHERE event_id = ?")
+            .bind(&failing_id)
+            .fetch_one(sqlite)
+            .await
+            .unwrap();
+    assert!(failed_normalized.is_none());
+    let ok_normalized: Option<String> =
+        sqlx::query_scalar("SELECT normalized_body FROM messages WHERE event_id = ?")
+            .bind(&ok_id)
+            .fetch_one(sqlite)
+            .await
+            .unwrap();
+    assert!(ok_normalized.is_some());
+
+    // Cursor moved past the file, so the next poll does not replay/retry it.
+    let second = tailer.scan_once().await.unwrap();
+    assert_eq!(second.messages_processed, 0);
+    assert_eq!(second.errors, 0);
+
+    pool.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parser_mixed_assistant_content_and_subagent_parent_directory() {
+    let mut parser = TranscriptParser::new(HARNESS_CLAUDE_CODE, None);
+    let line = serde_json::to_string(&claude_assistant(
+        "m1",
+        "sess-mixed",
+        "2026-12-17T17:00:00Z",
+        json!([
+            {"type": "text", "text": "We will inspect the file"},
+            {"type": "tool_use", "name": "Read", "input": {"file_path": "/work/repo/mixed.rs"}}
+        ]),
+    ))
+    .unwrap();
+    let items = parser.parse_line(&line).unwrap();
+    let ParsedItem::Message(message) = &items[0] else {
+        panic!("expected message");
+    };
+    assert!(message.text.contains("We will inspect the file"));
+    assert!(message.text.contains("tool_use Read"));
+    assert!(
+        message
+            .files
+            .iter()
+            .any(|path| path == "/work/repo/mixed.rs")
+    );
+
+    let mut sub_parser = TranscriptParser::new(
+        HARNESS_CLAUDE_CODE,
+        Some(Path::new("/root/proj/parent-sess/subagents/agent-a1.jsonl")),
+    );
+    let sub_line = json!({
+        "type": "user",
+        "uuid": "su1",
+        "sessionId": "different-json-session-id",
+        "agentId": "a1",
+        "timestamp": "2026-12-17T17:01:00Z",
+        "message": {"role": "user", "content": "subagent task"}
+    })
+    .to_string();
+    let sub_items = sub_parser.parse_line(&sub_line).unwrap();
+    let ParsedItem::Message(sub_message) = &sub_items[0] else {
+        panic!("expected subagent message");
+    };
+    assert_eq!(
+        sub_message.parent_session_id.as_deref(),
+        Some("parent-sess")
+    );
+    assert_eq!(sub_message.session_id, "parent-sess:agent-a1");
+    assert_eq!(sub_message.agent_kind.as_deref(), Some("subagent"));
+    assert!(sub_message.is_sidechain);
 }
