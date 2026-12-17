@@ -19,6 +19,8 @@ ai:
   base_url: "http://127.0.0.1:8081/v1"
   api_key_env: CHATSINK_AI_KEY
   model: qwen4-35b-a3b
+  request_timeout_s: 120
+  json_mode: auto                     # auto | json_object | json_schema | prompt_only
   queue: {workers: 2, rate_limit_rpm: 30, max_attempts: 3}
   cache: {enabled: true, ttl_days: 30}
 

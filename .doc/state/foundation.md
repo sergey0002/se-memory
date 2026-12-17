@@ -66,15 +66,18 @@ Builtin-плагины по аудиту A1 будут жить модулями
   код модуля — `#[cfg(feature = "media")] pub mod media;`, регистрация хука в
   `serve` также под `cfg`; при выключенном флаге зависимостей модуля в
   бинаре нет (подробности — [media.md](media.md)).
+- `ai` (задача 12) гейтит `core/src/ai.rs` и optional-зависимость `reqwest`
+  (`default-features = false`, `features = ["json"]`, без TLS/ML): конфиг
+  `ai.*`, клиент OpenAI-compatible и prompt pipeline; при выключенной фиче
+  модуль и зависимость не компилируются (см. [ai.md](ai.md)).
 - `mcp` гейтит `rmcp` и `core/src/mcp/` (задача 15): CLI `mcp`, HTTP MCP в
-  `serve`; `ai` пока только в `compiled_modules()`/плагинных проверках.
-  Остальные бэкенд-крейты (redb и т.д.) подключают их владельцы-задачи (23 и др.).
+  `serve`. Остальные бэкенд-крейты (redb и т.д.) подключают их владельцы-задачи (23 и др.).
 
 ## Конфиг (`config.yaml`, §17)
 
 Секции: `server` (bind, `server_name` — default `localhost`, три порта, `mcp_bearer_env`), `db` (`driver`,
 `sqlite{path,wal,pool}`, `postgres{url_env,pool}`, `mysql{url_env,pool}`),
-`ai` (enabled, base_url, `api_key_env`, model, queue, cache), `modules`
+`ai` (enabled, base_url, `api_key_env`, model, `request_timeout_s`, `json_mode`, queue, cache; см. [ai.md](ai.md)), `modules`
 (mcp/kv/vectorizer/semantic/graph/media/graph_backend), `builtin_plugins`
 (явный opt-in список compiled builtin plugins), `hooks`
 (pre_commit_timeout_ms, default_on_error), `backfill` (cron, batch_pause_ms),
@@ -101,8 +104,9 @@ Builtin-плагины по аудиту A1 будут жить модулями
 - Дефолты из примера §17: bind `127.0.0.1`, homeserver `server_name=localhost`,
   порты 8080/8085/8090,
   sqlite `data/chatsink.db` wal pool 3, pg/my pool 5, AI
-  `http://127.0.0.1:8081/v1` модель `qwen4-35b-a3b` (workers 2, 30 rpm,
-  3 попытки; кеш 30 дней), модули: media=true, остальные false,
+  `http://127.0.0.1:8081/v1` модель `qwen4-35b-a3b`, `request_timeout_s=120`,
+  `json_mode=auto` (workers 2, 30 rpm, 3 попытки; кеш 30 дней), модули:
+  media=true, остальные false,
   hooks 100 мс / rollback, backfill cron `0 4 * * *` пауза 500 мс,
   лог `logs/app.log` info 50 МБ keep 7, `plugins`, `matrix_connectors`.
   Отсутствующие секции/поля подставляются дефолтами (частичный YAML валиден),
@@ -112,14 +116,20 @@ Builtin-плагины по аудиту A1 будут жить модулями
   (регистр важен; пустая строка и `"42"` отклоняются — serde_yaml коэрсит
   число в строку, дальше ловит эта проверка) → `InvalidDriver`;
   порты не нулевые (`ZeroPort`) и попарно различны (`DuplicatePort`);
-  `server.bind` парсится как IP (IPv4 и IPv6; имя хоста — нет) → `InvalidBind`.
-  Битый YAML/типы полей → `Parse`, отсутствующий файл → `Io` с путём.
+  `server.bind` парсится как IP (IPv4 и IPv6; имя хоста — нет) → `InvalidBind`;
+  `ai.base_url` — непустой `http://`/`https://` URL без пробелов, `ai.model`
+  непустой, `ai.request_timeout_s > 0` → `InvalidAi` (невалидный `json_mode`
+  отклоняет serde → `Parse`). Битый YAML/типы полей → `Parse`, отсутствующий
+  файл → `Io` с путём.
   `logging.level` конфигом **не** валидируется — это проверяет `init_logging`
   (иначе уровень нельзя было бы проверить до установки подписчика).
 - Резолв секретов: `db_url()` — SQLite всегда `Ok(None)`; postgres/mysql
   резолвят URL из переменной `url_env` (при отсутствии секции — фикс. имена
   `PG_URL`/`MY_URL`), отсутствие переменной → `MissingEnv` с именем;
   `ai_api_key()`/`mcp_bearer()` — `None`, если поле не задано или переменной нет.
+  `AiClient::from_config` (задача 12) резолвит ключ через `ai.api_key_env`;
+  отсутствие ключа даёт выключенный клиент с явным warn-логом, а не ошибку
+  старта (см. [ai.md](ai.md)).
 
 ## Единый лог
 
@@ -287,9 +297,10 @@ Ctrl-C/shutdown) покрыты интеграционным smoke с реаль
 ## Известные ограничения M0
 
 - Резолв `db_url` в `serve` теперь выполняется при `db::init` (задача 02);
-  `mcp_bearer` резолвится в `serve` для HTTP MCP (задача 15), `ai_api_key` пока
-  не вызывается — нет AI-клиента (задача 12); функции резолва покрыты тестами
-  конфига.
+  `mcp_bearer` резолвится в `serve` для HTTP MCP (задача 15); AI-клиент
+  (задача 12, [ai.md](ai.md)) резолвит ключ из `ai.api_key_env` в
+  `serve`/`AiClient::from_config`, отсутствие ключа выключает AI с warning-логом
+  и не роняет старт.
 - Runtime/compile module validation and plugin lifecycle are implemented in
   task 09; Plugin API/mapper is implemented in task 10 ([plugin-api.md](plugin-api.md));
   AI queue execution remains deferred to task 13.
@@ -306,11 +317,13 @@ Ctrl-C/shutdown) покрыты интеграционным smoke с реаль
   `demo_echo` — задача 11 (data-only каталог `plugins/demo_echo/` и
   Rust-хендлеры в `core/src/builtin_plugins.rs`). AI preprocessor execution —
   задача 13. `matrix_connectors/` не содержит bundled process code.
-- **Модули ai/mcp/kv/vectorizer/semantic/graph**: `mcp` реализован в
-  задаче 15 (feature `mcp`, rmcp; plugin/session/semantic tools отложены);
-  `media` реализован в задаче 25 при `--features media` и `modules.media=true`
-  (см. [media.md](media.md)); остальные (`ai`, `kv`, `vectorizer`,
-  `semantic`, `graph`) — пока feature-флаги и runtime-тогглы конфига (задачи 13/23…).
+- **Модули ai/mcp/kv/vectorizer/semantic/graph**: `ai` — клиент и prompt
+  pipeline задачи 12 ([ai.md](ai.md); очередь/воркеры — задача 13);
+  `mcp` реализован в задаче 15 (feature `mcp`, rmcp; plugin/session/semantic
+  tools отложены); `media` реализован в задаче 25 при `--features media` и
+  `modules.media=true` (см. [media.md](media.md)); остальные (`kv`,
+  `vectorizer`, `semantic`, `graph`) — пока feature-флаги и runtime-тогглы
+  конфига (задачи 23/24…).
 - **Backfill/import orchestration** — задачи 21/22; ingest API готов, CLI всё
   ещё заглушки до подключения этих задач.
 - **tracing-appender** — не подключён сознательно (см. «Единый лог»).

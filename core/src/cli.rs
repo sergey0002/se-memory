@@ -312,6 +312,19 @@ fn serve(config_path: &std::path::Path) -> i32 {
         return 1;
     }
 
+    // Task 12: resolve the AI key from env at startup. A missing key disables
+    // AI with an explicit warning instead of failing startup; ai.enabled alone
+    // never pretends the client is usable.
+    #[cfg(feature = "ai")]
+    if let Err(error) = crate::ai::AiClient::from_config(&config.ai, &crate::config::env_lookup) {
+        tracing::warn!(
+            plugin = "core",
+            module = "ai",
+            error = %error,
+            "AI client unavailable; continuing without AI"
+        );
+    }
+
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

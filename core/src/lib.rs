@@ -9,6 +9,8 @@
 //! [`db`] (sqlx enum pool over SQLite/PostgreSQL/MySQL + migration runner),
 //! [`cli`] (clap shell around `serve` / stubs).
 
+#[cfg(feature = "ai")]
+pub mod ai;
 pub mod bootstrap;
 pub mod builtin_plugins;
 pub mod cli;
@@ -26,9 +28,15 @@ pub mod plugins;
 pub mod repo;
 pub mod sink;
 
+#[cfg(feature = "ai")]
+pub use ai::{
+    AiClient, AiError, AiOverrides, AiRequest, AiResponse, PromptContext, ResolvedAiSettings,
+    load_preprocessor_prompt, parse_model_content, prepare_request, render_prompt,
+    resolve_ai_settings, strip_json_fences,
+};
 pub use bootstrap::{BootstrapInfo, bootstrap};
 pub use cli::run_cli;
-pub use config::{AppConfig, DbDriver};
+pub use config::{AppConfig, DbDriver, JsonMode};
 pub use db::{DbPool, Dialect};
 pub use hooks::{HookEngine, HookEvent, HookPhase, HookRegistration, InternalHandler, OnError};
 pub use ingest::{HookDispatcher, Ingestor, NoopHookDispatcher, NormalizedEvent};
