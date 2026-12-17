@@ -80,8 +80,9 @@ plugin}`. `require_approval` — fail-closed точка эмиссии: ошиб
 ## Границы
 
 Plugin API/mapper реализован задачей 10 (см. [plugin-api.md](plugin-api.md));
-его `emit` использует `HookEngine::emit_plugin_event`. Не реализованы:
-исполнение AI-preprocessors через очередь (задача 13), approval UI/workflow. Произвольный
+его `emit` использует `HookEngine::emit_plugin_event`. AI-preprocessors через
+очередь реализованы задачами 13–14 (`ai_queue`, `ai_summarizer`); не
+реализованы approval UI/workflow. Произвольный
 код из директорий плагинов не исполняется; executable handlers — только
 скомпилированный Rust-код.
 

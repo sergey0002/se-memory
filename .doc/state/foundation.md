@@ -324,8 +324,9 @@ Ctrl-C/shutdown) покрыты интеграционным smoke с реаль
   `demo_echo` — задача 11 (data-only каталог `plugins/demo_echo/` и
   Rust-хендлеры в `core/src/builtin_plugins.rs`; в задаче 16 добавлен
   declarative tool `demo_echo_get_seen`). AI preprocessor execution
-  (declarative post-commit bindings -> AI-очередь) — задача 13
-  ([ai.md](ai.md)). `matrix_connectors/` не содержит bundled process code.
+  (declarative post-commit bindings -> AI-очередь) реализован задачами 13–14,
+  включая плагин `ai_summarizer` ([ai.md](ai.md), [plugins.md](plugins.md)).
+  `matrix_connectors/` не содержит bundled process code.
 - **Модули ai/mcp/kv/vectorizer/semantic/graph**: `ai` — клиент и prompt
   pipeline задачи 12 и персистентная очередь/воркеры задачи 13
   ([ai.md](ai.md));
