@@ -1,6 +1,6 @@
 # Plugin loader и lifecycle (задача 09, M2)
 
-**Обновлено:** 2026-12-16, ветка `fix/review-09`.
+**Обновлено:** 2026-12-16, ветка `feat/10-plugin-api-mapper`.
 Фактическое состояние; контракт задачи — `.doc/plan/se-memory/tasks/09-plugin-loader-lifecycle.md`.
 
 ## Модель и границы безопасности
@@ -57,8 +57,12 @@ mcp/*.yaml
 README.md
 ```
 
-YAML preprocessors/schemas/MCP читаются и синтаксически проверяются; их
-исполнение/mapping — отдельные задачи. Исходный документ `config.yaml`
+YAML preprocessors/schemas/MCP читаются и синтаксически проверяются;
+`schemas/*.yaml` дополнительно валидируются и компилируются как declarative
+mapper-схемы (`validate_plugin_schemas` из задачи 10): невалидная схема
+(prefix/whitelist/тип/transform/JSON Schema/conflict_key) даёт
+`PluginError::InvalidSchema` при load/install/upgrade/enable до DDL. Исполнение
+preprocessor/MCP — задачи 13/16. Исходный документ `config.yaml`
 валидируется по `config.schema.json` через `jsonschema` 0.29 (без HTTP/file
 resolver features); схема должна описывать и структуру overrides. `config_get()`
 объединяет defaults, source, chat wildcard, chat-specific и project overrides,
@@ -123,6 +127,7 @@ PostgreSQL/MySQL plugin lifecycle пока не имеют отдельных en
 Покрытие LLVM после review-изменений не пересчитывалось; PostgreSQL/MySQL
 lifecycle branches требуют env-gated стендов.
 
-Не реализованы: Plugin API/mapper — задача 10; AI preprocessor execution —
-задача 13; настоящее выполнение plugin MCP-tools — задача 16; builtin demo —
-задача 11. `matrix_connectors/` остаётся отдельной системой процессов.
+Plugin API/mapper реализован задачей 10 (`PluginLoader::plugin_api`, см.
+[plugin-api.md](plugin-api.md)); `describe`/`mcp_tools` остаётся registry
+placeholder. Не реализованы: AI preprocessor execution — задача 13; настоящее
+выполнение plugin MCP-tools — задача 16; builtin demo — задача 11. `matrix_connectors/` остаётся отдельной системой процессов.

@@ -203,21 +203,21 @@ api_port=8085 mcp_port=8090`), SIGINT → строка shutdown, код 0.
 
 ## Тесты
 
-Всего **207** при дефолтных фичах (`ai`+`mcp`): 140 unit в `core` + 67
+Всего **240** при дефолтных фичах (`ai`+`mcp`): 151 unit в `core` + 89
 интеграционных (11 против бинаря `tests/cli.rs`, 2 env-gated DB smoke
 `core/tests/db_integration.rs`, 8 `core/tests/cs_ingest.rs`,
 17 `core/tests/hooks.rs`, 4 `core/tests/hs_shim.rs`,
 4 `core/tests/ingest.rs`, 1 cross-process `core/tests/logging_init.rs`,
-17 `core/tests/plugins_lifecycle.rs`, 3 `core/tests/schema.rs`).
-Doc-тестов нет.
-`cargo test --no-default-features` — **206** (139 unit + 67): без
+15 `core/tests/plugin_mapper.rs`, 24 `core/tests/plugins_lifecycle.rs`,
+3 `core/tests/schema.rs`). Doc-тестов нет.
+`cargo test --no-default-features` — **239** (150 unit + 89): без
 `ai`/`mcp` на один cfg-тест меньше в `bootstrap::compiled_modules`.
 `--all-features` проверяется CI; cfg-тесты `compiled_modules` проверяют
 включённые и выключенные `ai`/`mcp`/`kv`.
 
 По модулям unit-тестов `core` (дефолтные фичи): config 37, logging 29,
 cli 13, bootstrap 12, db 34, hooks 3, ingest 3, sink::matrix_cs 5, repo 2,
-lib root 1. Интеграционные файлы дополнительно покрывают сценарии
+plugin_api 11, lib root 1. Интеграционные файлы дополнительно покрывают сценарии
 ingest/схем/хуков/CS-сценариев (подробности — в `ingest.md`, `schema.md`,
 `hooks.md`); 10 интеграционных тестов против бинаря проверяют
 help/version, заглушки, `serve` с битыми конфигами и smoke `serve` со
@@ -281,7 +281,8 @@ Ctrl-C/shutdown) покрыты интеграционным smoke с реаль
   `ai_api_key` и `mcp_bearer` пока не вызываются — нет AI/HTTP/MCP-клиентов
   (задачи 12, 15); функции резолва покрыты тестами конфига.
 - Runtime/compile module validation and plugin lifecycle are implemented in
-  task 09; Plugin API/mapper and execution remain deferred (see below).
+  task 09; Plugin API/mapper is implemented in task 10 ([plugin-api.md](plugin-api.md));
+  AI queue execution remains deferred to task 13.
 
 ## Что НЕ реализовано (не выдавать за сделанное)
 

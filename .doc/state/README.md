@@ -2,7 +2,7 @@
 
 **Правило:** файлы в этом каталоге всегда отражают *фактическое* состояние кода в репозитории, а не планы из `.doc/plan/`. Если код изменился — обнови соответствующий state-файл в том же коммите. Не пиши сюда то, чего в коде нет: нереализованное помечай явно как «не реализовано» со ссылкой на задачу плана.
 
-**Обновлено:** задачи 05–09 (CS ingest, HS-shim, Hook Engine и plugin loader), ветка `feat/09-plugin-loader`.
+**Обновлено:** задачи 05–10 (CS ingest, HS-shim, Hook Engine, plugin loader, Plugin API/mapper), ветка `feat/10-plugin-api-mapper`.
 
 ## Домены
 
@@ -10,10 +10,11 @@
 |---|---|---|
 | [foundation.md](foundation.md) | Workspace, конфиг, логирование, CLI, bootstrap, запуск, тесты | Реализовано в задаче 01; обновлено в 02–03 |
 | [storage.md](storage.md) | SQL-слой: `DbPool` (SQLite/PostgreSQL/MySQL), `Dialect`, пулы, `after_connect`, раннер миграций с checksum, CI-матрица | Реализовано в задачах 02–03 |
-| [schema.md](schema.md) | Таблицы ядра, backend FTS, репозитории и SearchProvider | Реализовано в задаче 03; Plugin API и MCP read API отложены |
+| [schema.md](schema.md) | Таблицы ядра, backend FTS, репозитории и SearchProvider | Реализовано в задаче 03; Plugin API — [plugin-api.md](plugin-api.md), MCP read API отложен |
 | [ingest.md](ingest.md) | Matrix-нормализация, транзакционная запись, проекции и hook seam | Реализовано в задаче 04 |
 | [hooks.md](hooks.md) | Hook Engine: реестр internal/preprocessor bindings, фазы, ошибки и аудит | Реализовано в задаче 08; AI queue execution отложен |
-| [plugins.md](plugins.md) | Plugin kinds, manifest, compile/runtime gates, AST prefix guard, config и lifecycle CLI | Реализовано в задаче 09; Plugin API/mapper, AI execution и MCP-tools отложены |
+| [plugins.md](plugins.md) | Plugin kinds, manifest, compile/runtime gates, AST prefix guard, config и lifecycle CLI | Реализовано в задаче 09; schemas валидируются в задаче 10; AI execution и MCP-tools отложены |
+| [plugin-api.md](plugin-api.md) | PluginApi, declarative mapper `schemas/*.yaml`, transforms, template query engine (аудит A6) и интеграция с loader/HookEngine | Реализовано в задаче 10; AI-очередь 13, kv/graph 23/24, MCP-tools 16 и демо-плагин 11 отложены |
 | [matrix-cs-ingest.md](matrix-cs-ingest.md) | CS API sink, appservice auth/registry и идемпотентность send | Реализовано в задаче 05 |
 | [hs-shim.md](hs-shim.md) | Matrix homeserver shim, media upload/download и локальный CAS; живой mautrix-гейт | Shim реализован в задаче 06; фаза A ожидает стенд задачи 07 |
 

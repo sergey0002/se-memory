@@ -102,6 +102,12 @@ pub enum PluginError {
     },
     #[error("plugin '{plugin}' config validation failed: {message}")]
     InvalidConfig { plugin: String, message: String },
+    #[error("plugin '{plugin}' schema '{schema}' is invalid: {message}")]
+    InvalidSchema {
+        plugin: String,
+        schema: String,
+        message: String,
+    },
     #[error(
         "plugin '{plugin}' has invalid upgrade migration filename '{filename}' (expected NNN.sql)"
     )]
@@ -941,6 +947,19 @@ impl PluginLoader {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// Build a task-10 PluginApi handle for an installed/loaded plugin,
+    /// loading its declarative schemas and wiring the shared pool/hook engine.
+    pub fn plugin_api(
+        &self,
+        descriptor: &PluginDescriptor,
+    ) -> Result<crate::plugin_api::PluginApi, crate::plugin_api::ApiError> {
+        crate::plugin_api::PluginApi::from_descriptor(
+            descriptor,
+            self.pool.clone(),
+            self.hooks.clone(),
+        )
     }
 
     pub async fn install(
@@ -1851,6 +1870,22 @@ fn validate_plugin_files(descriptor: &PluginDescriptor) -> Result<(), PluginErro
     ] {
         validate_yaml_files(&descriptor.root.join(directory), extension)?;
     }
+    crate::plugin_api::validate_plugin_schemas(descriptor).map_err(|error| match error {
+        crate::plugin_api::ApiError::InvalidSchema {
+            plugin,
+            schema,
+            message,
+        } => PluginError::InvalidSchema {
+            plugin,
+            schema,
+            message,
+        },
+        other => PluginError::InvalidSchema {
+            plugin: manifest.name.clone(),
+            schema: "<schemas>".into(),
+            message: other.to_string(),
+        },
+    })?;
     Ok(())
 }
 
