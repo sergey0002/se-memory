@@ -288,6 +288,16 @@ impl AiQueue {
         let outcome = self
             .enqueue_internal(descriptor, preprocessor, payload, plan)
             .await?;
+        tracing::info!(
+            plugin = %descriptor.manifest.name,
+            module = "ai_queue",
+            hook = opts.hook.as_deref().unwrap_or(""),
+            preprocessor = %preprocessor,
+            task_id = %outcome.task_id,
+            cached = outcome.cached,
+            deduplicated = outcome.deduplicated,
+            "AI task enqueued"
+        );
         self.notify.notify_waiters();
         Ok(outcome)
     }
@@ -307,7 +317,13 @@ impl AiQueue {
         let project_id = context_project
             .or_else(|| opts.project_id.clone())
             .or_else(|| extra_string(extra, "project_id"));
-        let config = effective_plugin_config(descriptor, chat_id.as_deref(), project_id.as_deref());
+        let source_id = extra_string(extra, "source_id");
+        let config = effective_plugin_config(
+            descriptor,
+            source_id.as_deref(),
+            chat_id.as_deref(),
+            project_id.as_deref(),
+        );
         let hook = opts.hook.clone().or_else(|| extra_string(extra, "hook"));
         let schema = opts
             .schema
@@ -384,7 +400,13 @@ impl AiQueue {
         let plugin = descriptor.manifest.name.clone();
         let chat_id = plan.chat_id.clone();
         let project_id = plan.project_id.clone();
-        let config = effective_plugin_config(descriptor, chat_id.as_deref(), project_id.as_deref());
+        let source_id = payload_source_id(&payload);
+        let config = effective_plugin_config(
+            descriptor,
+            source_id.as_deref(),
+            chat_id.as_deref(),
+            project_id.as_deref(),
+        );
         const MAX_TX_RETRIES: usize = 5;
         if plan.mode == "batch" {
             let batch_key = stable_key(
@@ -795,6 +817,7 @@ impl AiQueue {
             plan.project_id.as_deref(),
             plugin_config.clone(),
         );
+        let source_id = payload_source_id(payload);
         let mut request = prepare_request(
             &self.ai_config,
             descriptor,
@@ -802,7 +825,7 @@ impl AiQueue {
             &context,
             payload.clone(),
             AiScope {
-                source: None,
+                source: source_id.as_deref(),
                 chat: plan.chat_id.as_deref(),
                 project: plan.project_id.as_deref(),
             },
@@ -1373,8 +1396,10 @@ impl AiQueue {
                 },
                 cron_key: None,
             };
+            let source_id = payload_source_id(&payload);
             let plugin_config = effective_plugin_config(
                 &descriptor,
+                source_id.as_deref(),
                 task.chat_id.as_deref(),
                 task.project_id.as_deref(),
             );
@@ -1720,7 +1745,7 @@ impl AiQueue {
                     let Some(preprocessor) = handler.preprocessor.clone() else {
                         continue;
                     };
-                    let config = effective_plugin_config(&descriptor, None, None);
+                    let config = effective_plugin_config(&descriptor, None, None, None);
                     let mode = handler
                         .mode
                         .clone()
@@ -1851,8 +1876,23 @@ impl AiQueue {
                     .and_then(|ids| ids.iter().filter_map(Value::as_str).next())
                     .map(str::to_owned)
             });
-        let config =
-            effective_plugin_config(&descriptor, chat_id.as_deref(), project_id.as_deref());
+        let source_id = payload_source_id(&payload);
+        let config = effective_plugin_config(
+            &descriptor,
+            source_id.as_deref(),
+            chat_id.as_deref(),
+            project_id.as_deref(),
+        );
+        if config.get("enabled").and_then(Value::as_bool) == Some(false) {
+            tracing::debug!(
+                plugin = %plugin,
+                module = "ai_queue",
+                handler = %handler_path,
+                chat_id = chat_id.as_deref().unwrap_or(""),
+                "AI preprocessor handler disabled by plugin config"
+            );
+            return Ok(Vec::new());
+        }
         let mut outcomes = Vec::new();
         for handler in hook_handlers(&file) {
             let Some(preprocessor) = handler.preprocessor.clone() else {
@@ -1891,20 +1931,46 @@ impl AiQueue {
                         .map(str::to_owned)
                 })
                 .unwrap_or_else(|| "per_message".to_string());
-            let batch = handler.batch.as_ref().map(|b| {
-                json!({
-                    "max_messages": b.max_messages,
-                    "max_window_seconds": b.max_window_seconds,
+            let batch = handler
+                .batch
+                .as_ref()
+                .map(|b| {
+                    json!({
+                        "max_messages": b.max_messages,
+                        "max_window_seconds": b.max_window_seconds,
+                    })
                 })
-            });
+                .or_else(|| {
+                    config
+                        .get("batch")
+                        .filter(|value| value.is_object())
+                        .cloned()
+                });
             let cron = handler.cron.as_ref().map(|c| {
                 json!({
                     "interval_s": c.interval_s,
                 })
             });
             let schema = handler.schema.as_deref().map(normalize_schema_name);
+            let priority = handler
+                .priority
+                .or_else(|| config.get("priority").and_then(Value::as_i64));
+            let model = handler.model.clone().or_else(|| {
+                config
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+            });
             let mut extra = Map::new();
             extra.insert("mode".to_string(), Value::String(mode));
+            if let Some(source_id) = source_id.as_deref() {
+                extra.insert(
+                    "source_id".to_string(),
+                    Value::String(source_id.to_string()),
+                );
+            }
             if let Some(batch) = batch {
                 extra.insert("batch".to_string(), batch);
             }
@@ -1912,8 +1978,8 @@ impl AiQueue {
                 extra.insert("cron".to_string(), cron);
             }
             let opts = EnqueueOpts {
-                priority: handler.priority,
-                model: handler.model.clone(),
+                priority,
+                model,
                 schema,
                 hook: Some(event.name.clone()),
                 extra: Some(Value::Object(extra)),
@@ -2484,10 +2550,28 @@ fn cron_interval_from(cron: Option<&RawCron>, plugin_config: &Value) -> Option<u
 
 fn effective_plugin_config(
     descriptor: &PluginDescriptor,
+    source_id: Option<&str>,
     chat_id: Option<&str>,
     project_id: Option<&str>,
 ) -> Value {
-    plugins::config_get(descriptor, None, chat_id, project_id).unwrap_or_else(|_| json!({}))
+    plugins::config_get(descriptor, source_id, chat_id, project_id).unwrap_or_else(|_| json!({}))
+}
+
+fn payload_source_id(payload: &Value) -> Option<String> {
+    match payload {
+        Value::Array(items) => items.iter().find_map(payload_source_id),
+        Value::Object(map) => map
+            .get("source_id")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                map.get("chat")
+                    .and_then(|chat| chat.get("source_id"))
+                    .and_then(Value::as_str)
+            })
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned),
+        _ => None,
+    }
 }
 
 fn payload_event_id(payload: &Value) -> Option<&str> {

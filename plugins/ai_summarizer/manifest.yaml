@@ -1,0 +1,16 @@
+name: ai_summarizer
+version: 1.0.0
+description: Declarative AI plugin that summarizes chat batches through the persistent AI queue and mapper
+kind: declarative
+core_version: ">=0.1.0, <2.0.0"
+requires_modules: [ai]
+depends_on: []
+tables:
+  - ai_summarizer_summaries
+  - ai_summarizer_chat_state
+hooks:
+  - event: message.created
+    phase: post_commit
+    on_error: continue
+    handler: preprocessors/hook/message.created.yaml
+config_schema: config.schema.json

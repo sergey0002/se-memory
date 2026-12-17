@@ -1,0 +1,29 @@
+# Declarative AI-JSON -> table mapping (spec §10.4).
+# Identifiers chat_id/project_id/window_start/model come strictly from the
+# trusted task context, never from the model response. Optional chat_id /
+# project_id echo fields are accepted by validation only so a model repeating
+# them cannot break the task; mapping ignores those values.
+table: ai_summarizer_summaries
+on_conflict: upsert
+conflict_key: [chat_id, window_start]
+
+validation:
+  type: object
+  required: [summary, message_count, topics]
+  additionalProperties: false
+  properties:
+    summary: {type: string, minLength: 10, maxLength: 4000}
+    message_count: {type: integer, minimum: 1}
+    topics: {type: array, items: {type: string}, maxItems: 20}
+    chat_id: {type: string}
+    project_id: {type: string}
+
+mapping:
+  summary: {path: "$.summary", type: text, required: true}
+  message_count: {path: "$.message_count", type: integer, required: true}
+  topics: {path: "$.topics", type: json, required: true, transform: json_encode}
+  chat_id: {from: context, key: chat_id, type: text, required: true}
+  project_id: {from: context, key: project_id, type: text}
+  window_start: {from: context, key: window_start, type: bigint, required: true}
+  model: {from: context, key: model, type: text}
+  created_at: {from: system, key: now_iso, type: text}

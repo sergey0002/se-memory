@@ -1,0 +1,68 @@
+{
+  "description": "ai_summarizer plugin config: defaults plus per-source/chat/project overrides (spec §10.5).",
+  "$defs": {
+    "settings": {
+      "type": "object",
+      "properties": {
+        "enabled": {"type": ["boolean", "null"]},
+        "model": {"type": ["string", "null"]},
+        "json_mode": {
+          "type": ["string", "null"],
+          "enum": ["auto", "json_object", "json_schema", "prompt_only", null]
+        },
+        "mode": {"type": "string", "enum": ["per_message", "batch", "cron"]},
+        "batch": {
+          "type": "object",
+          "properties": {
+            "max_messages": {"type": "integer", "minimum": 1},
+            "max_window_seconds": {"type": "integer", "minimum": 0}
+          },
+          "additionalProperties": false
+        },
+        "min_text_length": {"type": "integer", "minimum": 0},
+        "priority": {"type": "integer"}
+      },
+      "additionalProperties": false
+    },
+    "source": {
+      "type": "object",
+      "properties": {
+        "enabled": {"type": ["boolean", "null"]},
+        "model": {"type": ["string", "null"]},
+        "json_mode": {
+          "type": ["string", "null"],
+          "enum": ["auto", "json_object", "json_schema", "prompt_only", null]
+        },
+        "mode": {"type": "string", "enum": ["per_message", "batch", "cron"]},
+        "batch": {
+          "type": "object",
+          "properties": {
+            "max_messages": {"type": "integer", "minimum": 1},
+            "max_window_seconds": {"type": "integer", "minimum": 0}
+          },
+          "additionalProperties": false
+        },
+        "min_text_length": {"type": "integer", "minimum": 0},
+        "priority": {"type": "integer"},
+        "chats": {
+          "type": "object",
+          "additionalProperties": {"$ref": "#/$defs/settings"}
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "type": "object",
+  "properties": {
+    "defaults": {"$ref": "#/$defs/settings"},
+    "sources": {
+      "type": "object",
+      "additionalProperties": {"$ref": "#/$defs/source"}
+    },
+    "projects": {
+      "type": "object",
+      "additionalProperties": {"$ref": "#/$defs/settings"}
+    }
+  },
+  "additionalProperties": false
+}
