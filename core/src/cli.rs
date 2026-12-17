@@ -589,6 +589,29 @@ fn serve(config_path: &std::path::Path) -> i32 {
         }
     };
     let hooks = crate::hooks::HookEngine::new(pool.clone(), config.hooks.clone());
+    // Task 23: optional vectorizer worker + post-commit wake hook. Compiled
+    // only with a vectorizer sub-feature; runtime-enabled by modules.vectorizer.
+    #[cfg(feature = "vectorizer-base")]
+    let vectorizer_worker = if config.modules.vectorizer {
+        match crate::vectorizer::Vectorizer::from_config(
+            pool.clone(),
+            &config,
+            &crate::config::env_lookup,
+        ) {
+            Ok(vectorizer) => {
+                let vectorizer = Arc::new(vectorizer);
+                crate::vectorizer::register_vectorizer_hook(&hooks, vectorizer.clone());
+                let _enter = runtime.enter();
+                Some(vectorizer.start_worker())
+            }
+            Err(error) => {
+                eprintln!("error: failed to initialize vectorizer: {error}");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
     #[cfg(feature = "ai")]
     let ai_queue = Arc::new(crate::ai_queue::AiQueue::from_config(
         pool.clone(),
@@ -848,6 +871,8 @@ fn serve(config_path: &std::path::Path) -> i32 {
 
     #[cfg(feature = "ai")]
     let mut ai_workers = ai_workers;
+    #[cfg(feature = "vectorizer-base")]
+    let mut vectorizer_worker = vectorizer_worker;
     let result = runtime.block_on(async {
         #[cfg(feature = "mcp")]
         let mcp_task = match (mcp_listener, mcp_app) {
@@ -927,6 +952,10 @@ fn serve(config_path: &std::path::Path) -> i32 {
         }
         #[cfg(feature = "ai")]
         if let Some(handle) = ai_workers.take() {
+            handle.shutdown().await;
+        }
+        #[cfg(feature = "vectorizer-base")]
+        if let Some(handle) = vectorizer_worker.take() {
             handle.shutdown().await;
         }
         result

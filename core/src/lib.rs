@@ -24,6 +24,8 @@ pub mod importers;
 pub mod ingest;
 #[cfg(feature = "jira")]
 pub mod jira;
+#[cfg(feature = "kv")]
+pub mod kv;
 pub mod logging;
 #[cfg(feature = "mcp")]
 pub mod mcp;
@@ -41,6 +43,8 @@ pub mod tailer;
 pub mod tokens;
 pub mod tool_noise;
 pub mod transcript;
+#[cfg(feature = "vectorizer-base")]
+pub mod vectorizer;
 
 #[cfg(feature = "ai")]
 pub use ai::{
