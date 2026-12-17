@@ -2,7 +2,7 @@
 
 **Правило:** файлы в этом каталоге всегда отражают *фактическое* состояние кода в репозитории, а не планы из `.doc/plan/`. Если код изменился — обнови соответствующий state-файл в том же коммите. Не пиши сюда то, чего в коде нет: нереализованное помечай явно как «не реализовано» со ссылкой на задачу плана.
 
-**Обновлено:** задачи 05–12 (CS ingest, HS-shim, Hook Engine, plugin loader, Plugin API/mapper, demo_echo, AI-клиент), 15–16 (MCP core tools, проекты/статистика, declarative plugin-tools) и 25 (модуль media), ветка `main`.
+**Обновлено:** задачи 05–12 (CS ingest, HS-shim, Hook Engine, plugin loader, Plugin API/mapper, demo_echo, AI-клиент), 15–16 (MCP core tools, проекты/статистика, declarative plugin-tools), 21 (backfill jobs API, ConnectorDriver, cron gap-fill) и 25 (модуль media), ветка `feat/21-backfill`.
 
 ## Домены
 
@@ -20,5 +20,6 @@
 | [media.md](media.md) | Опциональный модуль `media`: feature flag, WebP-превью, метаданные и post-commit триггер `attachment.stored` | Реализовано в задаче 25; ffmpeg/видео duration и транскрипция не входят |
 | [ai.md](ai.md) | AI-клиент: feature `ai`/reqwest, конфиг `ai.*`, ключ из env, override модели/json_mode, prompt-плейсхолдеры, HTTP `chat/completions`, ошибки и `prompt_hash` | Реализовано в задаче 12; очередь/воркеры 13 и `ai_summarizer` 14 не входят |
 | [mcp.md](mcp.md) | MCP-сервер rmcp (stdio + Streamable HTTP с bearer), read-only core tools v1 (11, включая `get_project_stats`), проектные фильтры, declarative plugin-tools и registry, лимиты/курсоры/проекции, SearchProvider-поиск | Реализовано в задачах 15–16; session-tools (20), semantic (24), замер JOIN §21.4 (28) отложены |
+| [backfill.md](backfill.md) | Backfill API на `api_port` с bearer, `ConnectorDriver`/`driver.yaml` (`admin_api|command|config_only`), fixture/mautrix драйверы, очередь джоб с курсором и watermark X-S7, дозирование `batch_pause_ms`, cron gap-fill, бандл `matrix_connectors/telegram/` | Реализовано в задаче 21; живого mautrix/Telegram стенда нет (FR-2.5 ограничение), CLI `backfill` и импортёры — задача 22 |
 
 Каждый новый домен добавляется строкой в эту таблицу и создаётся в коммите своей задачи.

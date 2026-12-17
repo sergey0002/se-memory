@@ -1,6 +1,6 @@
 # Core schema, repositories, and search (задача 03, M1)
 
-**Обновлено:** 2026-12-17, задачи 03–05 + 16 (проектные привязки/статистика), ветка `feat/16-projects-mcp`.
+**Обновлено:** 2026-12-17, задачи 03–05 + 16 (проектные привязки/статистика) + 21 (backfill store), ветка `feat/21-backfill`.
 Фактическое состояние реализации; roadmap — `.doc/plan/se-memory/`.
 
 ## Миграции и таблицы
@@ -36,6 +36,10 @@ PK `core_send_txns` имеет компоненты `64 + 191 + 191 + 64 + 191 =
 символов, то есть 2804 байта при utf8mb4 (меньше лимита InnoDB 3072 байта).
 `core_backfill_jobs.job_cursor` — имя колонки вместо `cursor` из §7.2, так как
 `CURSOR` зарезервирован в MySQL; назначение/тип совпадают (opaque TEXT).
+Задача 21 использует существующие колонки `core_backfill_jobs.job_cursor/status/
+stats` и `chats.backfill_cursor` без новой миграции: `core/src/backfill/store.rs`
+(чекпоинт джобы, stats JSON `{downloaded,skipped,errors,last_error?}`, включая
+`chats.backfill_cursor`-watermark X-S7) — см. [backfill.md](backfill.md).
 Служебное время хранится как ISO-8601 TEXT/VARCHAR, event-time — BIGINT ms.
 
 FK объявлены табличными `FOREIGN KEY (...)` (26 ограничений) — это работает и в MySQL, где inline `REFERENCES` молча игнорируются; `messages.chat_id` имеет FK на `chats`; в

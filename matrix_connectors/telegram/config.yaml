@@ -1,0 +1,32 @@
+# Bridge config (mautrix-telegram) for the se-memory / ChatSink connector.
+# Secrets are placeholders: replace them locally (0600 / generated
+# registration.yaml) and never commit real tokens.
+homeserver:
+  # Our sink: server.bind:appservice_port from the main config.yaml.
+  url: http://127.0.0.1:8080
+  address: http://127.0.0.1:8080
+  domain: localhost
+appservice:
+  address: http://127.0.0.1:29318
+  hostname: 127.0.0.1
+  port: 29318
+  id: telegram-as
+  database: sqlite://matrix_connectors/telegram/mautrix.db
+  bot:
+    username: telegrambot
+  as_token: "REPLACE_ME_mautrix_telegram_as_token"
+  hs_token: "REPLACE_ME_mautrix_telegram_hs_token"
+bridge:
+  # FR-2.5 honest limitation: backfill must be enabled in the bridge config
+  # BEFORE the first login. Toggling it later does not retroactively export
+  # existing rooms; arbitrary-period backfill over existing rooms is only
+  # possible through an importer driver (task 22).
+  backfill:
+    enabled: true
+    limits:
+      max_messages_per_batch: 50
+      pause_ms: 1000
+  # Audit X-B4: the HS-shim does not implement E2EE; bridges must use plaintext.
+  encryption:
+    allow: false
+  permissions: {}
