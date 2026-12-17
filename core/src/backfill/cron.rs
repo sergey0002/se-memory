@@ -40,7 +40,9 @@ impl FieldSet {
                 reason: "empty field".to_string(),
             });
         }
-        let wildcard = spec == "*";
+        // Standard cron wildcard semantics: `*` and `*/step` (any comma item
+        // starting with `*`) are treated as wildcard for the DOM/DOW OR rule.
+        let wildcard = spec.split(',').all(|part| part.trim().starts_with('*'));
         let mut values = Vec::new();
         for part in spec.split(',') {
             let part = part.trim();
@@ -111,7 +113,11 @@ impl FieldSet {
 
 /// Parsed cron schedule. Supports `*`, lists (`a,b`), ranges (`a-b`) and
 /// steps (`*/n`, `a-b/n`, `a/n`). Day-of-month and day-of-week follow the
-/// usual cron OR rule when both are restricted.
+/// Vixie cron rule: if either field starts with `*` (including `*/n`), both
+/// fields must match (AND, wildcard-style); only when both are explicit
+/// lists/ranges they are combined with OR. The next-fire search horizon is
+/// ~8 years (2930 days), enough for leap-day schedules including skipped
+/// leap years.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CronSchedule {
     seconds: FieldSet,
@@ -158,47 +164,53 @@ impl CronSchedule {
         })
     }
 
-    fn matches(&self, time: &DateTime<Utc>) -> bool {
-        if !self.seconds.contains(time.second())
-            || !self.minutes.contains(time.minute())
-            || !self.hours.contains(time.hour())
-            || !self.months.contains(time.month())
-        {
+    fn date_matches(&self, date: &chrono::NaiveDate) -> bool {
+        if !self.months.contains(date.month()) {
             return false;
         }
-        let day_of_month = self.days.contains(time.day());
+        let day_of_month = self.days.contains(date.day());
         let day_of_week = self
             .weekdays
-            .contains(time.weekday().num_days_from_sunday());
-        match (self.days.wildcard, self.weekdays.wildcard) {
-            (true, true) => true,
-            (true, false) => day_of_week,
-            (false, true) => day_of_month,
-            (false, false) => day_of_month || day_of_week,
+            .contains(date.weekday().num_days_from_sunday());
+        if self.days.wildcard || self.weekdays.wildcard {
+            day_of_month && day_of_week
+        } else {
+            day_of_month || day_of_week
         }
     }
 
     /// First scheduled instant strictly after `after`.
     pub fn next_after(&self, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        let (start, step, max_steps) = if self.has_seconds {
-            (after.timestamp().checked_add(1)?, 1i64, 8 * 24 * 3600i64)
-        } else {
-            let current_minute = after.timestamp().div_euclid(60);
-            (
-                current_minute.checked_add(1)?.checked_mul(60)?,
-                60i64,
-                370 * 24 * 60,
-            )
-        };
-        let mut ts = start;
-        for _ in 0..max_steps {
-            let candidate = DateTime::from_timestamp(ts, 0)?;
-            if self.matches(&candidate) {
-                return Some(candidate);
+        const HORIZON_DAYS: u64 = 366 * 8 + 2;
+        let after_date = after.date_naive();
+        let after_hms = (
+            after.time().hour(),
+            after.time().minute(),
+            after.time().second(),
+        );
+        for day_offset in 0..HORIZON_DAYS {
+            let date = after_date.checked_add_days(chrono::Days::new(day_offset))?;
+            if !self.date_matches(&date) {
+                continue;
             }
-            ts = ts.checked_add(step)?;
+            for hour in &self.hours.values {
+                for minute in &self.minutes.values {
+                    for second in &self.seconds.values {
+                        if day_offset == 0 && (*hour, *minute, *second) <= after_hms {
+                            continue;
+                        }
+                        let time = date.and_hms_opt(*hour, *minute, *second)?;
+                        return Some(DateTime::from_naive_utc_and_offset(time, Utc));
+                    }
+                }
+            }
         }
         None
+    }
+
+    /// True when the schedule uses an explicit seconds field (6 fields).
+    pub fn has_seconds(&self) -> bool {
+        self.has_seconds
     }
 }
 
@@ -245,6 +257,115 @@ pub async fn run_cron_loop(
                 }
             }
             _ = wait_for_shutdown(&mut shutdown_rx) => break,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{TimeZone, Weekday};
+
+    fn utc(year: i32, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(year, month, day, hour, min, sec)
+            .single()
+            .expect("valid UTC instant")
+    }
+
+    #[test]
+    fn parses_lists_ranges_and_steps() {
+        let schedule = CronSchedule::parse("0,15,30-32 1-3 5,10 * *").unwrap();
+        assert_eq!(schedule.minutes.values, vec![0, 15, 30, 31, 32]);
+        assert_eq!(schedule.hours.values, vec![1, 2, 3]);
+        assert_eq!(schedule.days.values, vec![5, 10]);
+        let steps = CronSchedule::parse("*/15 5/10 * * *").unwrap();
+        assert_eq!(steps.minutes.values, vec![0, 15, 30, 45]);
+        assert_eq!(steps.hours.values, vec![5, 15]);
+    }
+
+    #[test]
+    fn daily_and_six_field_seconds_next_fire() {
+        let daily = CronSchedule::parse("0 4 * * *").unwrap();
+        assert!(!daily.has_seconds());
+        assert_eq!(
+            daily.next_after(utc(2026, 12, 17, 3, 59, 0)),
+            Some(utc(2026, 12, 17, 4, 0, 0))
+        );
+        assert_eq!(
+            daily.next_after(utc(2026, 12, 17, 4, 0, 0)),
+            Some(utc(2026, 12, 18, 4, 0, 0))
+        );
+        let every_second = CronSchedule::parse("* * * * * *").unwrap();
+        assert!(every_second.has_seconds());
+        assert_eq!(
+            every_second.next_after(utc(2026, 12, 17, 12, 0, 0)),
+            Some(utc(2026, 12, 17, 12, 0, 1))
+        );
+    }
+
+    #[test]
+    fn sunday_zero_and_seven_are_equivalent_and_or_rule_uses_wildcard() {
+        let sunday_zero = CronSchedule::parse("0 0 * * 0").unwrap();
+        let sunday_seven = CronSchedule::parse("0 0 * * 7").unwrap();
+        let next_zero = sunday_zero.next_after(utc(2026, 12, 17, 12, 0, 0)).unwrap();
+        let next_seven = sunday_seven
+            .next_after(utc(2026, 12, 17, 12, 0, 0))
+            .unwrap();
+        assert_eq!(next_zero, next_seven);
+        assert_eq!(next_zero.weekday(), Weekday::Sun);
+
+        // `*/2` has wildcard-style AND semantics with DOW `*`: odd days only.
+        let step_dom = CronSchedule::parse("0 0 */2 * *").unwrap();
+        assert!(step_dom.days.wildcard);
+        assert_eq!(
+            step_dom.days.values,
+            (1..=31u32).filter(|day| day % 2 == 1).collect::<Vec<u32>>()
+        );
+        let next = step_dom.next_after(utc(2026, 1, 1, 12, 0, 0)).unwrap();
+        assert_eq!(next, utc(2026, 1, 3, 0, 0, 0));
+
+        // Both DOM and DOW explicit -> OR (day 1 or Monday).
+        let or_rule = CronSchedule::parse("0 0 1 * 1").unwrap();
+        let next = or_rule.next_after(utc(2026, 12, 17, 12, 0, 0)).unwrap();
+        assert!(next.day() == 1 || next.weekday() == Weekday::Mon);
+    }
+
+    #[test]
+    fn february_29_is_found_across_leap_years() {
+        let leap = CronSchedule::parse("0 0 29 2 *").unwrap();
+        assert_eq!(
+            leap.next_after(utc(2025, 3, 1, 0, 0, 0)),
+            Some(utc(2028, 2, 29, 0, 0, 0))
+        );
+        assert_eq!(
+            leap.next_after(utc(2028, 3, 1, 0, 0, 0)),
+            Some(utc(2032, 2, 29, 0, 0, 0))
+        );
+        let impossible = CronSchedule::parse("0 0 31 2 *").unwrap();
+        assert_eq!(impossible.next_after(utc(2025, 1, 1, 0, 0, 0)), None);
+    }
+
+    #[test]
+    fn rejects_invalid_cron_expressions() {
+        for bad in [
+            "",
+            "0 4 * *",
+            "* * * * * * *",
+            "60 * * * *",
+            "* 24 * * *",
+            "* * 0 * *",
+            "* * * 13 *",
+            "* * * * 8",
+            "*/0 * * * *",
+            "5/ * * * *",
+            "1-0 * * * *",
+            "1,,2 * * * *",
+            "a * * * *",
+        ] {
+            assert!(
+                CronSchedule::parse(bad).is_err(),
+                "expression {bad:?} must be rejected"
+            );
         }
     }
 }

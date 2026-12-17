@@ -13,5 +13,12 @@
 !/matrix_connectors/.gitkeep
 !/matrix_connectors/telegram/
 !/matrix_connectors/telegram/**
+# Runtime bridge artifacts inside the tracked connector directory stay ignored.
+/matrix_connectors/telegram/*.db
+/matrix_connectors/telegram/*.db-*
+/matrix_connectors/telegram/*.sqlite*
+/matrix_connectors/telegram/*.session
+/matrix_connectors/telegram/*.log
+/matrix_connectors/telegram/bin/
 .env
 *.log

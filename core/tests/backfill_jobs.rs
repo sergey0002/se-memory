@@ -5,7 +5,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -132,6 +132,14 @@ fn two_batch_driver(source_id: &str, chat_id: &str) -> FixtureBackfillDriver {
                 event("$e4", chat_id, 4000, "four"),
             ],
         )
+}
+
+fn four_batch_driver(source_id: &str, chat_id: &str) -> FixtureBackfillDriver {
+    FixtureBackfillDriver::new(source_id)
+        .with_batch("batch:1", vec![event("$s1", chat_id, 100, "one")])
+        .with_batch("batch:2", vec![event("$s2", chat_id, 200, "two")])
+        .with_batch("batch:3", vec![event("$s3", chat_id, 300, "three")])
+        .with_batch("batch:4", vec![event("$s4", chat_id, 400, "four")])
 }
 
 async fn json_body(response: axum::response::Response) -> Value {
@@ -406,6 +414,282 @@ async fn failed_job_and_gap_ranges_do_not_corrupt_watermark() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+// Watermark policy X-S7: without a numeric watermark only a range starting at 0
+// establishes one; opaque cursors are preserved; cron then still sees gaps.
+#[tokio::test]
+async fn watermark_requires_zero_start_without_numeric_cursor_and_preserves_opaque() {
+    let dir = temp_dir("wm-rules");
+    let pool = fresh_pool(&dir).await;
+    let chat_id = "!wm1:localhost";
+    seed(&pool, "src-wm", chat_id, Some(4000), None).await;
+
+    // A completed job [3000..4000] must NOT invent a "4000" watermark while
+    // 0..2999 was never exported.
+    let orchestrator = Arc::new(BackfillOrchestrator::new(pool.clone(), config(0)));
+    orchestrator.register_driver(Arc::new(two_batch_driver("src-wm", chat_id)));
+    let job = orchestrator
+        .submit_job(BackfillRequest {
+            source_id: "src-wm".into(),
+            chat_id: Some(chat_id.into()),
+            from_ts: 3000,
+            to_ts: 4000,
+        })
+        .await
+        .unwrap();
+    assert_eq!(orchestrator.process_all_queued().await.unwrap(), 1);
+    let done = store::get_job(&pool, &job.job_id).await.unwrap().unwrap();
+    assert_eq!(done.status, "done");
+    assert_eq!(
+        chat_cursor(&pool, chat_id).await,
+        None,
+        "non-contiguous first range must leave watermark unset"
+    );
+
+    // Cron sees the lagging chat and queues a catch-up from 0..last_activity_ts.
+    let report = orchestrator
+        .run_gap_fill_once(chrono::Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(report.created_jobs.len(), 1, "report={report:?}");
+    let jobs = store::list_jobs(&pool, Some("src-wm"), Some(chat_id), None)
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 2, "jobs={jobs:?}");
+    let catch_up = jobs
+        .iter()
+        .find(|candidate| candidate.from_ts == Some(0) && candidate.to_ts == Some(4000))
+        .expect("catch-up job from 0..4000 must be queued");
+    assert_eq!(orchestrator.process_all_queued().await.unwrap(), 1);
+    let catch_up_done = store::get_job(&pool, &catch_up.job_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(catch_up_done.status, "done");
+    assert_eq!(
+        chat_cursor(&pool, chat_id).await.as_deref(),
+        Some("4000"),
+        "range starting at 0 may establish the watermark"
+    );
+    assert_eq!(
+        pool.fetch("SELECT COUNT(*) FROM messages").await.unwrap(),
+        4
+    );
+
+    // None + from_ts=0 directly advances too.
+    let zero_chat = "!wm2:localhost";
+    seed(&pool, "src-wm", zero_chat, None, None).await;
+    assert!(
+        store::advance_chat_watermark(&pool, zero_chat, 0, 1000)
+            .await
+            .unwrap()
+    );
+    assert_eq!(chat_cursor(&pool, zero_chat).await.as_deref(), Some("1000"));
+
+    // Opaque/non-numeric existing cursor is never overwritten silently.
+    let opaque_chat = "!wm3:localhost";
+    seed(&pool, "src-wm", opaque_chat, None, Some("opaque:abc")).await;
+    assert!(
+        !store::advance_chat_watermark(&pool, opaque_chat, 0, 1000)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        chat_cursor(&pool, opaque_chat).await.as_deref(),
+        Some("opaque:abc")
+    );
+
+    // Existing numeric cursor: gaps are rejected, contiguous advances, no
+    // backward moves.
+    let numeric_chat = "!wm4:localhost";
+    seed(&pool, "src-wm", numeric_chat, None, Some("1000")).await;
+    assert!(
+        !store::advance_chat_watermark(&pool, numeric_chat, 2000, 3000)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        chat_cursor(&pool, numeric_chat).await.as_deref(),
+        Some("1000")
+    );
+    assert!(
+        store::advance_chat_watermark(&pool, numeric_chat, 1001, 2000)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        chat_cursor(&pool, numeric_chat).await.as_deref(),
+        Some("2000")
+    );
+    assert!(
+        !store::advance_chat_watermark(&pool, numeric_chat, 0, 1500)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        chat_cursor(&pool, numeric_chat).await.as_deref(),
+        Some("2000")
+    );
+
+    pool.close().await;
+    std::fs::remove_dir_all(dir).ok();
+}
+
+// Two concurrent workers/transactions must not claim the same queued job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parallel_claim_hands_out_job_to_only_one_worker() {
+    let dir = temp_dir("claim");
+    let pool = fresh_pool(&dir).await;
+    let job = store::insert_job(&pool, "src-claim", None, Some(0), Some(10))
+        .await
+        .unwrap();
+    let (first, second) = tokio::join!(
+        store::claim_next_queued(&pool),
+        store::claim_next_queued(&pool)
+    );
+    let claimed: Vec<_> = [first.unwrap(), second.unwrap()]
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(
+        claimed.len(),
+        1,
+        "exactly one worker must win the claim: {claimed:?}"
+    );
+    assert_eq!(claimed[0].job_id, job.job_id);
+    assert_eq!(claimed[0].status, "running");
+    let current = store::get_job(&pool, &job.job_id).await.unwrap().unwrap();
+    assert_eq!(current.status, "running");
+
+    pool.close().await;
+    std::fs::remove_dir_all(dir).ok();
+}
+
+// Graceful shutdown during an active multi-batch job: worker exits promptly,
+// the job returns to queued with its cursor/stat preserved, and a later run
+// resumes without duplicate events.
+#[tokio::test]
+async fn shutdown_mid_job_requeues_with_cursor_and_resumes_without_duplicates() {
+    let dir = temp_dir("shutdown");
+    let pool = fresh_pool(&dir).await;
+    let chat_id = "!room:shutdown:localhost";
+    seed(&pool, "src-shutdown", chat_id, None, None).await;
+
+    let orchestrator = Arc::new(BackfillOrchestrator::new(pool.clone(), config(100)));
+    orchestrator.register_driver(Arc::new(four_batch_driver("src-shutdown", chat_id)));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(orchestrator.clone().run_worker(shutdown_rx));
+    let job = orchestrator
+        .submit_job(BackfillRequest {
+            source_id: "src-shutdown".into(),
+            chat_id: Some(chat_id.into()),
+            from_ts: 0,
+            to_ts: 400,
+        })
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let current = store::get_job(&pool, &job.job_id).await.unwrap().unwrap();
+        if current.status == "running" && current.cursor.is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "job did not start and persist a cursor: {current:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let _ = shutdown_tx.send(true);
+    let joined = tokio::time::timeout(Duration::from_secs(1), worker)
+        .await
+        .expect("worker did not stop promptly on shutdown");
+    joined.expect("worker task panicked");
+
+    let requeued = store::get_job(&pool, &job.job_id).await.unwrap().unwrap();
+    assert_eq!(
+        requeued.status, "queued",
+        "active job must return to queued (not running/failed): {requeued:?}"
+    );
+    assert!(
+        requeued.cursor.is_some(),
+        "shutdown must preserve the saved job cursor"
+    );
+    assert_eq!(requeued.parsed_stats().errors, 0);
+
+    let resumed = Arc::new(BackfillOrchestrator::new(pool.clone(), config(0)));
+    resumed.register_driver(Arc::new(four_batch_driver("src-shutdown", chat_id)));
+    assert_eq!(resumed.recover_on_start().await.unwrap(), 0);
+    assert_eq!(resumed.process_all_queued().await.unwrap(), 1);
+    let done = store::get_job(&pool, &job.job_id).await.unwrap().unwrap();
+    assert_eq!(done.status, "done");
+    assert_eq!(done.cursor.as_deref(), Some("batch:4"));
+    assert_eq!(done.parsed_stats().downloaded, 4);
+    assert_eq!(done.parsed_stats().skipped, 0);
+    assert_eq!(done.parsed_stats().errors, 0);
+    assert_eq!(
+        pool.fetch("SELECT COUNT(*) FROM messages").await.unwrap(),
+        4
+    );
+    assert_eq!(
+        pool.fetch("SELECT COUNT(DISTINCT event_id) FROM events")
+            .await
+            .unwrap(),
+        4
+    );
+    assert_eq!(chat_cursor(&pool, chat_id).await.as_deref(), Some("400"));
+
+    pool.close().await;
+    std::fs::remove_dir_all(dir).ok();
+}
+
+// Cron gap-fill checks lagging chats for every registered driver, while the
+// yesterday source-wide importer job remains limited to local-export sources.
+#[tokio::test]
+async fn cron_gap_fill_checks_chats_for_drivers_without_local_exports() {
+    let dir = temp_dir("cron-nolocal");
+    let pool = fresh_pool(&dir).await;
+    let chat_id = "!room:nolocal:localhost";
+    seed(&pool, "src-nolocal", chat_id, Some(200), Some("100")).await;
+    let driver = FixtureBackfillDriver::new("src-nolocal")
+        .with_batch("batch:1", vec![event("$n1", chat_id, 200, "catchup")]);
+    let orchestrator = Arc::new(BackfillOrchestrator::new(pool.clone(), config(0)));
+    orchestrator.register_driver(Arc::new(driver));
+
+    let report = orchestrator
+        .run_gap_fill_once(chrono::Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(
+        report.created_jobs.len(),
+        1,
+        "only per-chat catch-up expected for non-importer source: {report:?}"
+    );
+    let jobs = store::list_jobs(&pool, Some("src-nolocal"), None, None)
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].chat_id.as_deref(), Some(chat_id));
+    assert_eq!(jobs[0].from_ts, Some(101));
+    assert_eq!(jobs[0].to_ts, Some(200));
+
+    assert_eq!(orchestrator.process_all_queued().await.unwrap(), 1);
+    let done = store::get_job(&pool, &jobs[0].job_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.status, "done");
+    assert_eq!(chat_cursor(&pool, chat_id).await.as_deref(), Some("200"));
+    assert_eq!(
+        pool.fetch("SELECT COUNT(*) FROM messages").await.unwrap(),
+        1
+    );
+
+    pool.close().await;
+    std::fs::remove_dir_all(dir).ok();
+}
+
 // (c) Cron gap-fill with a short interval: queues an importer yesterday job
 // for sources with local exports and a follow-up job for a chat whose cursor
 // lags last_activity_ts, up to last_activity_ts; duplicate ticks are deduped.
@@ -484,11 +768,15 @@ async fn cron_gap_fill_enqueues_followup_up_to_last_activity_and_dedups() {
     assert!(report.skipped_duplicates >= 1, "report={report:?}");
 
     let _ = shutdown_tx.send(true);
-    let _ = tokio::time::timeout(Duration::from_secs(5), async {
-        let _ = worker.await;
-        let _ = cron.await;
-    })
-    .await;
+    let (worker_result, cron_result) =
+        tokio::time::timeout(Duration::from_secs(5), async { (worker.await, cron.await) })
+            .await
+            .expect("worker/cron did not stop after shutdown");
+    assert!(
+        worker_result.is_ok(),
+        "worker task panicked: {worker_result:?}"
+    );
+    assert!(cron_result.is_ok(), "cron task panicked: {cron_result:?}");
 
     pool.close().await;
     std::fs::remove_dir_all(dir).ok();
@@ -546,6 +834,58 @@ async fn api_auth_rejects_missing_and_wrong_bearer_and_binds_loopback_api_port()
         .await
         .unwrap();
     assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    let invalid_json = json_body(invalid).await;
+    assert!(
+        invalid_json["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("from_ts must be less than or equal to to_ts"),
+        "business validation error expected: {invalid_json}"
+    );
+
+    let negative = app
+        .clone()
+        .oneshot(
+            request_with_bearer("POST", "/api/v1/backfill", Some("right-token"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"source_id": "src-auth", "from_ts": -1, "to_ts": 10}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(negative.status(), StatusCode::BAD_REQUEST);
+    let negative_json = json_body(negative).await;
+    assert!(
+        negative_json["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("non-negative"),
+        "negative timestamp validation expected: {negative_json}"
+    );
+
+    let overflow = app
+        .clone()
+        .oneshot(
+            request_with_bearer("POST", "/api/v1/backfill", Some("right-token"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"source_id":"src-auth","from_ts":0,"to_ts":999999999999999999999999999}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(overflow.status(), StatusCode::BAD_REQUEST);
+    let overflow_json = json_body(overflow).await;
+    assert!(
+        overflow_json["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("invalid backfill request body"),
+        "overflowing JSON integer must be rejected as bad request: {overflow_json}"
+    );
 
     let ok = app
         .clone()
@@ -558,7 +898,74 @@ async fn api_auth_rejects_missing_and_wrong_bearer_and_binds_loopback_api_port()
         .await
         .unwrap();
     assert_eq!(ok.status(), StatusCode::ACCEPTED);
-    assert_eq!(json_body(ok).await["status"], "queued");
+    let ok_json = json_body(ok).await;
+    assert_eq!(ok_json["status"], "queued");
+    assert!(ok_json["chat_id"].is_null());
+    let job_id = ok_json["job_id"].as_str().unwrap().to_string();
+
+    let alias = app
+        .clone()
+        .oneshot(
+            request_with_bearer(
+                "GET",
+                &format!("/api/v1/backfill/status/{job_id}"),
+                Some("right-token"),
+            )
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(alias.status(), StatusCode::OK);
+    assert_eq!(json_body(alias).await["job_id"], job_id);
+
+    let unknown = app
+        .clone()
+        .oneshot(
+            request_with_bearer("GET", "/api/v1/backfill/no-such-job", Some("right-token"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+    // Scalar fields are normalized (trim) on input before storage.
+    let trimmed = app
+        .clone()
+        .oneshot(
+            request_with_bearer("POST", "/api/v1/backfill", Some("right-token"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "source_id": "  src-auth  ",
+                        "chat_id": "  !room:auth:localhost  ",
+                        "from_ts": 0,
+                        "to_ts": 1000
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(trimmed.status(), StatusCode::ACCEPTED);
+    let trimmed_json = json_body(trimmed).await;
+    assert_eq!(trimmed_json["source_id"], "src-auth");
+    assert_eq!(trimmed_json["chat_id"], "!room:auth:localhost");
+
+    // Router also trims a directly supplied token; header bearer comparison
+    // uses the normalized secret.
+    let trimmed_token_app = api_router(orchestrator.clone(), "  right-token \n");
+    let trimmed_token_resp = trimmed_token_app
+        .oneshot(
+            request_with_bearer("GET", "/api/v1/backfill", Some("right-token"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(trimmed_token_resp.status(), StatusCode::OK);
 
     // Loopback/api_port wiring: bootstrap's bind + api_port accepts the router
     // and rejects unauthenticated requests, while accepting the bearer.
@@ -599,7 +1006,12 @@ async fn api_auth_rejects_missing_and_wrong_bearer_and_binds_loopback_api_port()
     .await;
     assert!(auth.starts_with("HTTP/1.1 200"), "response: {auth}");
     let _ = shutdown_tx.send(true);
-    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    let api_result = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("api server shutdown timed out");
+    api_result
+        .expect("api server task panicked")
+        .expect("api server failed");
 
     pool.close().await;
     std::fs::remove_dir_all(dir).ok();
@@ -636,6 +1048,43 @@ impl BackfillBatchSink for NoopSink {
     }
 
     async fn progress(&self, _message: &str) {}
+}
+
+struct RecordingSink {
+    messages: Mutex<Vec<String>>,
+}
+
+impl RecordingSink {
+    fn new() -> Self {
+        Self {
+            messages: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn joined(&self) -> String {
+        self.messages
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .join("\n")
+    }
+}
+
+#[async_trait]
+impl BackfillBatchSink for RecordingSink {
+    async fn write_batch(
+        &self,
+        _events: Vec<NormalizedEvent>,
+        _next_cursor: Option<String>,
+    ) -> Result<BatchInsertion, DriverError> {
+        Ok(BatchInsertion::default())
+    }
+
+    async fn progress(&self, message: &str) {
+        self.messages
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(message.to_string());
+    }
 }
 
 #[tokio::test]
@@ -713,11 +1162,37 @@ async fn driver_yaml_modes_parse_and_report_honest_errors() {
         Err(DriverConfigError::Invalid(_))
     ));
     assert!(matches!(
+        DriverConfig::parse("mode: admin_api\nadmin_api: {url: 'https://example/x'}\n"),
+        Err(DriverConfigError::Invalid(_))
+    ));
+    assert!(matches!(
+        DriverConfig::parse(
+            "mode: admin_api\nadmin_api: {url: 'http://user:pass@127.0.0.1:1/x'}\n"
+        ),
+        Err(DriverConfigError::Invalid(_))
+    ));
+    assert!(matches!(
+        DriverConfig::parse("mode: admin_api\nadmin_api: {url: 'http://127.0.0.1:1/a b'}\n"),
+        Err(DriverConfigError::Invalid(_))
+    ));
+    assert!(matches!(
+        DriverConfig::parse("mode: admin_api\nadmin_api: {url: 'http://'}\n"),
+        Err(DriverConfigError::Invalid(_))
+    ));
+    assert!(matches!(
         DriverConfig::parse("mode: command\ncommand: {program: ''}\n"),
         Err(DriverConfigError::Invalid(_))
     ));
     assert!(matches!(
         DriverConfig::parse("mode: command\n"),
+        Err(DriverConfigError::Invalid(_))
+    ));
+    assert!(matches!(
+        DriverConfig::parse("mode: config_only\nadmin_api: {url: 'http://127.0.0.1:1/x'}\n"),
+        Err(DriverConfigError::Invalid(_))
+    ));
+    assert!(matches!(
+        DriverConfig::parse("mode: config_only\ncommand: {program: sh}\n"),
         Err(DriverConfigError::Invalid(_))
     ));
     assert!(matches!(
@@ -728,6 +1203,14 @@ async fn driver_yaml_modes_parse_and_report_honest_errors() {
         MautrixDriver::from_config(None, DriverConfig::parse("mode: config_only\n").unwrap()),
         Err(DriverConfigError::Invalid(_))
     ));
+    let trimmed_url = DriverConfig::parse(
+        "mode: admin_api\nadmin_api:\n  url: '  http://127.0.0.1:1/backfill  '\n",
+    )
+    .unwrap();
+    assert_eq!(
+        trimmed_url.admin_api.as_ref().unwrap().url,
+        "http://127.0.0.1:1/backfill"
+    );
 
     // Bundled connector directory: valid driver.yaml, mode config_only,
     // honest FR-2.5 limitation, no real bridge run implied.
@@ -753,6 +1236,164 @@ async fn driver_yaml_modes_parse_and_report_honest_errors() {
         }
         other => panic!("expected UnsupportedMode, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn command_driver_drains_large_output_and_still_times_out() {
+    let range = se_memory_core::backfill::BackfillRange {
+        job_id: "job".into(),
+        source_id: "src-verbose".into(),
+        chat_id: None,
+        from_ts: 0,
+        to_ts: 1000,
+        cursor: None,
+    };
+    let verbose = DriverConfig::parse(
+        "mode: command\ncommand:\n  program: sh\n  args: ['-c', 'yes out | head -c 200000; yes err | head -c 80000 >&2', '{source_id}']\n  timeout_ms: 5000\n",
+    )
+    .unwrap();
+    let verbose_driver = MautrixDriver::new("src-verbose", verbose).unwrap();
+    verbose_driver.start().await.unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        verbose_driver.backfill(range.clone(), &NoopSink),
+    )
+    .await
+    .expect("chatty command must not hang the test");
+    assert!(
+        result.is_ok(),
+        "command printing >64KB to stdout/stderr must succeed, got {result:?}"
+    );
+
+    let slow = DriverConfig::parse(
+        "mode: command\ncommand:\n  program: sh\n  args: ['-c', 'exec sleep 2', '{source_id}']\n  timeout_ms: 100\n",
+    )
+    .unwrap();
+    let slow_driver = MautrixDriver::new("src-slow", slow).unwrap();
+    slow_driver.start().await.unwrap();
+    let started = Instant::now();
+    let error = slow_driver.backfill(range, &NoopSink).await.unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "timeout must kill promptly, took {:?}",
+        started.elapsed()
+    );
+    match error {
+        DriverError::CommandFailed(message) => {
+            assert!(message.contains("timed out"), "{message}");
+        }
+        other => panic!("expected CommandFailed timeout, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn command_and_admin_diagnostics_redact_secrets_and_bound_output() {
+    let range = se_memory_core::backfill::BackfillRange {
+        job_id: "job".into(),
+        source_id: "src-secret".into(),
+        chat_id: None,
+        from_ts: 0,
+        to_ts: 1000,
+        cursor: None,
+    };
+    let secret_command = DriverConfig::parse(
+        "mode: command\ncommand:\n  program: sh\n  args: ['-c', 'echo Bearer super-secret-token-123 >&2; echo url=http://user:pass@host/x?token=secret-value >&2; yes x | head -c 20000 >&2; exit 3', '{source_id}']\n  timeout_ms: 5000\n",
+    )
+    .unwrap();
+    let secret_driver = MautrixDriver::new("src-secret", secret_command).unwrap();
+    secret_driver.start().await.unwrap();
+    let error = secret_driver
+        .backfill(range.clone(), &NoopSink)
+        .await
+        .unwrap_err();
+    let message = match error {
+        DriverError::CommandFailed(message) => message,
+        other => panic!("expected CommandFailed, got {other:?}"),
+    };
+    for secret in ["super-secret-token-123", "secret-value", "user:pass"] {
+        assert!(
+            !message.contains(secret),
+            "diagnostic leaked {secret}: {message}"
+        );
+    }
+    assert!(message.contains("<redacted>"), "{message}");
+    assert!(message.contains("http://host/x"), "{message}");
+    assert!(
+        message.chars().count() < 1000,
+        "diagnostic is not bounded: {} chars",
+        message.chars().count()
+    );
+    assert!(message.contains("truncated"), "{message}");
+
+    // Admin API progress/status redact query strings (which may carry tokens).
+    let admin = DriverConfig::parse(
+        "mode: admin_api\nadmin_api:\n  url: http://127.0.0.1:1/backfill?token=query-secret\n",
+    )
+    .unwrap();
+    assert_eq!(
+        admin.admin_api.as_ref().unwrap().url,
+        "http://127.0.0.1:1/backfill?token=query-secret"
+    );
+    let admin_driver = MautrixDriver::new("src-admin-log", admin).unwrap();
+    admin_driver.start().await.unwrap();
+    let status = admin_driver.status().await.unwrap();
+    let detail = status.detail.unwrap_or_default();
+    assert!(!detail.contains("query-secret"), "{detail}");
+    assert!(detail.contains("http://127.0.0.1:1/backfill"), "{detail}");
+    let sink = RecordingSink::new();
+    let error = admin_driver.backfill(range, &sink).await.unwrap_err();
+    assert!(matches!(error, DriverError::AdminApi(_)), "{error:?}");
+    let logged = sink.joined();
+    assert!(!logged.contains("query-secret"), "{logged}");
+    assert!(logged.contains("http://127.0.0.1:1/backfill"), "{logged}");
+}
+
+#[tokio::test]
+async fn failed_command_job_stats_redact_secrets_and_bound_length() {
+    let dir = temp_dir("cmd-secret-stats");
+    let pool = fresh_pool(&dir).await;
+    let chat_id = "!room:secret:localhost";
+    seed(&pool, "src-cmd-fail", chat_id, None, None).await;
+    let config_file = DriverConfig::parse(
+        "mode: command\ncommand:\n  program: sh\n  args: ['-c', 'echo Bearer job-secret-token >&2; echo token=job-secret-value >&2; exit 5', '{source_id}']\n  timeout_ms: 5000\n",
+    )
+    .unwrap();
+    let driver = MautrixDriver::new("src-cmd-fail", config_file).unwrap();
+    let orchestrator = Arc::new(BackfillOrchestrator::new(pool.clone(), config(0)));
+    orchestrator.register_driver(Arc::new(driver));
+    let job = orchestrator
+        .submit_job(BackfillRequest {
+            source_id: "src-cmd-fail".into(),
+            chat_id: Some(chat_id.into()),
+            from_ts: 0,
+            to_ts: 100,
+        })
+        .await
+        .unwrap();
+    assert_eq!(orchestrator.process_all_queued().await.unwrap(), 1);
+    let failed = store::get_job(&pool, &job.job_id).await.unwrap().unwrap();
+    assert_eq!(failed.status, "failed");
+    let stats = failed.parsed_stats();
+    assert_eq!(stats.errors, 1);
+    let last_error = stats
+        .last_error
+        .as_deref()
+        .expect("failed job must record last_error");
+    for secret in ["job-secret-token", "job-secret-value"] {
+        assert!(
+            !last_error.contains(secret),
+            "stats.last_error leaked {secret}: {last_error}"
+        );
+    }
+    assert!(last_error.contains("<redacted>"), "{last_error}");
+    assert!(
+        stats.to_json().chars().count() < 1200,
+        "stats JSON is not bounded: {}",
+        stats.to_json()
+    );
+
+    pool.close().await;
+    std::fs::remove_dir_all(dir).ok();
 }
 
 // (g) batch_pause_ms per-batch pacing (short configurable pauses in tests).

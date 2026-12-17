@@ -138,19 +138,24 @@ impl BackfillOrchestrator {
         &self,
         request: BackfillRequest,
     ) -> Result<BackfillJobRecord, BackfillError> {
-        let source_id = request.source_id.trim();
+        let source_id = request.source_id.trim().to_string();
         if source_id.is_empty() {
             return Err(BackfillError::InvalidRequest(
                 "source_id must not be empty".to_string(),
             ));
         }
-        if let Some(chat_id) = request.chat_id.as_deref()
-            && chat_id.trim().is_empty()
-        {
-            return Err(BackfillError::InvalidRequest(
-                "chat_id must not be empty when provided".to_string(),
-            ));
-        }
+        let chat_id = match request.chat_id.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(BackfillError::InvalidRequest(
+                        "chat_id must not be empty when provided".to_string(),
+                    ));
+                }
+                Some(trimmed.to_string())
+            }
+            None => None,
+        };
         if request.from_ts < 0 || request.to_ts < 0 {
             return Err(BackfillError::InvalidRequest(
                 "from_ts and to_ts must be non-negative epoch milliseconds".to_string(),
@@ -163,8 +168,8 @@ impl BackfillOrchestrator {
         }
         let job = store::insert_job(
             &self.pool,
-            source_id,
-            request.chat_id.as_deref(),
+            &source_id,
+            chat_id.as_deref(),
             Some(request.from_ts),
             Some(request.to_ts),
         )
@@ -207,16 +212,26 @@ impl BackfillOrchestrator {
         let claimed = store::mark_running(&self.pool, job_id)
             .await?
             .ok_or_else(|| BackfillError::JobNotFound(job_id.to_string()))?;
-        self.execute_claimed(claimed).await
+        self.execute_claimed(claimed, None).await
     }
 
     /// Claim and execute the oldest queued job, if any.
     pub async fn process_next_queued(&self) -> Result<Option<BackfillJobRecord>, BackfillError> {
+        self.process_next_queued_with_shutdown(None).await
+    }
+
+    /// Claim and execute the oldest queued job, cancelling it between batches
+    /// (or at the next await point) when `shutdown` flips to `true`. The job
+    /// is then returned to `queued` with its persisted cursor/stats intact.
+    pub async fn process_next_queued_with_shutdown(
+        &self,
+        shutdown: Option<watch::Receiver<bool>>,
+    ) -> Result<Option<BackfillJobRecord>, BackfillError> {
         let Some(job) = store::claim_next_queued(&self.pool).await? else {
             return Ok(None);
         };
         let job_id = job.job_id.clone();
-        match self.execute_claimed(job).await {
+        match self.execute_claimed(job, shutdown).await {
             Ok(record) => Ok(Some(record)),
             Err(error) => {
                 tracing::warn!(
@@ -244,6 +259,7 @@ impl BackfillOrchestrator {
     async fn execute_claimed(
         &self,
         job: BackfillJobRecord,
+        shutdown: Option<watch::Receiver<bool>>,
     ) -> Result<BackfillJobRecord, BackfillError> {
         let Some(driver) = self.driver(&job.source_id) else {
             let mut stats = job.parsed_stats();
@@ -286,12 +302,32 @@ impl BackfillOrchestrator {
             to_ts: job.to_ts.unwrap_or(i64::MAX),
             cursor: job.cursor.clone(),
         };
-        let sink = JobBatchSink::new(self.pool.clone(), job.clone(), self.config.batch_pause_ms);
-        match driver.backfill(range, &sink).await {
+        let sink = JobBatchSink::new(
+            self.pool.clone(),
+            job.clone(),
+            self.config.batch_pause_ms,
+            shutdown.clone(),
+        );
+        let result = match shutdown {
+            Some(rx) => {
+                let mut shutdown_select = rx;
+                tokio::select! {
+                    result = driver.backfill(range, &sink) => result,
+                    _ = wait_for_shutdown(&mut shutdown_select) => Err(DriverError::Shutdown),
+                }
+            }
+            None => driver.backfill(range, &sink).await,
+        };
+        match result {
             Ok(()) => {
                 let stats = sink.snapshot_stats();
                 let cursor = sink.snapshot_cursor();
-                let record = store::set_job_status(
+                // Advance the permanent watermark BEFORE exposing status=done,
+                // so a reader that sees `done` never observes a stale cursor
+                // (watermark updates are idempotent if a crash interrupts the
+                // subsequent status update and the job is resumed).
+                self.advance_watermarks(&job).await?;
+                store::set_job_status(
                     &self.pool,
                     &job.job_id,
                     STATUS_DONE,
@@ -299,8 +335,26 @@ impl BackfillOrchestrator {
                     &stats,
                 )
                 .await?
+                .ok_or_else(|| BackfillError::JobNotFound(job.job_id.clone()))
+            }
+            Err(DriverError::Shutdown) => {
+                let stats = sink.snapshot_stats();
+                let cursor = sink.snapshot_cursor();
+                let record = store::set_job_status(
+                    &self.pool,
+                    &job.job_id,
+                    "queued",
+                    cursor.as_deref(),
+                    &stats,
+                )
+                .await?
                 .ok_or_else(|| BackfillError::JobNotFound(job.job_id.clone()))?;
-                self.advance_watermarks(&record).await?;
+                tracing::info!(
+                    plugin = "backfill",
+                    job_id = %job.job_id,
+                    cursor = ?cursor,
+                    "backfill job requeued on shutdown"
+                );
                 Ok(record)
             }
             Err(DriverError::Interrupted(message)) => {
@@ -346,7 +400,7 @@ impl BackfillOrchestrator {
         };
         if let Some(chat_id) = job.chat_id.as_deref() {
             store::advance_chat_watermark(&self.pool, chat_id, from_ts, to_ts).await?;
-        } else if job.status == STATUS_DONE {
+        } else {
             // A source-wide completed range covers every chat of that source
             // for the requested interval; advance only contiguous chats.
             for (chat_id, _, _) in store::list_activity_chats(&self.pool, &job.source_id).await? {
@@ -363,7 +417,10 @@ impl BackfillOrchestrator {
             if *shutdown_rx.borrow() {
                 break;
             }
-            match self.process_next_queued().await {
+            match self
+                .process_next_queued_with_shutdown(Some(shutdown_rx.clone()))
+                .await
+            {
                 Ok(Some(_)) => continue,
                 Ok(None) => {}
                 Err(error) => {
@@ -408,21 +465,24 @@ impl BackfillOrchestrator {
 
         let mut report = GapFillReport::default();
         for driver in drivers {
-            if driver.local_exports_dir().is_none() {
-                continue;
-            }
             let source_id = driver.source_id().to_string();
             report.source_ids.push(source_id.clone());
 
-            if let Some(job) = self
-                .enqueue_dedup(&source_id, None, Some(yesterday_start), Some(yesterday_end))
-                .await?
-            {
-                report.created_jobs.push(job.job_id);
-            } else {
-                report.skipped_duplicates += 1;
+            // Yesterday's importer job is only for sources with local exports.
+            if driver.local_exports_dir().is_some() {
+                if let Some(job) = self
+                    .enqueue_dedup(&source_id, None, Some(yesterday_start), Some(yesterday_end))
+                    .await?
+                {
+                    report.created_jobs.push(job.job_id);
+                } else {
+                    report.skipped_duplicates += 1;
+                }
             }
 
+            // Per-chat gap follow-up applies to every registered driver
+            // (importer, admin_api, command): the chat cursor lags its last
+            // activity, so queue a catch-up range into the same queue.
             for (chat_id, cursor, last_activity) in
                 store::list_activity_chats(&self.pool, &source_id).await?
             {
@@ -489,11 +549,17 @@ struct JobBatchSink {
     source_id: String,
     pause_ms: u64,
     batch_index: AtomicU64,
+    shutdown: Option<watch::Receiver<bool>>,
     state: Mutex<SinkState>,
 }
 
 impl JobBatchSink {
-    fn new(pool: DbPool, job: BackfillJobRecord, pause_ms: u64) -> Self {
+    fn new(
+        pool: DbPool,
+        job: BackfillJobRecord,
+        pause_ms: u64,
+        shutdown: Option<watch::Receiver<bool>>,
+    ) -> Self {
         let stats = job.parsed_stats();
         let cursor = job.cursor.clone();
         Self {
@@ -502,7 +568,31 @@ impl JobBatchSink {
             source_id: job.source_id,
             pause_ms,
             batch_index: AtomicU64::new(0),
+            shutdown,
             state: Mutex::new(SinkState { stats, cursor }),
+        }
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.shutdown.as_ref().is_some_and(|rx| *rx.borrow())
+    }
+
+    async fn wait_pause_or_shutdown(&self) -> Result<(), DriverError> {
+        if self.pause_ms == 0 {
+            return Ok(());
+        }
+        let sleep = Duration::from_millis(self.pause_ms);
+        if let Some(mut rx) = self.shutdown.clone() {
+            if *rx.borrow() {
+                return Err(DriverError::Shutdown);
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(sleep) => Ok(()),
+                _ = wait_for_shutdown(&mut rx) => Err(DriverError::Shutdown),
+            }
+        } else {
+            tokio::time::sleep(sleep).await;
+            Ok(())
         }
     }
 
@@ -541,8 +631,14 @@ impl BackfillBatchSink for JobBatchSink {
         next_cursor: Option<String>,
     ) -> Result<BatchInsertion, DriverError> {
         let batch_no = self.batch_index.fetch_add(1, Ordering::SeqCst);
-        if batch_no > 0 && self.pause_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(self.pause_ms)).await;
+        if self.is_shutdown() {
+            return Err(DriverError::Shutdown);
+        }
+        if batch_no > 0 {
+            self.wait_pause_or_shutdown().await?;
+        }
+        if self.is_shutdown() {
+            return Err(DriverError::Shutdown);
         }
         if events.is_empty() {
             let (stats, cursor) = {
@@ -556,6 +652,9 @@ impl BackfillBatchSink for JobBatchSink {
                 (state.stats.clone(), state.cursor.clone())
             };
             self.persist_progress(&stats, cursor.as_deref()).await?;
+            if self.is_shutdown() {
+                return Err(DriverError::Shutdown);
+            }
             return Ok(BatchInsertion::default());
         }
         let received = events.len();
@@ -577,6 +676,9 @@ impl BackfillBatchSink for JobBatchSink {
             (state.stats.clone(), state.cursor.clone())
         };
         self.persist_progress(&stats, cursor.as_deref()).await?;
+        if self.is_shutdown() {
+            return Err(DriverError::Shutdown);
+        }
         Ok(BatchInsertion {
             inserted: report.inserted_events,
             skipped,

@@ -408,7 +408,12 @@ pub async fn list_activity_chats(
 /// - never move backwards (`to_ts` must be greater than the current watermark);
 /// - if a numeric watermark exists, the completed job must start at or before
 ///   `watermark + 1` (no gap between what was exported and this job);
-/// - a non-numeric/absent watermark accepts the first completed range.
+/// - if no numeric watermark exists (`NULL`/empty), the first completed range
+///   advances the watermark only when it starts at the beginning (`from_ts == 0`);
+///   a completed later range leaves the cursor unset so the earlier gap stays
+///   visible to cron gap-filling instead of being hidden forever;
+/// - an opaque/non-numeric existing cursor is never overwritten silently —
+///   it belongs to the connector and is left untouched with a warning.
 ///
 /// Returns `true` when the watermark was updated.
 pub async fn advance_chat_watermark(
@@ -417,6 +422,9 @@ pub async fn advance_chat_watermark(
     from_ts: i64,
     to_ts: i64,
 ) -> Result<bool, RepoError> {
+    if from_ts < 0 || to_ts < from_ts {
+        return Ok(false);
+    }
     let d: Dialect = pool.dialect();
     let select_sql = format!(
         "SELECT backfill_cursor FROM chats WHERE chat_id = {}",
@@ -427,12 +435,26 @@ pub async fn advance_chat_watermark(
     let Some((current,)) = row else {
         return Ok(false);
     };
-    let should_advance = match current
+    let current_text = current
         .as_deref()
-        .and_then(|raw| raw.trim().parse::<i64>().ok())
-    {
-        None => true,
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty());
+    let should_advance = match current_text.and_then(|raw| raw.parse::<i64>().ok()) {
         Some(current_ts) => from_ts <= current_ts.saturating_add(1) && to_ts > current_ts,
+        None => {
+            if current_text.is_some() {
+                tracing::warn!(
+                    plugin = "backfill",
+                    chat_id = %chat_id,
+                    "existing chats.backfill_cursor is opaque; leaving it untouched"
+                );
+                false
+            } else {
+                // No known watermark yet: only a range starting at the
+                // beginning establishes a valid contiguous watermark.
+                from_ts == 0
+            }
+        }
     };
     if !should_advance {
         return Ok(false);

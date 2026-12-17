@@ -44,7 +44,8 @@ struct ListBackfillQuery {
 
 /// Build the backfill API router with bearer authentication.
 pub fn router(orchestrator: Arc<BackfillOrchestrator>, bearer_token: impl Into<String>) -> Router {
-    let expected: Arc<str> = Arc::from(bearer_token.into());
+    let token: String = bearer_token.into();
+    let expected: Arc<str> = Arc::from(token.trim());
     let state = ApiState { orchestrator };
     Router::new()
         .route("/api/v1/backfill", post(create_backfill).get(list_backfill))

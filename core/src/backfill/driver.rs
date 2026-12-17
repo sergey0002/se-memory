@@ -12,6 +12,7 @@ use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -39,6 +40,8 @@ pub enum DriverError {
     CommandFailed(String),
     #[error("simulated interruption: {0}")]
     Interrupted(String),
+    #[error("driver stopped by shutdown")]
+    Shutdown,
     #[error("driver IO error: {0}")]
     Io(String),
 }
@@ -461,8 +464,19 @@ pub struct DriverConfig {
 
 impl DriverConfig {
     pub fn parse(text: &str) -> Result<Self, DriverConfigError> {
-        let config: DriverConfig = serde_yaml::from_str(text)
+        let mut config: DriverConfig = serde_yaml::from_str(text)
             .map_err(|error| DriverConfigError::Parse(error.to_string()))?;
+        // Normalize the scalar fields the driver actually uses; whitespace
+        // inside a URL/program is rejected by validate() below.
+        if let Some(source_id) = config.source_id.as_mut() {
+            *source_id = source_id.trim().to_string();
+        }
+        if let Some(admin) = config.admin_api.as_mut() {
+            admin.url = admin.url.trim().to_string();
+        }
+        if let Some(command) = config.command.as_mut() {
+            command.program = command.program.trim().to_string();
+        }
         config.validate()?;
         Ok(config)
     }
@@ -496,9 +510,33 @@ impl DriverConfig {
                         "admin_api.url must not be empty".to_string(),
                     ));
                 }
-                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                if url.chars().any(char::is_whitespace) {
                     return Err(DriverConfigError::Invalid(
-                        "admin_api.url must start with http:// or https://".to_string(),
+                        "admin_api.url must not contain whitespace".to_string(),
+                    ));
+                }
+                if url.starts_with("https://") {
+                    return Err(DriverConfigError::Invalid(
+                        "admin_api.url uses https:// which is not supported (no TLS stack); use http://"
+                            .to_string(),
+                    ));
+                }
+                if !url.starts_with("http://") {
+                    return Err(DriverConfigError::Invalid(
+                        "admin_api.url must start with http://".to_string(),
+                    ));
+                }
+                let rest = &url["http://".len()..];
+                let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+                if authority.is_empty() {
+                    return Err(DriverConfigError::Invalid(
+                        "admin_api.url must include a host".to_string(),
+                    ));
+                }
+                if authority.contains('@') {
+                    return Err(DriverConfigError::Invalid(
+                        "admin_api.url must not contain userinfo/credentials; pass secrets via env"
+                            .to_string(),
                     ));
                 }
             }
@@ -514,7 +552,18 @@ impl DriverConfig {
                     ));
                 }
             }
-            DriverMode::ConfigOnly => {}
+            DriverMode::ConfigOnly => {
+                if self.admin_api.is_some() {
+                    return Err(DriverConfigError::Invalid(
+                        "mode config_only must not define an admin_api section".to_string(),
+                    ));
+                }
+                if self.command.is_some() {
+                    return Err(DriverConfigError::Invalid(
+                        "mode config_only must not define a command section".to_string(),
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -555,8 +604,15 @@ impl MautrixDriver {
         config: DriverConfig,
     ) -> Result<Self, DriverConfigError> {
         config.validate()?;
+        let source_id = source_id.into();
+        let source_id = source_id.trim().to_string();
+        if source_id.is_empty() {
+            return Err(DriverConfigError::Invalid(
+                "source_id must not be empty".to_string(),
+            ));
+        }
         Ok(Self {
-            source_id: source_id.into(),
+            source_id,
             config,
             started: AtomicBool::new(false),
         })
@@ -567,7 +623,7 @@ impl MautrixDriver {
         config: DriverConfig,
     ) -> Result<Self, DriverConfigError> {
         let resolved = match source_id.or_else(|| config.source_id.clone()) {
-            Some(id) if !id.trim().is_empty() => id,
+            Some(id) if !id.trim().is_empty() => id.trim().to_string(),
             _ => {
                 return Err(DriverConfigError::Invalid(
                     "driver.yaml/manifest must define a non-empty source_id".to_string(),
@@ -638,7 +694,8 @@ impl ConnectorDriver for MautrixDriver {
                 .to_string();
                 let url = admin.url.clone();
                 let timeout = Duration::from_millis(admin.timeout_ms.unwrap_or(5_000));
-                sink.progress(&format!("admin_api POST {url}")).await;
+                sink.progress(&format!("admin_api POST {}", sanitize_url_for_log(&url)))
+                    .await;
                 let response =
                     tokio::task::spawn_blocking(move || http_post_json(&url, &body, timeout))
                         .await
@@ -691,7 +748,7 @@ impl ConnectorDriver for MautrixDriver {
                 .config
                 .admin_api
                 .as_ref()
-                .map(|config| format!("admin_api url={}", config.url)),
+                .map(|config| format!("admin_api url={}", sanitize_url_for_log(&config.url))),
             DriverMode::Command => self
                 .config
                 .command
@@ -756,6 +813,88 @@ fn build_command_args(configured: &[String], range: &BackfillRange) -> Vec<Strin
     args
 }
 
+const MAX_COMMAND_OUTPUT_CAPTURE: usize = 4096;
+const MAX_DIAGNOSTIC_CHARS: usize = 400;
+
+fn spawn_pipe_reader<R: Read + Send + 'static>(mut pipe: R) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let remaining = MAX_COMMAND_OUTPUT_CAPTURE.saturating_sub(captured.len());
+                    if remaining > 0 {
+                        let take = remaining.min(n);
+                        captured.extend_from_slice(&chunk[..take]);
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        captured
+    })
+}
+
+/// Log/status-safe URL rendering: keeps scheme, host (without userinfo) and
+/// path, dropping query strings and fragments (which may carry tokens).
+fn sanitize_url_for_log(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return "<invalid-url>".to_string();
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return "<invalid-url>".to_string();
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    let path = &rest[authority_end..];
+    let path_only = path.split(['?', '#']).next().unwrap_or("");
+    format!("{scheme}://{host}{path_only}")
+}
+
+/// Redact common secret shapes from command/HTTP diagnostics and bound their
+/// length before they reach `DriverError`, `stats.last_error` or logs.
+fn sanitize_diagnostic(raw: &str) -> String {
+    static URL_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static BEARER_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static KV_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let url_re =
+        URL_RE.get_or_init(|| regex::Regex::new(r"(?i)https?://[^\s]+").expect("valid url regex"));
+    let bearer_re = BEARER_RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]+").expect("valid bearer regex")
+    });
+    let kv_re = KV_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)\b(token|secret|password|passwd|api[_-]?key|authorization)(\s*[:=]\s*)([^\s,;]+)",
+        )
+        .expect("valid key/value regex")
+    });
+    let redacted_urls = url_re
+        .replace_all(raw, |caps: &regex::Captures<'_>| {
+            sanitize_url_for_log(&caps[0])
+        })
+        .into_owned();
+    let redacted_bearers = bearer_re
+        .replace_all(&redacted_urls, "${1}<redacted>")
+        .into_owned();
+    let redacted_kv = kv_re
+        .replace_all(&redacted_bearers, "${1}${2}<redacted>")
+        .into_owned();
+    let trimmed = redacted_kv.trim();
+    let mut out: String = trimmed.chars().take(MAX_DIAGNOSTIC_CHARS).collect();
+    if trimmed.chars().count() > MAX_DIAGNOSTIC_CHARS {
+        out.push_str("...(truncated)");
+    }
+    out
+}
+
 fn run_command(program: &str, args: &[String], timeout: Duration) -> Result<(), String> {
     let mut child = std::process::Command::new(program)
         .args(args)
@@ -763,31 +902,48 @@ fn run_command(program: &str, args: &[String], timeout: Duration) -> Result<(), 
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|error| format!("failed to spawn '{program}': {error}"))?;
+    let stdout_reader = child.stdout.take().map(spawn_pipe_reader);
+    let stderr_reader = child.stderr.take().map(spawn_pipe_reader);
     let deadline = std::time::Instant::now() + timeout;
-    loop {
+    let wait_result = loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                let output = child
-                    .wait_with_output()
-                    .map_err(|error| format!("failed to collect output: {error}"))?;
-                if status.success() {
-                    return Ok(());
-                }
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                return Err(format!(
-                    "'{program}' exited with {status}: {}",
-                    stderr.trim()
-                ));
-            }
+            Ok(Some(status)) => break Ok(status),
             Ok(None) if std::time::Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("'{program}' timed out after {timeout:?}"));
+                break Err(format!("'{program}' timed out after {timeout:?}"));
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(error) => return Err(format!("failed to wait for '{program}': {error}")),
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!("failed to wait for '{program}': {error}"));
+            }
         }
+    };
+    let status = match wait_result {
+        Ok(status) => status,
+        Err(error) => return Err(sanitize_diagnostic(&error)),
+    };
+    // Consume both pipes completely (they are drained on background threads)
+    // so a chatty child can never block on a full pipe buffer.
+    let _stdout_bytes = stdout_reader
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_reader
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    if status.success() {
+        return Ok(());
     }
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
+    let detail = sanitize_diagnostic(stderr.trim());
+    let message = if detail.is_empty() {
+        format!("'{program}' exited with {status}")
+    } else {
+        format!("'{program}' exited with {status}: {detail}")
+    };
+    Err(sanitize_diagnostic(&message))
 }
 
 /// Minimal HTTP/1.1 POST for the local bridge admin API. Plain HTTP only:
@@ -802,7 +958,12 @@ fn http_post_json(url: &str, body: &str, timeout: Duration) -> Result<String, St
         None => (rest, "/"),
     };
     if authority.is_empty() {
-        return Err(format!("admin_api URL has no host: {url}"));
+        return Err("admin_api URL has no host".to_string());
+    }
+    if authority.contains('@') {
+        return Err(
+            "admin_api URL must not contain userinfo/credentials; pass secrets via env".to_string(),
+        );
     }
     let addr: SocketAddr = authority
         .to_socket_addrs()
@@ -833,12 +994,12 @@ fn http_post_json(url: &str, body: &str, timeout: Duration) -> Result<String, St
         .split_whitespace()
         .nth(1)
         .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| format!("malformed HTTP response: {status_line:?}"))?;
+        .ok_or_else(|| sanitize_diagnostic(&format!("malformed HTTP response: {status_line:?}")))?;
     if !(200..300).contains(&code) {
-        return Err(format!(
+        return Err(sanitize_diagnostic(&format!(
             "admin API returned HTTP {code}: {}",
             response.lines().take(3).collect::<Vec<_>>().join(" ")
-        ));
+        )));
     }
     Ok(response)
 }

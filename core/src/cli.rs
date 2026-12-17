@@ -293,7 +293,7 @@ fn serve(config_path: &std::path::Path) -> i32 {
     // build has no `mcp` feature. Fail closed on a missing/empty secret.
     let bearer_token = match config
         .mcp_bearer(&crate::config::env_lookup)
-        .filter(|token| !token.trim().is_empty())
+        .filter(|token| !token.is_empty())
     {
         Some(token) => token,
         None => {

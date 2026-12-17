@@ -700,13 +700,17 @@ impl AppConfig {
             .and_then(|name| resolve_secret(name, lookup))
     }
 
-    /// MCP bearer token, resolved via `server.mcp_bearer_env`. `None` when
-    /// the field is unset or the variable is not present.
+    /// MCP/API bearer token, resolved via `server.mcp_bearer_env`. `None` when
+    /// the field is unset, the variable is missing, or its value is blank;
+    /// surrounding whitespace is trimmed once here so the HTTP header token
+    /// and the configured secret compare consistently.
     pub fn mcp_bearer(&self, lookup: EnvLookup<'_>) -> Option<String> {
         self.server
             .mcp_bearer_env
             .as_deref()
             .and_then(|name| resolve_secret(name, lookup))
+            .map(|token| token.trim().to_string())
+            .filter(|token| !token.is_empty())
     }
 }
 
@@ -1053,6 +1057,15 @@ files_dir: data/files
         ]));
         assert_eq!(bare.ai_api_key(&full), None);
         assert_eq!(bare.mcp_bearer(&full), None);
+    }
+
+    #[test]
+    fn mcp_bearer_trims_whitespace_and_blank_values_are_unset() {
+        let cfg = AppConfig::default();
+        let lookup = lookup_from(HashMap::from([("CHATSINK_MCP_TOKEN", "  tok-test \n")]));
+        assert_eq!(cfg.mcp_bearer(&lookup), Some("tok-test".to_string()));
+        let blank = lookup_from(HashMap::from([("CHATSINK_MCP_TOKEN", " \n\t ")]));
+        assert_eq!(cfg.mcp_bearer(&blank), None);
     }
 
     #[test]

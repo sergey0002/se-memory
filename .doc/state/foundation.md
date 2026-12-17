@@ -334,17 +334,21 @@ Ctrl-C/shutdown) покрыты интеграционным smoke с реаль
 
 Подробности — в [backfill.md](backfill.md). Кратко: `core/src/backfill/`
 (`api,store,driver,orchestrator,cron`) подключается в `serve` (API на
-`bind:api_port`, bearer из `mcp_bearer_env` обязателен всегда, worker + cron
-gap-fill, graceful shutdown); `matrix_connectors/telegram/` добавлен в git
-(negation в `.gitignore`) с placeholder-секретами и честным `mode: config_only`;
+`bind:api_port`, bearer из `mcp_bearer_env` с trim-нормализацией и обязателен
+всегда, worker + cron gap-fill, graceful shutdown активной джобы с возвратом в
+`queued`/resume по курсору); `matrix_connectors/telegram/` добавлен в git
+(negation в `.gitignore`, рантайм-`*.db*`/`*.sqlite*`/`*.log`/`*.session`/`bin/`
+игнорируются) с placeholder-секретами и честным `mode: config_only`; watermark
+X-S7 при NULL двигается только с `from_ts=0`, opaque курсор не затирается;
 новых миграций/зависимостей нет (колонки 03 уже содержали чекпоинты/stats,
-cron реализован минимальным парсером вместо отсутствующего в offline-кэше
-`tokio-cron-scheduler`). Проверено: `cargo test --offline --locked --test
-backfill_jobs` (9/9), `--test mcp_core --test mcp_projects --test cli`
-(7/6/12), `cargo fmt --all -- --check`, `cargo clippy --offline --locked
---all-targets -- -D warnings`, `cargo check --offline --locked
---no-default-features`. Полный workspace-прогон и живые PG/MySQL/mautrix
-стенды не запускались.
+cron реализован минимальным парсером с горизонтом ~8 лет вместо
+отсутствующего в offline-кэше `tokio-cron-scheduler`, DOM/DOW как в Vixie
+cron). Проверено: `cargo test --offline --locked --test backfill_jobs`
+(16/16), `--lib backfill::cron` (5/5), `--lib mcp_bearer_trims_whitespace`,
+`--test mcp_core --test mcp_projects --test cli` (7/6/12), `cargo fmt --all --
+--check`, `cargo clippy --offline --locked --all-targets -- -D warnings`,
+`cargo check --offline --locked --no-default-features`. Полный workspace-прогон
+и живые PG/MySQL/mautrix стенды не запускались.
 
 ## Сборка Cargo и обслуживание диска
 
