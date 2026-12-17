@@ -31,6 +31,7 @@ pub mod plugin_tools;
 pub mod plugins;
 pub mod projects;
 pub mod repo;
+pub mod sessions;
 pub mod sink;
 
 #[cfg(feature = "ai")]

@@ -225,7 +225,7 @@ async fn demo_plugin_tool_is_listed_works_and_unloads_on_disable_and_uninstall()
     let names = list_tool_names(&app, session.as_deref()).await;
     assert!(names.contains(&"demo_echo_get_seen".to_string()));
     assert!(names.contains(&"get_project_stats".to_string()));
-    assert_eq!(names.len(), 12); // 11 core tools + demo plugin tool
+    assert_eq!(names.len(), 13); // 12 core tools (incl. session_whoami) + demo plugin tool
 
     // Plugin tool metadata: read-only hints, description, bounded input schema.
     let (_, list_body) = post_rpc(

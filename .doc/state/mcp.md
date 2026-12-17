@@ -1,6 +1,6 @@
-# MCP-сервер, core tools, проекты и plugin-tools (задачи 15–16, M4)
+# MCP-сервер, core tools, проекты, plugin-tools и session scope (задачи 15–16, 18, M4)
 
-**Обновлено:** 2026-12-17, ветка `feat/16-projects-mcp`.
+**Обновлено:** 2026-12-17, задачи 15–16 + 18 (сессионные bindings/scope), ветка `feat/18-sessions`.
 Фактическое состояние; контракты — `.doc/plan/se-memory/tasks/15-mcp-core-tools.md`
 и `16-projects-stats-plugin-tools.md`, ТЗ §13.2/§15.
 
@@ -14,7 +14,12 @@
 - **stdio**: `se-memory mcp [--config config.yaml]` подключает/мигрирует БД,
   загружает enabled-плагины (`PluginLoader::load_enabled`, их declarative
   MCP-tools попадают в общий `PluginToolRegistry`) и поднимает
-  `ChatSinkMcp::run_stdio_with_registry` на `rmcp::transport::stdio()`.
+  `ChatSinkMcp::run_stdio_with_registry_and_stdio` на
+  `rmcp::transport::stdio()`. Без env скоуп сессии отсутствует; если
+  лаунчер задал variant C (`CHATSINK_SESSION_ID` + `CHATSINK_SESSION_TOKEN`,
+  алиас `CHATSINK_SESSION_BINDING_TOKEN`), токен привязки проверяется при
+  старте и заново на каждом `initialize`/`tools/list`/`tools/call` (отзыв
+  закрывает доступ сразу; невалидный/неполный env — ошибка старта, код 1).
   Bearer для stdio не нужен; EOF stdin → код 0, ошибки конфига/БД/плагинов/
   инициализации → stderr и код 1.
 - **Streamable HTTP**: `core/src/mcp/http.rs`:
@@ -23,6 +28,26 @@
   передаёт registry от `PluginLoader`. `StreamableHttpService` (rmcp,
   `LocalSessionManager`, `json_response = true`) смонтирован на `/mcp`;
   listener — `server.bind:server.mcp_port` (по умолчанию `127.0.0.1`, NFR-6).
+- **Session bindings (задача 18)**: `GET/POST/DELETE /mcp` с прежним
+  серверным bearer работает без session scope; binding-токен в bearer на
+  `/mcp` дополнительно даёт серверный `SessionScope`. Per-session endpoint
+  (вариант B) — `/mcp/s/{binding_token}` и `/mcp/s` (токен в bearer): на
+  каждом запросе middleware ищет `sha256(token)` в `session_bindings`,
+  отклоняет unknown/revoked с `401`, обновляет `last_seen_at` и
+  `mcp_session_id` (заголовок `Mcp-Session-Id`, аудит), кладёт
+  `SessionScope` в extensions; `initialize` записывает `clientInfo.name` в
+  `client_name` (телеметрия, не скоуп). `session_id` из аргументов
+  tool-вызовов никогда не участвует в авторизации; токены не логируются.
+  Аутентификация ограничена транспортом: HTTP/Bearer принимает только
+  `http`-binding, stdio env — только `stdio`, matrix-токен не принимается
+  bearer/stdio (`401`/`TransportMismatch`). Matrix (вариант A) —
+  `SessionRegistry::resolve_matrix(room_id, thread_root_event_id)` для
+  будущего ingest; активная пара `(room_id, thread_root_event_id)`
+  уникальна (`BindingConflict` до явного revoke). Отзыв действует на каждом
+  HTTP-запросе (следующий запрос/вызов — `401`) и каждом stdio-вызове; уже
+  открытый фоновый SSE GET-поток не принудительно закрывается middleware
+  (честное ограничение, push-notifications в задаче 18 нет). Подробности —
+  [sessions.md](sessions.md).
 - **Bearer**: HTTP требует `Authorization: Bearer <token>` на каждом запросе;
   отсутствующий/неверный/не-Bearer → `401` с `WWW-Authenticate: Bearer` до
   MCP-сервиса. Токен берётся из env `server.mcp_bearer_env` (дефолт
@@ -41,7 +66,7 @@
   (`serde_json::to_string`), без `structuredContent`/обёрток; ошибки
   аргументов/БД/плагина возвращаются как MCP tool error (`isError`), не паника.
 
-## Core tools v1 (read-only, 11 шт.)
+## Core tools v1 (read-only, 12 шт., включая `session_whoami`)
 
 Лимиты всегда применяются и обрезаются (выше потолка — кламп; `< 1` → 1).
 Время — `origin_server_ts` в мс, фильтры дат включительные. Удалённые
@@ -61,6 +86,7 @@
 | `get_coverage` | `source_id?`, `chat_id?`, `project_id?` | `{status:{queued, running, done, failed, paused}, chats:[{id, source, cursor, last_ts}], jobs:[{id, source, chat, status, from_ts, to_ts, cursor, stats, created_at, updated_at}], gaps:[]}`; `status` — счётчики `core_backfill_jobs`; с `project_id` чаты фильтруются через `project_chats`, джобы — по чату проекта или source в `project_sources` (для job без chat); `gaps` остаётся `[]` (наполнение поля не входило в задачу 21, см. [backfill.md](backfill.md)). |
 | `list_participants` | `chat_id`, `project_id?`, `limit?` ≤ 100 (дефолт 100) | JSON-массив `{id, name, username, bot, role}` из `chat_participants JOIN participants`, порядок `participant_id`; при `project_id` чат должен быть в проекте (иначе `[]`). |
 | `get_chat_info` | `chat_id`, `project_id?` | `{id, source, title, type, topic, archived, last_ts, msg_count, participant_count, cursor, projects}`; `projects` — id из `project_chats`; неизвестный чат/не в проекте → tool error. |
+| `session_whoami` | `session_id?` (игнорируемый hint) | `{bound, scope:{session_id, chat_id, project_id, parent_session_id, harness, agent_kind, status}, binding:{binding_id, transport}}`; скоуп берётся только из binding-токена HTTP/stdio env, без привязки — `{bound:false, scope:null}`. Минимальный introspection задачи 18, полные session-tools — задача 20. |
 
 Курсор канонически `"<origin_server_ts>:<id>"` (id может содержать `:`),
 также принимается JSON-объект `{ts|origin_server_ts, id|event_id|chat_id}`.
@@ -181,7 +207,7 @@
 ## Тесты и проверки (задача 16)
 
 - `core/tests/mcp_core.rs` (SQLite, 7 тестов): фикстура 2 источников/2
-  проектов/3 чатов, все 11 core tools (список/HTTP проверяют состав),
+  проектов/3 чатов, все 12 core tools (список/HTTP проверяют состав),
   фильтры/курсоры/`fields`/вложения/секреты/русский FTS/±120 сниппет/LIKE
   fallback/окно/тред/coverage/клампы лимитов/HTTP 401/200/ошибки аргументов.
 - `core/tests/mcp_projects.rs` (SQLite, 6 тестов): единая лента TG+импорт по
@@ -211,7 +237,7 @@
   upgrade сохраняет старую версию/миграции/хуки/старый tool, успешный
   upgrade заменяет tool и применяет миграцию.
 - `tests/cli.rs` (12 тестов): реальный бинарь `se-memory mcp` по stdio
-  отвечает `initialize`/`tools/list` (11 core tools)/`tools/call`, выходит 0
+  отвечает `initialize`/`tools/list` (12 core tools)/`tools/call`, выходит 0
   по EOF; `serve` smoke с bearer.
 - `core/tests/plugins_lifecycle.rs` (24) и `core/tests/demo_plugin.rs` (6)
   проходят; fixture mcp-tool обновлён под обязательный YAML-формат.
@@ -228,7 +254,7 @@
 
 ## Что НЕ реализовано
 
-- Session-tools (`session_*`, `project_recall`, `project_brief`) — задача 20.
+- Session-tools (`session_brief`/`session_recall`/`session_expand`/notes/checkpoints/`project_brief` и т.д.) — задача 20; в задаче 18 есть только `session_whoami` и транспортный `SessionScope` ([sessions.md](sessions.md)).
 - `semantic_search`, graph tools — задача 24.
 - `normalized_body`-выборка для сниппетов сессионных сообщений — задача 19
   (до неё используется `text_body`).
