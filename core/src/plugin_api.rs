@@ -715,25 +715,54 @@ fn compile_transform(
         }
         serde_yaml::Value::Mapping(map) => {
             let as_string = |key: &serde_yaml::Value| key.as_str().map(str::to_string);
-            if let Some(name) = map
-                .get(serde_yaml::Value::String("name".into()))
-                .and_then(serde_yaml::Value::as_str)
-            {
-                let arg = map
-                    .get(serde_yaml::Value::String("value".into()))
-                    .or_else(|| map.get(serde_yaml::Value::String("default".into())))
-                    .or_else(|| map.get(serde_yaml::Value::String("length".into())))
-                    .or_else(|| map.get(serde_yaml::Value::String("max_len".into())))
-                    .or_else(|| map.get(serde_yaml::Value::String("max_length".into())))
-                    .or_else(|| map.get(serde_yaml::Value::String("arg".into())))
-                    .or_else(|| map.get(serde_yaml::Value::String("args".into())))
-                    .cloned();
-                if map.len() > 1 && arg.is_none() && map.len() > 2 {
-                    return Err(invalid(format!(
-                        "column '{column}': unsupported transform options"
-                    )));
+            let name_key = serde_yaml::Value::String("name".into());
+            if map.contains_key(&name_key) {
+                let name = map
+                    .get(&name_key)
+                    .and_then(serde_yaml::Value::as_str)
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "column '{column}': transform name must be a string"
+                        ))
+                    })?
+                    .trim()
+                    .to_string();
+                // Strict per-transform option whitelist: unknown keys are
+                // configuration errors, not silently ignored extras.
+                if let Some(allowed) = transform_map_keys(&name) {
+                    let mut arg: Option<serde_yaml::Value> = None;
+                    for (key, value) in map {
+                        let key = key.as_str().ok_or_else(|| {
+                            invalid(format!(
+                                "column '{column}': transform option name must be a string"
+                            ))
+                        })?;
+                        if !allowed.contains(&key) {
+                            return Err(invalid(format!(
+                                "column '{column}': transform '{name}' does not accept option '{key}'"
+                            )));
+                        }
+                        if key == "name" {
+                            continue;
+                        }
+                        if arg.is_some() {
+                            return Err(invalid(format!(
+                                "column '{column}': transform '{name}' accepts at most one argument option"
+                            )));
+                        }
+                        arg = Some(value.clone());
+                    }
+                    (name, arg)
+                } else {
+                    for key in map.keys() {
+                        if key.as_str().is_none() {
+                            return Err(invalid(format!(
+                                "column '{column}': transform option name must be a string"
+                            )));
+                        }
+                    }
+                    (name, None)
                 }
-                (name.trim().to_string(), arg)
             } else if map.len() == 1 {
                 let (key, value) = map.iter().next().expect("single entry");
                 let name = as_string(key).ok_or_else(|| {
@@ -788,15 +817,20 @@ fn compile_transform(
             .or_else(|| {
                 raw.args.as_ref().and_then(|value| match value {
                     serde_yaml::Value::Number(number) => number.as_u64().map(|n| n as usize),
-                    serde_yaml::Value::Mapping(map) => {
-                        ["length", "max_len", "max_length", "trunc", "value"]
-                            .iter()
-                            .find_map(|key| {
-                                map.get(serde_yaml::Value::String((*key).into()))
-                                    .and_then(serde_yaml::Value::as_u64)
-                                    .map(|n| n as usize)
-                            })
-                    }
+                    serde_yaml::Value::Mapping(map) => [
+                        "length",
+                        "max_len",
+                        "max_length",
+                        "truncate",
+                        "trunc",
+                        "value",
+                    ]
+                    .iter()
+                    .find_map(|key| {
+                        map.get(serde_yaml::Value::String((*key).into()))
+                            .and_then(serde_yaml::Value::as_u64)
+                            .map(|n| n as usize)
+                    }),
                     _ => None,
                 })
             });
@@ -856,6 +890,11 @@ fn compile_transform(
             Transform::Trim
         }
         "default" => {
+            if raw.trunc.is_some() {
+                return Err(invalid(format!(
+                    "column '{column}': transform 'default' does not accept option 'length'"
+                )));
+            }
             let value = pick_default(None).ok_or_else(|| {
                 invalid(format!(
                     "column '{column}': transform 'default' requires a default value"
@@ -866,6 +905,41 @@ fn compile_transform(
             Transform::Default(json)
         }
         "trunc" => {
+            if raw.default.is_some() || raw.value.is_some() {
+                return Err(invalid(format!(
+                    "column '{column}': transform 'trunc' accepts only 'length'/'max_len'/'max_length'/'truncate' or 'args'"
+                )));
+            }
+            if let Some(serde_yaml::Value::Mapping(map)) = &raw.args {
+                let mut seen = 0usize;
+                for key in map.keys() {
+                    let key = key.as_str().ok_or_else(|| {
+                        invalid(format!(
+                            "column '{column}': transform 'trunc' argument key must be a string"
+                        ))
+                    })?;
+                    if ![
+                        "length",
+                        "max_len",
+                        "max_length",
+                        "truncate",
+                        "trunc",
+                        "value",
+                    ]
+                    .contains(&key)
+                    {
+                        return Err(invalid(format!(
+                            "column '{column}': transform 'trunc' does not accept argument '{key}'"
+                        )));
+                    }
+                    seen += 1;
+                }
+                if seen != 1 {
+                    return Err(invalid(format!(
+                        "column '{column}': transform 'trunc' args mapping must contain exactly one length"
+                    )));
+                }
+            }
             let length = pick_positive_usize(raw.trunc, "length")?;
             if length == 0 {
                 return Err(invalid(format!(
@@ -881,6 +955,26 @@ fn compile_transform(
         }
     };
     Ok(Some(transform))
+}
+
+fn transform_map_keys(name: &str) -> Option<&'static [&'static str]> {
+    match name {
+        "json_encode" | "parse_iso8601" | "to_lowercase" | "to_uppercase" | "sha256" | "trim" => {
+            Some(&["name"])
+        }
+        "trunc" => Some(&[
+            "name",
+            "length",
+            "max_len",
+            "max_length",
+            "truncate",
+            "trunc",
+            "value",
+            "arg",
+        ]),
+        "default" => Some(&["name", "value", "default", "arg"]),
+        _ => None,
+    }
 }
 
 fn has_unexpected_arg(raw: &RawMapping, inline_arg: &Option<serde_yaml::Value>) -> bool {
@@ -1153,6 +1247,7 @@ fn map_model(
         sql,
         binds,
         on_conflict: schema.on_conflict,
+        dialect,
     })
 }
 
@@ -1162,6 +1257,7 @@ struct InsertPlan {
     sql: String,
     binds: Vec<Value>,
     on_conflict: OnConflict,
+    dialect: Dialect,
 }
 
 fn quote_identifier(dialect: Dialect, name: &str) -> String {
@@ -1263,7 +1359,14 @@ fn append_conflict_clause<DB: sqlx::Database>(
             }
             Dialect::MySql => {
                 if update_cols.is_empty() {
-                    String::new()
+                    // No non-key columns to update: use a no-op assignment on
+                    // the first conflict column so a duplicate key returns
+                    // success (Upserted) like SQLite/PostgreSQL DO NOTHING.
+                    let key = conflict_cols.first().copied().ok_or_else(|| {
+                        ApiError::InvalidTemplate("upsert requires a non-empty conflict_key".into())
+                    })?;
+                    let quoted = quote_identifier(dialect, key);
+                    format!(" AS new ON DUPLICATE KEY UPDATE {quoted} = `new`.`{key}`")
                 } else {
                     let (_, clause) = dialect
                         .upsert_clause(&conflict_cols, &update_cols, false)
@@ -1299,24 +1402,49 @@ fn is_unique_violation(error: &sqlx::Error) -> bool {
 // Template query engine (audit A6; reused by task 16)
 // ---------------------------------------------------------------------------
 
-/// Access scope for [`TemplateQuery`]: own `<plugin>_*` tables plus the
-/// allowlisted core read-only relations.
+/// Access scope for [`TemplateQuery`]: an explicit whitelist of plugin tables
+/// (normally `descriptor.manifest.tables`) plus the allowlisted core read-only
+/// relations. The plugin name alone does not grant access to every
+/// `<plugin>_*` table: another plugin or a stray table with the same prefix is
+/// not implicitly readable.
 #[derive(Debug, Clone)]
 pub struct QueryScope {
     plugin: String,
-    extra_tables: BTreeSet<String>,
+    tables: BTreeSet<String>,
+    project_id: Option<String>,
 }
 
 impl QueryScope {
     pub fn for_plugin(plugin: impl Into<String>) -> Self {
         Self {
             plugin: plugin.into(),
-            extra_tables: BTreeSet::new(),
+            tables: BTreeSet::new(),
+            project_id: None,
         }
     }
 
+    /// Allow an explicit plugin table (identifier validated at use time).
     pub fn with_table(mut self, table: impl Into<String>) -> Self {
-        self.extra_tables.insert(table.into().to_ascii_lowercase());
+        self.tables.insert(table.into().to_ascii_lowercase());
+        self
+    }
+
+    /// Allow an explicit list of plugin tables, e.g. manifest whitelist.
+    pub fn with_tables<I, T>(mut self, tables: I) -> Self
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<String>,
+    {
+        for table in tables {
+            self = self.with_table(table);
+        }
+        self
+    }
+
+    /// Trusted project id from the task context. Core relation reads require
+    /// a `WHERE project_id = :project_id` filter with this value.
+    pub fn with_project_id(mut self, project_id: impl Into<String>) -> Self {
+        self.project_id = Some(project_id.into());
         self
     }
 
@@ -1324,13 +1452,14 @@ impl QueryScope {
         &self.plugin
     }
 
+    pub fn project_id(&self) -> Option<&str> {
+        self.project_id.as_deref()
+    }
+
     fn allows(&self, relation: &str) -> bool {
         let lower = relation.to_ascii_lowercase();
-        let prefix = format!("{}_", self.plugin.to_ascii_lowercase());
-        if lower.starts_with(&prefix) && valid_identifier(&lower) {
-            return true;
-        }
-        self.extra_tables.contains(&lower) || CORE_READ_ONLY_RELATIONS.contains(&lower.as_str())
+        valid_identifier(&lower)
+            && (self.tables.contains(&lower) || CORE_READ_ONLY_RELATIONS.contains(&lower.as_str()))
     }
 }
 
@@ -1363,7 +1492,15 @@ impl TemplateQuery {
             }
         };
         let (sql, bindings) = translate_placeholders(template, &params_map, dialect)?;
-        validate_select_template(&sql, dialect, scope)?;
+        validate_select_template_with_sql(&sql, template, dialect, scope)?;
+        if let Some(expected) = scope.project_id()
+            && let Some(actual) = params_map.get("project_id")
+            && actual != &Value::String(expected.to_string())
+        {
+            return Err(ApiError::ScopeViolation(
+                "parameter 'project_id' conflicts with query scope".into(),
+            ));
+        }
         let relations = collect_relations_in_sql(&sql)?;
         Ok(Self {
             sql,
@@ -1664,12 +1801,22 @@ fn scan_keywords(sql: &str) -> Result<KeywordScan, ApiError> {
     Ok(result)
 }
 
+#[cfg(test)]
 fn validate_select_template(
     sql: &str,
     dialect: Dialect,
     scope: &QueryScope,
 ) -> Result<(), ApiError> {
-    let scan = scan_keywords(sql)?;
+    validate_select_template_with_sql(sql, sql, dialect, scope)
+}
+
+fn validate_select_template_with_sql(
+    scan_sql: &str,
+    ast_sql: &str,
+    dialect: Dialect,
+    scope: &QueryScope,
+) -> Result<(), ApiError> {
+    let scan = scan_keywords(scan_sql)?;
     match scan.first_keyword.as_deref() {
         Some("SELECT") | Some("WITH") => {}
         Some(other) => {
@@ -1720,9 +1867,9 @@ fn validate_select_template(
     }
     use sqlparser::parser::Parser;
     let parsed = match dialect {
-        Dialect::Sqlite => Parser::parse_sql(&sqlparser::dialect::SQLiteDialect {}, sql),
-        Dialect::Postgres => Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, sql),
-        Dialect::MySql => Parser::parse_sql(&sqlparser::dialect::MySqlDialect {}, sql),
+        Dialect::Sqlite => Parser::parse_sql(&sqlparser::dialect::SQLiteDialect {}, ast_sql),
+        Dialect::Postgres => Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, ast_sql),
+        Dialect::MySql => Parser::parse_sql(&sqlparser::dialect::MySqlDialect {}, ast_sql),
     }
     .map_err(|error| ApiError::InvalidTemplate(format!("SQL parse failed: {error}")))?;
     if parsed.len() != 1 {
@@ -1755,19 +1902,47 @@ fn collect_query(
     select_count: &mut usize,
     scope: &QueryScope,
 ) -> Result<(), ApiError> {
+    if !query.locks.is_empty() {
+        return Err(ApiError::ForbiddenStatement(
+            "row locking clauses (FOR UPDATE/FOR SHARE) are not allowed in a read-only query"
+                .into(),
+        ));
+    }
     let previous_ctes = inherited_ctes.len();
     if let Some(with) = &query.with {
         for cte in &with.cte_tables {
             let name = cte.alias.name.value.to_ascii_lowercase();
-            inherited_ctes.push(name);
-        }
-        for cte in &with.cte_tables {
-            collect_query(&cte.query, inherited_ctes, tables, select_count, scope)?;
+            if with.recursive {
+                // In WITH RECURSIVE a CTE may reference itself while its body
+                // is validated. Protected core_* names are not allowed to
+                // shadow/self-reference a hidden core table; they are
+                // resolved against the scope (and rejected) instead.
+                let allow_self = !is_protected_core_relation(&name);
+                if allow_self {
+                    inherited_ctes.push(name.clone());
+                }
+                collect_query(&cte.query, inherited_ctes, tables, select_count, scope)?;
+                if !allow_self {
+                    inherited_ctes.push(name);
+                }
+            } else {
+                // Non-recursive CTE: its body sees only previously validated
+                // CTEs. A self-reference or forward reference therefore
+                // resolves as a real base table and is checked by scope; only
+                // after validation does the name become visible to later CTEs
+                // and the main query.
+                collect_query(&cte.query, inherited_ctes, tables, select_count, scope)?;
+                inherited_ctes.push(name);
+            }
         }
     }
     collect_set_expr(&query.body, inherited_ctes, tables, select_count, scope)?;
     inherited_ctes.truncate(previous_ctes);
     Ok(())
+}
+
+fn is_protected_core_relation(name: &str) -> bool {
+    name.to_ascii_lowercase().starts_with("core_")
 }
 
 fn collect_set_expr(
@@ -1785,10 +1960,30 @@ fn collect_set_expr(
                     "SELECT INTO is not allowed".into(),
                 ));
             }
+            let mut uses_core_relation = false;
             for table in &select.from {
-                collect_table_factor(&table.relation, ctes, tables, select_count, scope)?;
+                uses_core_relation |=
+                    collect_table_factor(&table.relation, ctes, tables, select_count, scope)?;
                 for join in &table.joins {
-                    collect_table_factor(&join.relation, ctes, tables, select_count, scope)?;
+                    uses_core_relation |=
+                        collect_table_factor(&join.relation, ctes, tables, select_count, scope)?;
+                }
+            }
+            if uses_core_relation {
+                if scope.project_id().is_none() {
+                    return Err(ApiError::ScopeViolation(
+                        "queries over core relations require project_id in TaskContext/query scope"
+                            .into(),
+                    ));
+                }
+                let has_filter = select
+                    .selection
+                    .as_ref()
+                    .is_some_and(expr_has_project_filter);
+                if !has_filter {
+                    return Err(ApiError::ScopeViolation(
+                        "query over core relations requires WHERE project_id = :project_id".into(),
+                    ));
                 }
             }
             Ok(())
@@ -1807,13 +2002,54 @@ fn collect_set_expr(
     }
 }
 
+fn is_project_id_column(expr: &sqlparser::ast::Expr) -> bool {
+    use sqlparser::ast::Expr;
+    match expr {
+        Expr::Identifier(ident) => ident.value.eq_ignore_ascii_case("project_id"),
+        Expr::CompoundIdentifier(parts) => parts
+            .last()
+            .is_some_and(|ident| ident.value.eq_ignore_ascii_case("project_id")),
+        _ => false,
+    }
+}
+
+fn is_project_placeholder(expr: &sqlparser::ast::Expr) -> bool {
+    use sqlparser::ast::{Expr, Value};
+    match expr {
+        Expr::Nested(inner) => is_project_placeholder(inner),
+        Expr::Value(Value::Placeholder(name)) => name == ":project_id",
+        _ => false,
+    }
+}
+
+fn expr_has_project_filter(expr: &sqlparser::ast::Expr) -> bool {
+    use sqlparser::ast::{BinaryOperator, Expr};
+    match expr {
+        Expr::Nested(inner) => expr_has_project_filter(inner),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => expr_has_project_filter(left) || expr_has_project_filter(right),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Eq,
+            right,
+        } => {
+            (is_project_id_column(left) && is_project_placeholder(right))
+                || (is_project_placeholder(left) && is_project_id_column(right))
+        }
+        _ => false,
+    }
+}
+
 fn collect_table_factor(
     factor: &sqlparser::ast::TableFactor,
     ctes: &mut Vec<String>,
     tables: &mut Vec<String>,
     select_count: &mut usize,
     scope: &QueryScope,
-) -> Result<(), ApiError> {
+) -> Result<bool, ApiError> {
     match factor {
         sqlparser::ast::TableFactor::Table { name, args, .. } => {
             if args.is_some() {
@@ -1829,21 +2065,22 @@ fn collect_table_factor(
             let relation = name.0[0].value.clone();
             let lower = relation.to_ascii_lowercase();
             if ctes.iter().any(|cte| cte == &lower) {
-                return Ok(());
+                return Ok(false);
             }
             tables.push(lower.clone());
             if !scope.allows(&lower) {
                 return Err(ApiError::TableNotAllowed { relation: lower });
             }
-            Ok(())
+            Ok(CORE_READ_ONLY_RELATIONS.contains(&lower.as_str()))
         }
         sqlparser::ast::TableFactor::Derived { subquery, .. } => {
-            collect_query(subquery, ctes, tables, select_count, scope)
+            collect_query(subquery, ctes, tables, select_count, scope)?;
+            Ok(false)
         }
         sqlparser::ast::TableFactor::NestedJoin {
             table_with_joins, ..
         } => {
-            collect_table_factor(
+            let mut uses_core = collect_table_factor(
                 &table_with_joins.relation,
                 ctes,
                 tables,
@@ -1851,9 +2088,10 @@ fn collect_table_factor(
                 scope,
             )?;
             for join in &table_with_joins.joins {
-                collect_table_factor(&join.relation, ctes, tables, select_count, scope)?;
+                uses_core |=
+                    collect_table_factor(&join.relation, ctes, tables, select_count, scope)?;
             }
-            Ok(())
+            Ok(uses_core)
         }
         other => Err(ApiError::ForbiddenStatement(format!(
             "unsupported table expression: {other}"
@@ -2051,14 +2289,32 @@ impl PluginApi {
         Ok(compiled)
     }
 
-    /// Read-only template query. Context identifiers (`project_id`,
-    /// `chat_id`, `source_id`, ...) are injected as trusted params and may not
-    /// be overridden by caller params when present in context.
+    /// Read-only template query. Table access is limited to the explicit
+    /// manifest whitelist of this plugin plus the allowlisted core relations;
+    /// core relation reads additionally require `project_id` from the trusted
+    /// task context and a `WHERE project_id = :project_id` predicate. Context
+    /// identifiers (`project_id`, `chat_id`, `source_id`, ...) are injected as
+    /// trusted params and may not be overridden by caller params when present
+    /// in context.
     pub async fn query(&self, template: &str, params: &Value) -> Result<Vec<Row>, ApiError> {
         let merged = self.merge_context_params(params)?;
-        let scope = QueryScope::for_plugin(&self.plugin);
-        let prepared = TemplateQuery::prepare(template, &merged, self.pool.dialect(), &scope)?;
+        let prepared =
+            TemplateQuery::prepare(template, &merged, self.pool.dialect(), &self.query_scope())?;
         prepared.execute(&self.pool).await
+    }
+
+    fn query_scope(&self) -> QueryScope {
+        let mut scope = QueryScope::for_plugin(&self.plugin);
+        if let Some(descriptor) = &self.descriptor {
+            scope = scope.with_tables(descriptor.manifest.tables.iter().cloned());
+        }
+        for schema in self.schemas.values() {
+            scope = scope.with_table(schema.table());
+        }
+        if let Some(project_id) = self.context.project_id() {
+            scope = scope.with_project_id(project_id);
+        }
+        scope
     }
 
     fn merge_context_params(&self, params: &Value) -> Result<Value, ApiError> {
@@ -2374,7 +2630,15 @@ fn insert_outcome(mode: OnConflict, affected: u64) -> InsertOutcome {
 
 fn unique_outcome(plan: &InsertPlan, error: sqlx::Error) -> Result<InsertOutcome, ApiError> {
     match plan.on_conflict {
-        OnConflict::Ignore => Ok(InsertOutcome::Ignored),
+        // SQLite/PostgreSQL use `ON CONFLICT (conflict_key) DO NOTHING`, so a
+        // conflict on the declared key succeeds in SQL; any unique error that
+        // still surfaces is a different constraint and must not be swallowed.
+        // MySQL ignore uses a plain INSERT and maps any duplicate 1062 to
+        // Ignored because the backend has no portable targeted DO NOTHING.
+        OnConflict::Ignore => match plan.dialect {
+            Dialect::MySql => Ok(InsertOutcome::Ignored),
+            Dialect::Sqlite | Dialect::Postgres => Err(ApiError::Db(error)),
+        },
         OnConflict::Error => Err(ApiError::Conflict {
             table: plan.table.clone(),
             message: error.to_string(),
@@ -2469,6 +2733,10 @@ fn decode_postgres_row(row: &PgRow) -> Row {
             value.map_or(Value::Null, Value::Bool)
         } else if let Ok(value) = row.try_get::<Option<String>, _>(index) {
             value.map_or(Value::Null, Value::String)
+        } else if let Ok(value) = row.try_get::<Option<Vec<u8>>, _>(index) {
+            value.map_or(Value::Null, |bytes| Value::String(hex::encode(bytes)))
+        } else if let Ok(value) = row.try_get::<Option<sqlx::types::Json<Value>>, _>(index) {
+            value.map_or(Value::Null, |json| json.0)
         } else {
             Value::Null
         };
@@ -2492,6 +2760,10 @@ fn decode_mysql_row(row: &MySqlRow) -> Row {
             value.map_or(Value::Null, Value::Bool)
         } else if let Ok(value) = row.try_get::<Option<String>, _>(index) {
             value.map_or(Value::Null, Value::String)
+        } else if let Ok(value) = row.try_get::<Option<Vec<u8>>, _>(index) {
+            value.map_or(Value::Null, |bytes| Value::String(hex::encode(bytes)))
+        } else if let Ok(value) = row.try_get::<Option<sqlx::types::Json<Value>>, _>(index) {
+            value.map_or(Value::Null, |json| json.0)
         } else {
             Value::Null
         };
@@ -2507,6 +2779,12 @@ mod tests {
     fn compile(yaml: &str) -> Result<CompiledSchema, ApiError> {
         let raw: RawSchema = serde_yaml::from_str(yaml).expect("raw schema yaml");
         compile_schema("notes", &["notes_items".to_string()], "test", raw)
+    }
+
+    fn notes_scope() -> QueryScope {
+        QueryScope::for_plugin("notes")
+            .with_table("notes_items")
+            .with_project_id("p")
     }
 
     #[test]
@@ -2945,6 +3223,18 @@ mapping:
         )
         .is_err());
         assert!(compile(
+            "table: notes_items\nvalidation: {type: object}\nmapping:\n  a: {path: \"$.a\", type: text, transform: {name: trunc, length: 5, bogus: 1}}\n"
+        )
+        .is_err());
+        assert!(compile(
+            "table: notes_items\nvalidation: {type: object}\nmapping:\n  a: {path: \"$.a\", type: text, transform: {name: to_lowercase, foo: bar}}\n"
+        )
+        .is_err());
+        assert!(compile(
+            "table: notes_items\nvalidation: {type: object}\nmapping:\n  a: {path: \"$.a\", type: text, transform: {name: default, default: x, bogus: 1}}\n"
+        )
+        .is_err());
+        assert!(compile(
             "table: notes_items\nvalidation: {type: object}\nmapping:\n  a: {path: \"$.a\", type: text, transform: {name: json_encode, value: 1, x: 2}}\n"
         )
         .is_err());
@@ -3053,7 +3343,7 @@ mapping:
         );
         assert_eq!(
             build_insert_sql(&upsert_only_key, Dialect::MySql).unwrap(),
-            "INSERT INTO `notes_items` (`a`) VALUES (?)"
+            "INSERT INTO `notes_items` (`a`) VALUES (?) AS new ON DUPLICATE KEY UPDATE `a` = `new`.`a`"
         );
 
         let upsert_no_key_all_cols = compile(
@@ -3080,16 +3370,29 @@ mapping:
             sql: String::new(),
             binds: vec![],
             on_conflict: OnConflict::Ignore,
+            dialect: Dialect::MySql,
         };
         assert_eq!(
             unique_outcome(&plan, sqlx::Error::RowNotFound).unwrap(),
             InsertOutcome::Ignored
         );
+        let plan_sqlite_ignore = InsertPlan {
+            table: "t".into(),
+            sql: String::new(),
+            binds: vec![],
+            on_conflict: OnConflict::Ignore,
+            dialect: Dialect::Sqlite,
+        };
+        assert!(matches!(
+            unique_outcome(&plan_sqlite_ignore, sqlx::Error::RowNotFound),
+            Err(ApiError::Db(_))
+        ));
         let plan_error = InsertPlan {
             table: "t".into(),
             sql: String::new(),
             binds: vec![],
             on_conflict: OnConflict::Error,
+            dialect: Dialect::Sqlite,
         };
         assert!(matches!(
             unique_outcome(&plan_error, sqlx::Error::RowNotFound),
@@ -3100,6 +3403,7 @@ mapping:
             sql: String::new(),
             binds: vec![],
             on_conflict: OnConflict::Upsert,
+            dialect: Dialect::Sqlite,
         };
         assert!(matches!(
             unique_outcome(&plan_upsert, sqlx::Error::RowNotFound),
@@ -3164,10 +3468,10 @@ mapping:
         assert_eq!(scan.keyword_count, 1);
         assert_eq!(scan.tokens, vec!["SELECT", "FROM", "T"]);
 
-        let scope = QueryScope::for_plugin("notes");
+        let scope = notes_scope();
         assert!(
             validate_select_template(
-                "SELECT * FROM notes_items, messages WHERE 1 = 1",
+                "SELECT * FROM notes_items, messages WHERE messages.project_id = :project_id",
                 Dialect::Sqlite,
                 &scope
             )
@@ -3175,7 +3479,7 @@ mapping:
         );
         assert!(
             validate_select_template(
-                "SELECT * FROM notes_items JOIN messages ON 1 = 1",
+                "SELECT * FROM notes_items JOIN messages ON 1 = 1 WHERE messages.project_id = :project_id",
                 Dialect::Sqlite,
                 &scope
             )
@@ -3183,12 +3487,34 @@ mapping:
         );
         assert!(
             validate_select_template(
-                "SELECT * FROM notes_items UNION SELECT * FROM messages",
+                "SELECT * FROM notes_items UNION SELECT * FROM messages WHERE project_id = :project_id",
                 Dialect::Sqlite,
                 &scope
             )
             .is_ok()
         );
+        // Core relations require project_id scope and explicit WHERE filter.
+        assert!(matches!(
+            validate_select_template("SELECT * FROM messages", Dialect::Sqlite, &scope),
+            Err(ApiError::ScopeViolation(_))
+        ));
+        assert!(matches!(
+            validate_select_template(
+                "SELECT * FROM messages WHERE project_id = :other",
+                Dialect::Sqlite,
+                &scope
+            ),
+            Err(ApiError::ScopeViolation(_))
+        ));
+        let no_project_scope = QueryScope::for_plugin("notes").with_table("notes_items");
+        assert!(matches!(
+            validate_select_template(
+                "SELECT * FROM messages WHERE project_id = :project_id",
+                Dialect::Sqlite,
+                &no_project_scope
+            ),
+            Err(ApiError::ScopeViolation(_))
+        ));
         assert!(
             validate_select_template("SELECT * FROM \"notes_items\"", Dialect::Sqlite, &scope)
                 .is_ok()
@@ -3223,7 +3549,15 @@ mapping:
                 Dialect::Sqlite,
                 &scope
             )
-            .is_ok()
+            .is_err()
+        );
+        assert!(
+            validate_select_template(
+                "SELECT * FROM notes_items FOR UPDATE",
+                Dialect::Sqlite,
+                &scope
+            )
+            .is_err()
         );
         assert!(
             validate_select_template(
@@ -3245,7 +3579,74 @@ mapping:
             validate_select_template("SELECT * FROM main.notes_items", Dialect::Sqlite, &scope)
                 .is_err()
         );
-        let extended = QueryScope::for_plugin("notes").with_table("extra_table");
+        // CTE scoping: self/forward references are not implicitly trusted,
+        // while valid CTEs, recursive CTEs and derived/JOIN/UNION still work.
+        assert!(
+            validate_select_template(
+                "WITH x AS (SELECT * FROM notes_items) SELECT * FROM x",
+                Dialect::Sqlite,
+                &scope
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            validate_select_template(
+                "WITH core_appservices AS (SELECT * FROM core_appservices) SELECT * FROM core_appservices",
+                Dialect::Sqlite,
+                &scope
+            ),
+            Err(ApiError::TableNotAllowed { .. })
+        ));
+        assert!(matches!(
+            validate_select_template(
+                "WITH a AS (SELECT * FROM b), b AS (SELECT * FROM core_appservices) SELECT * FROM a",
+                Dialect::Sqlite,
+                &scope
+            ),
+            Err(ApiError::TableNotAllowed { .. })
+        ));
+        assert!(matches!(
+            validate_select_template(
+                "WITH a AS (SELECT * FROM other_items), b AS (SELECT 1) SELECT * FROM a",
+                Dialect::Sqlite,
+                &scope
+            ),
+            Err(ApiError::TableNotAllowed { .. })
+        ));
+        assert!(matches!(
+            validate_select_template(
+                "WITH RECURSIVE core_appservices AS (SELECT 1 AS x UNION ALL SELECT x FROM core_appservices) SELECT * FROM core_appservices",
+                Dialect::Sqlite,
+                &scope
+            ),
+            Err(ApiError::TableNotAllowed { .. })
+        ));
+        assert!(
+            validate_select_template(
+                "WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM nums WHERE n < 3) SELECT n FROM nums",
+                Dialect::Sqlite,
+                &scope
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_select_template(
+                "WITH x AS (SELECT summary FROM notes_items) SELECT x.summary FROM x JOIN messages m ON 1 = 1 WHERE m.project_id = :project_id",
+                Dialect::Sqlite,
+                &scope
+            )
+            .is_ok()
+        );
+        // Explicit table whitelist, not merely the plugin prefix.
+        assert!(matches!(
+            validate_select_template("SELECT * FROM notes_evil_items", Dialect::Sqlite, &scope),
+            Err(ApiError::TableNotAllowed { .. })
+        ));
+        assert!(matches!(
+            validate_select_template("SELECT * FROM other_items", Dialect::Sqlite, &scope),
+            Err(ApiError::TableNotAllowed { .. })
+        ));
+        let extended = notes_scope().with_table("extra_table");
         assert!(
             validate_select_template("SELECT * FROM EXTRA_TABLE", Dialect::Sqlite, &extended)
                 .is_ok()
@@ -3265,7 +3666,7 @@ mapping:
         );
         assert!(
             validate_select_template(
-                "SELECT * FROM notes_items CROSS JOIN messages",
+                "SELECT * FROM notes_items CROSS JOIN messages WHERE messages.project_id = :project_id",
                 Dialect::Postgres,
                 &scope
             )
@@ -3439,10 +3840,10 @@ mapping:
         assert_eq!(scan.keyword_count, 1);
         assert!(scan_keywords("SELECT 'unterminated").is_err());
         assert!(scan_keywords("SELECT \"unterminated").is_err());
-        let scope = QueryScope::for_plugin("notes");
+        let scope = notes_scope();
         assert!(
             validate_select_template(
-                "SELECT * FROM notes_items UNION (SELECT * FROM messages)",
+                "SELECT * FROM notes_items UNION (SELECT * FROM messages WHERE project_id = :project_id)",
                 Dialect::Sqlite,
                 &scope
             )
@@ -3454,7 +3855,7 @@ mapping:
         );
         assert!(
             validate_select_template(
-                "SELECT * FROM (notes_items JOIN messages ON 1 = 1)",
+                "SELECT * FROM (notes_items JOIN messages ON 1 = 1) WHERE messages.project_id = :project_id",
                 Dialect::Sqlite,
                 &scope
             )

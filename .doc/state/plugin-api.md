@@ -1,6 +1,6 @@
 # Plugin API и declarative mapper (задача 10, M2)
 
-**Обновлено:** 2026-12-16, ветка `feat/10-plugin-api-mapper`.
+**Обновлено:** 2026-12-17, ветка `fix/review-10` (правки ревью задачи 10).
 Фактическое состояние; контракт задачи — `.doc/plan/se-memory/tasks/10-plugin-api-mapper.md`.
 
 ## Модуль и публичный API
@@ -20,9 +20,14 @@ Row}`.
     своя транзакция; `insert_mapped_in_tx(&mut HookTx, schema, table, json)` —
     запись в отрытой TX ingest/задачи (ошибка → rollback вызывающим/HookEngine).
   - `query(template, params) -> Result<Vec<Row>, ApiError>` — read-only через
-    `TemplateQuery`, контекстные identifier-параметры (`project_id`, `chat_id`,
-    `source_id`, `event_id`) инжектируются из `TaskContext`; противоречащее
-    значение в params → `ApiError::ScopeViolation`.
+    `TemplateQuery`; scope строится из явного whitelist таблиц плагина
+    (`descriptor.manifest.tables` + таблицы загруженных схем) и
+    `CORE_READ_ONLY_RELATIONS`, без разрешения по одному префиксу `<plugin>_`.
+    Контекстные identifier-параметры (`project_id`, `chat_id`, `source_id`,
+    `event_id`) инжектируются из `TaskContext`; противоречащее значение в
+    params → `ApiError::ScopeViolation`. Запросы к core-отношениям требуют
+    `project_id` в `TaskContext`/scope и условия `WHERE ... project_id =
+    :project_id` в каждом SELECT (см. ниже).
   - `ai_enqueue(preprocessor, input, EnqueueOpts) -> Result<TaskId, ApiError>` —
     только точка постановки; до задачи 13 возвращает `ApiError::NotImplemented`
     и ничего не пишет в `core_ai_tasks` (синхронного HTTP в API нет).
@@ -66,14 +71,22 @@ mapping:
 - JSON path — собственный безопасный subset (`$.a.b[0]['key']`), без добавления
   зависимости `jsonpath-rust`; wildcard отклоняется.
 - Типы: `text|string`, `integer|int`, `bigint|int64`, `json`, `boolean|bool`,
-  `real|float|double`; неизвестный тип — ошибка загрузки.
+  `real|float|double`; неизвестный тип — ошибка загрузки. Тип `json` сериализует
+  значение в JSON-строку и передаёт её bind-параметром (для переносимых схем
+  используйте TEXT/VARCHAR колонки; автоматического cast в native JSONB/JSON
+  нет).
 - Трансформации (whitelist): `json_encode`, `parse_iso8601` (ISO-8601 →
   Unix seconds integer), `to_lowercase`, `to_uppercase`, `sha256` (hex),
   `trim`, `default`, `trunc`. Аргументы: строка `trunc:10` / `default:foo`,
-  map `{name: trunc, length: 10}` / `{default: x}` / `{trunc: 10}`, либо поля
-  mapping `args`/`default`/`value`/`length`/`max_len`/`max_length`/`truncate`.
-  Неизвестный transform, лишний аргумент или отсутствие обязательного
-  аргумента → ошибка загрузки.
+  map `{name: trunc, length: 10}` / `{name: default, value: x}` /
+  `{default: x}` / `{trunc: 10}`, либо поля mapping
+  `args`/`default`/`value`/`length`/`max_len`/`max_length`/`truncate`.
+  Ключи map `transform` проверяются строго по whitelist конкретной
+  трансформации: у no-arg transforms допустим только `name`, у `trunc` —
+  `name` + один из `length`/`max_len`/`max_length`/`truncate`/`trunc`/`value`/
+  `arg`, у `default` — `name` + один из `value`/`default`/`arg`; лишний ключ,
+  второй аргумент, неизвестный transform или отсутствие обязательного
+  аргумента → ошибка загрузки (`InvalidSchema`).
 - Системные ключи: `now_iso`, `now_unix`, `now_unix_ms`, `ulid`, `plugin`.
 - Конвейер `insert_mapped`: strip ```json fences (если вход — строка) → parse
   (`InvalidJson`) → JSON Schema validation (`SchemaValidation`) → source
@@ -83,12 +96,19 @@ mapping:
   `event_id` в JSON модели игнорируется (даже если validation его пропускает).
 - SQL: `sqlx::QueryBuilder` собирает `INSERT` и conflict clause по диалекту,
   значения только bind-параметры, идентификаторы — только из проверенной схемы
-  и цитируются. SQLite/PostgreSQL: `ON CONFLICT ... DO NOTHING` /
+  и цитируются. SQLite/PostgreSQL: `ON CONFLICT (conflict_key) DO NOTHING` /
   `DO UPDATE SET ... = excluded...`; MySQL: plain INSERT для ignore с маппингом
-  duplicate key `1062` в `Ignored`, upsert через `AS new ON DUPLICATE KEY
-  UPDATE` (без `INSERT IGNORE`). `InsertOutcome`: `Inserted`, `Upserted`,
-  `Ignored`; в error-режиме дубликат → `ApiError::Conflict`, прочие ошибки БД →
-  `ApiError::Db`; в своей TX ошибка откатывает транзакцию.
+  duplicate key `1062` в `Ignored` (без `INSERT IGNORE`; любой 1062 считается
+  конфликтом, не только по `conflict_key` — ограничение задокументировано),
+  upsert через `AS new ON DUPLICATE KEY UPDATE`; upsert без не-key колонок на
+  MySQL генерирует no-op `` ON DUPLICATE KEY UPDATE `key` = `new`.`key` `` и
+  возвращает `Upserted`, как `ON CONFLICT ... DO NOTHING` + `Upserted` на
+  SQLite/PostgreSQL. `ON CONFLICT` на SQLite/PG нацелен на `conflict_key`:
+  конфликт по другому UNIQUE-ограничению в режиме `ignore` не глотается, а даёт
+  `ApiError::Db` (в режиме `upsert` — тоже `Db`; в `error` — `Conflict`).
+  `InsertOutcome`: `Inserted`, `Upserted`, `Ignored`; в error-режиме дубликат →
+  `ApiError::Conflict`, прочие ошибки БД → `ApiError::Db`; в своей TX ошибка
+  откатывает транзакцию.
 - `ApiError` типизирует `InvalidJson`, `SchemaValidation`, `TypeMismatch`,
   `MissingRequired`, `ContextMissing`, `Transform`, `UnknownSchema`,
   `UnknownTable`, `InvalidSchema`, `Conflict`, `Db`, `InvalidTemplate`,
@@ -97,12 +117,16 @@ mapping:
 
 ## Шаблонный движок чтения (аудит A6)
 
-- `QueryScope::for_plugin(plugin)` разрешает собственные таблицы `<plugin>_*`
-  и core-представления из `CORE_READ_ONLY_RELATIONS` (projects, files, sources,
+- `QueryScope::for_plugin(plugin)` создаёт пустой whitelist таблиц плагина +
+  core-представления из `CORE_READ_ONLY_RELATIONS` (projects, files, sources,
   chats, participants, chat_participants, project_chats, project_sources,
-  project_participants, events, messages, attachments, reactions, mentions);
-  `core_*` служебные таблицы (appservice-хэши, AI payloads и т.п.) запрещены.
-  `.with_table(name)` добавляет явное разрешение (для интеграций).
+  project_participants, events, messages, attachments, reactions, mentions).
+  `with_table(name)` / `with_tables(iter)` добавляют разрешённые таблицы
+  плагина (обычно `manifest.tables`); префикс `<plugin>_` сам по себе доступа
+  не даёт (`notes_evil_items`/`ai_summarizer_items` при чужом/соседнем
+  whitelist отклоняются). `with_project_id(project_id)` задаёт доверенный
+  project из контекста; `project_id()` — геттер. `.with_table(name)` для
+  интеграций остаётся явным разрешением.
 - `TemplateQuery::prepare(template, params, dialect, scope)`:
   - именованные `:name` плейсхолдеры; значения bind-параметрами, в SQL не
     интерполируются; `?`/`$N` в шаблоне запрещены; `::` cast сохраняется;
@@ -110,25 +134,47 @@ mapping:
     поддерживаются; комментарии поддерживаются (но `;` в них запрещён).
   - ровно один statement; `;` вне строковых литералов отклоняется до
     выполнения (внутри `'...'` допустим); первый ключевой токен — `SELECT` или
-    `WITH`; запрещены DML/DDL/`INTO`/`FOR UPDATE` и т.п. Дополнительно AST
+    `WITH`; запрещены DML/DDL/`INTO`/`FOR UPDATE`/`FOR SHARE` и т.п. AST
     sqlparser (SQLite/PostgreSQL/MySQL dialect) требует `Statement::Query`,
-    отклоняет SELECT INTO/locks-модификации, table-valued functions,
-    qualified names, неподдерживаемые TableFactor/SetExpr; таблицы проверяются
-    по scope; CTE имена разрешены; подзапросы в выражениях (WHERE/SELECT)
-    отклоняются (счётчик SELECT против посещённых AST Select).
+    отклоняет SELECT INTO, любые блокировки (`query.locks`, включая `FOR
+    UPDATE`/`FOR SHARE`), table-valued functions, qualified names,
+    неподдерживаемые TableFactor/SetExpr; таблицы проверяются по scope.
+  - CTE: имя нерекурсивного CTE становится видимым только ПОСЛЕ проверки его
+    тела (self-reference и forward-reference разрешаются как base-таблица и
+    проверяются по scope — `WITH core_appservices AS (SELECT * FROM
+    core_appservices) ...` и forward на чужую/`core_*` таблицу отклоняются).
+    В `WITH RECURSIVE` self-reference разрешён только для собственного CTE,
+    кроме защищённых имён `core_*` (они проверяются по scope и отклоняются).
+    Валидные CTE/derived subqueries/JOIN/UNION работают; подзапросы в
+    выражениях (WHERE/SELECT) отклоняются (счётчик SELECT против посещённых
+    AST Select).
+  - project-скоуп core-отношений: любой SELECT, читающий core-отношение из
+    `CORE_READ_ONLY_RELATIONS`, требует `scope.project_id()` (из
+    `TaskContext`; параметр модели его не подменяет — при конфликте
+    `ScopeViolation`) и условия `WHERE project_id = :project_id` (или
+    `alias.project_id = :project_id`; допускаются вложенность и `AND`-цепочка,
+    `OR` не принимается). Для таблиц без собственного `project_id` (chats,
+    sources и т.п.) фильтр пишется через JOIN с `project_*` и предикат по
+    `project_id` в том же SELECT. Без project в контексте/scope или без
+    условия — `ApiError::ScopeViolation`. Свои таблицы плагина этим фильтром не
+    ограничиваются.
   - трансляция: SQLite/MySQL `?`, PostgreSQL `$1..$N`; `TemplateQuery::sql()`,
     `bindings()`, `relations()` доступны для задачи 16.
   - `execute(&DbPool)` выполняет на SQLite/PostgreSQL/MySQL (диалект должен
-    совпадать); Row декодируется в JSON (int/real/bool/text/blob-hex/null).
-- `PluginApi::query` использует этот же движок; повторно используемая точка для
-  plugin MCP-tools (задача 16) — `QueryScope` + `TemplateQuery`.
+    совпадать); Row декодируется в JSON: SQLite — int/real/text/blob-hex/null;
+    PostgreSQL/MySQL — int/real/bool/text/blob (BYTEA/BLOB → hex)/native JSON
+    (JSON/JSONB/JSON → JSON value)/null.
+- `PluginApi::query` использует этот же движок и строит `QueryScope` из
+  дескриптора (manifest tables + schema tables) и `TaskContext.project_id()`;
+  повторно используемая точка для plugin MCP-tools (задача 16) — `QueryScope`
+  + `TemplateQuery`.
 
 ## Интеграция
 
 - `plugins.rs`: добавлен `PluginError::InvalidSchema`; `validate_plugin_schemas`
   вызывается в `validate_plugin_files` (load_manifest, install, upgrade, enable,
   load_enabled). `PluginLoader::plugin_api(&descriptor)` возвращает PluginApi с
-  общим pool/HookEngine.
+  общим pool/HookEngine; query scope получает whitelist таблиц из дескриптора.
 - `hooks.rs`: PluginApi `emit` вызывает `HookEngine::emit_plugin_event`
   (post_commit, namespace `plugin.<name>.*`); изменений в API HookEngine не
   требовалось.
@@ -138,24 +184,38 @@ mapping:
 
 ## Тесты и покрытие
 
-`core/src/plugin_api.rs` unit-тесты (11 тестов: fences/jsonpath/transforms/
-coercion/schema compile/SQL-генерация всех диалектов/placeholder translation/
-keyword scan) + `core/tests/plugin_mapper.rs` (11 интеграционных SQLite-тестов:
-mapper, подмена id моделью, validation/type/transform errors, все on_conflict
-режимы, conflict_key, tx rollback, template query SELECT/WITH/инъекции/запреты/
-диалектные плейсхолдеры, PluginApi scope/config/log/emit/ai_enqueue/kv-graph,
-отказ установки невалидных schemas до DDL, DB-ошибка и rollback, install →
-plugin_api end-to-end).
+`core/src/plugin_api.rs` inline unit-тесты (11 тестов: fences/jsonpath/
+transforms/coercion/schema compile/SQL-генерация всех диалектов/placeholder
+translation/keyword scan; расширены проверками строгих опций transform, CTE
+scoping/self/forward, запрета locks (`FOR SHARE`/`FOR UPDATE`), project-фильтра
+и whitelist таблиц). `core/tests/plugin_mapper.rs` — 15 тестов: 13
+безусловных SQLite-тестов (mapper, подмена id моделью, validation/type/transform
+errors, все on_conflict режимы, conflict_key, `ignore` по чужому UNIQUE → `Db`,
+tx rollback, template query SELECT/WITH/инъекции/запреты/диалектные
+плейсхолдеры/CTE-обходы/project-фильтр, PluginApi scope/config/log/emit/
+ai_enqueue/kv-graph, `PluginLoader::plugin_api` whitelist и соседний префикс
+`ai_summarizer_*`, отказ установки невалидных schemas до DDL, DB-ошибка и
+rollback, install → plugin_api end-to-end) + 2 env-gated smoke-теста
+`postgres_mapper_smoke_env_gated`/`mysql_mapper_smoke_env_gated`
+(`SEMEMORY_TEST_PG_URL`/`SEMEMORY_TEST_MYSQL_URL`; без env пропускаются):
+установка плагина и миграций, insert/upsert/ignore/error, upsert только по
+conflict_key (no-op на MySQL), `TemplateQuery::execute` на живой СУБД,
+`insert_mapped_in_tx` rollback, `ignore` по другому UNIQUE (PG → `Db`, MySQL →
+широкий `Ignored`), декодирование blob/JSON/int/real/text, json-transform bind.
 
-LLVM coverage `core/src/plugin_api.rs` (unit + `plugin_mapper`): **89.19% строк
-(2245/2517), 88.85% регионов, 86.00% функций** (llvm-tools, stable rustc
-1.100.1). Непокрыты: PostgreSQL/MySQL ветки `bind_*`/`execute_*`/`fetch_*`/
-`decode_*`/`insert_mapped` (env-gated живые СУБД-стенды; сгенерированный SQL
-для PG/MySQL проверен тестами), OS-ошибки чтения schemas-директории/файла и
-недостижимые defensive-ветви сериализации `serde_json::Value`/`is_unique_
-violation` fallback по message, а также строки внутри tracing macro expansions
-(проверка вывода `plugin=` есть). Вне этих исключений чистая логика mapper/
-template/schema покрыта близко к 100%.
+LLVM coverage `core/src/plugin_api.rs` после правок ревью (локальный прогон
+`cargo test --workspace --all-targets` с `-C instrument-coverage`, `llvm-cov`
+по `core/src/plugin_api.rs`; `SEMEMORY_TEST_PG_URL`/`SEMEMORY_TEST_MYSQL_URL`
+локально не заданы, поэтому env-gated smoke пропущены): **87.75% строк
+(2478/2824), 87.49% регионов (2693/3078), 83.64% функций (179/214)**. Цифра
+включает inline `#[cfg(test)]`-модуль `plugin_api.rs` и SQLite-ветки
+`plugin_mapper`; прежние 89.19% относились к версии до ревью и также включали
+inline unit-тесты. Непокрыты локально: живые PostgreSQL/MySQL ветки
+`bind_*`/`execute_*`/`fetch_*`/`decode_*`/`insert_mapped` (покрываются только
+при наличии env URL), OS-ошибки чтения schemas-файлов, defensive-ветви
+`is_unique_violation` fallback по message, строки tracing macro expansions
+(проверка вывода `plugin=` есть), а также часть защитных веток новых проверок
+scope/locks.
 
 ## Не реализовано (не выдавать за сделанное)
 
@@ -166,6 +226,6 @@ template/schema покрыта близко к 100%.
 - Реестр/исполнение plugin MCP-tools — задача 16 (движок `TemplateQuery` готов
   к переиспользованию; YAML-формат MCP-шаблонов не изобретался).
 - Демо-плагин и AI-суммаризатор — задачи 11/14.
-- Живые PostgreSQL/MySQL интеграционные тесты PluginApi env-gated
-  (`SEMEMORY_TEST_PG_URL`/`SEMEMORY_TEST_MYSQL_URL`); MySQL duplicate `1062`
-  маппинг проверен только генерацией SQL/юнит-ветками, не живым сервером.
+- Живые PostgreSQL/MySQL тесты требуют env-gated переменных и в локальном
+  прогоне без них пропускаются; MySQL `ignore` не различает, по какому именно
+  UNIQUE произошёл 1062 (широкий `Ignored`), в отличие от SQLite/PG.

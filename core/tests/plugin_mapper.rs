@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use se_memory_core::config::{AppConfig, HooksConfig};
+use se_memory_core::config::{AppConfig, DbUrlConfig, HooksConfig};
 use se_memory_core::db::{self, DbPool, Dialect};
 use se_memory_core::hooks::{HookEngine, HookEvent, HookPhase, HookRegistration, InternalHandler};
 use se_memory_core::ingest::HookTx;
@@ -651,7 +651,7 @@ async fn template_query_select_with_named_params_and_injection_safety() {
         "SELECT summary FROM notes_items WHERE window_start = :window_start AND chat_id = :chat_id AND summary = :summary",
         &json!({"window_start": 100, "chat_id": "!room:example.org", "summary": "This is a summary"}),
         Dialect::Sqlite,
-        &QueryScope::for_plugin("notes"),
+        &QueryScope::for_plugin("notes").with_table("notes_items"),
     )
     .unwrap();
     assert_eq!(rows.sql().matches('?').count(), 3);
@@ -679,12 +679,29 @@ async fn template_query_select_with_named_params_and_injection_safety() {
     assert_eq!(derived.len(), 1);
     let core = api
         .query(
-            "SELECT COUNT(*) AS count FROM messages WHERE chat_id = :chat_id",
+            "SELECT COUNT(*) AS count FROM messages WHERE chat_id = :chat_id AND project_id = :project_id",
             &json!({}),
         )
         .await
         .unwrap();
     assert_eq!(core[0]["count"], 0);
+    // CTE names do not bypass the table scope (self/forward references).
+    assert!(matches!(
+        api.query(
+            "WITH core_appservices AS (SELECT * FROM core_appservices) SELECT * FROM core_appservices",
+            &json!({})
+        )
+        .await,
+        Err(ApiError::TableNotAllowed { .. })
+    ));
+    assert!(matches!(
+        api.query(
+            "WITH a AS (SELECT * FROM b), b AS (SELECT * FROM core_appservices) SELECT * FROM a",
+            &json!({})
+        )
+        .await,
+        Err(ApiError::TableNotAllowed { .. })
+    ));
 
     // Semicolon inside a string literal is allowed; it is data, not SQL.
     let literal = api
@@ -730,7 +747,7 @@ async fn template_query_select_with_named_params_and_injection_safety() {
             template,
             &json!({"chat_id": "c", "ws": 1, "limit": 5}),
             dialect,
-            &QueryScope::for_plugin("notes"),
+            &QueryScope::for_plugin("notes").with_table("notes_items"),
         )
         .unwrap();
         for placeholder in expected {
@@ -745,7 +762,7 @@ async fn template_query_select_with_named_params_and_injection_safety() {
         "SELECT * FROM notes_items WHERE chat_id = :c",
         &json!({"c": "x"}),
         Dialect::Postgres,
-        &QueryScope::for_plugin("notes"),
+        &QueryScope::for_plugin("notes").with_table("notes_items"),
     )
     .unwrap();
     assert_eq!(pg.sql(), "SELECT * FROM notes_items WHERE chat_id = $1");
@@ -759,14 +776,27 @@ async fn template_query_select_with_named_params_and_injection_safety() {
 
 #[test]
 fn template_query_rejects_unsafe_statements_scope_and_bad_placeholders() {
-    let scope = QueryScope::for_plugin("notes");
-    let params = json!({"x": 1, "s": "value", "n": null, "b": true});
+    let scope = QueryScope::for_plugin("notes")
+        .with_table("notes_items")
+        .with_project_id("project_alpha");
+    let params = json!({
+        "x": 1,
+        "s": "value",
+        "n": null,
+        "b": true,
+        "project_id": "project_alpha"
+    });
     let ok = |sql: &str| TemplateQuery::prepare(sql, &params, Dialect::Sqlite, &scope);
     assert!(ok("SELECT 1").is_ok());
     assert!(ok("WITH x AS (SELECT 1 AS a) SELECT a FROM x").is_ok());
     assert!(ok("SELECT ';' AS semi, ':x' AS colon").is_ok());
     assert!(ok("SELECT \"select\" FROM notes_items").is_ok());
-    assert!(ok("SELECT summary FROM messages WHERE chat_id = :x").is_ok());
+    assert!(
+        ok("SELECT summary FROM messages WHERE chat_id = :x AND project_id = :project_id").is_ok()
+    );
+    assert!(ok("SELECT summary FROM messages WHERE chat_id = :x").is_err());
+    assert!(ok("SELECT * FROM notes_evil_items").is_err());
+    assert!(ok("SELECT * FROM messages").is_err());
     assert!(ok("SELECT summary FROM notes_items /* comment ; ignored? no */").is_err());
 
     for sql in [
@@ -957,10 +987,48 @@ async fn plugin_api_scope_config_log_emit_enqueue_and_optional_stores() {
         Err(ApiError::TableNotAllowed { .. })
     ));
     assert!(
-        api.query("SELECT COUNT(*) AS n FROM sources", &json!({}))
-            .await
-            .is_ok()
+        api.query(
+            "SELECT COUNT(*) AS n FROM sources s JOIN project_sources ps ON ps.source_id = s.source_id WHERE ps.project_id = :project_id",
+            &json!({})
+        )
+        .await
+        .is_ok()
     );
+    // Explicit manifest whitelist: same-prefix stray tables are denied.
+    pool.execute("CREATE TABLE notes_evil_items (id TEXT)")
+        .await
+        .unwrap();
+    assert!(matches!(
+        api.query("SELECT * FROM notes_evil_items", &json!({}))
+            .await,
+        Err(ApiError::TableNotAllowed { .. })
+    ));
+    // Core relations require project filter from TaskContext, never all projects.
+    assert!(matches!(
+        api.query("SELECT COUNT(*) AS n FROM messages", &json!({}))
+            .await,
+        Err(ApiError::ScopeViolation(_))
+    ));
+    let no_project = PluginApi::from_descriptor(&descriptor, pool.clone(), None)
+        .unwrap()
+        .with_context(TaskContext::new().insert("chat_id", "!room:example.org"));
+    assert!(matches!(
+        no_project
+            .query(
+                "SELECT COUNT(*) AS n FROM messages WHERE project_id = :project_id",
+                &json!({"project_id": "project_alpha"})
+            )
+            .await,
+        Err(ApiError::ScopeViolation(_))
+    ));
+    let filtered = api
+        .query(
+            "SELECT COUNT(*) AS n FROM messages WHERE project_id = :project_id",
+            &json!({}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(filtered[0]["n"], 0);
     // Context identifiers are injected and cannot be overwritten.
     let rows = api
         .query("SELECT :chat_id AS chat", &json!({}))
@@ -1277,6 +1345,14 @@ async fn plugin_loader_rejects_invalid_schemas_before_migrations() {
             "bad_transform_options.yaml",
             "table: notes_items\nvalidation: {type: object}\nmapping:\n  summary: {path: \"$.s\", type: text, transform: {name: trunc, bogus: 1, other: 2}}\n",
         ),
+        (
+            "bad_transform_extra_key.yaml",
+            "table: notes_items\nvalidation: {type: object}\nmapping:\n  summary: {path: \"$.s\", type: text, transform: {name: trunc, length: 5, bogus: 1}}\n",
+        ),
+        (
+            "bad_noarg_transform_key.yaml",
+            "table: notes_items\nvalidation: {type: object}\nmapping:\n  summary: {path: \"$.s\", type: text, transform: {name: to_lowercase, foo: bar}}\n",
+        ),
     ];
 
     for (file, schema) in &invalid_schemas {
@@ -1430,9 +1506,6 @@ mapping:
         InsertOutcome::Upserted
     );
 
-    // Constructed schema mapping for PG/MySQL SQL generation checks.
-    let pg_scope = QueryScope::for_plugin("notes");
-    let _ = pg_scope;
     // Schema edge: file name with no stem impossible; nested directories skipped.
     let nested = create_plugin(&root, "nested", &[], "", None);
     std::fs::create_dir_all(nested.join("schemas/sub")).unwrap();
@@ -1453,6 +1526,117 @@ mapping:
     assert!(load_manifest(&empty).is_ok());
 
     let _ = main_schema("error");
+    pool.close().await;
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn plugin_loader_api_enforces_manifest_whitelist_for_prefix_siblings() {
+    let root = temp_dir("whitelist");
+    let plugin_dir = notes_plugin(&root);
+    let descriptor = load_manifest(&plugin_dir).unwrap();
+    let pool = database(&root).await;
+    install_descriptor(&pool, &descriptor).await;
+    pool.execute("CREATE TABLE notes_evil_items (id TEXT)")
+        .await
+        .unwrap();
+    pool.execute("CREATE TABLE ai_items (id TEXT)")
+        .await
+        .unwrap();
+    pool.execute("CREATE TABLE ai_summarizer_items (id TEXT)")
+        .await
+        .unwrap();
+    let loader = PluginLoader::new(pool.clone(), None);
+    let api = loader.plugin_api(&descriptor).unwrap().with_context(ctx());
+    assert!(
+        api.query("SELECT COUNT(*) AS n FROM notes_items", &json!({}))
+            .await
+            .is_ok()
+    );
+    assert!(matches!(
+        api.query("SELECT * FROM notes_evil_items", &json!({}))
+            .await,
+        Err(ApiError::TableNotAllowed { .. })
+    ));
+    // A plugin named `ai` with manifest table ai_items must not read
+    // ai_summarizer_items just because both share `ai_` prefix.
+    let ai_dir = create_plugin(&root, "ai", &[], "", None);
+    let ai_descriptor = load_manifest(&ai_dir).unwrap();
+    let ai_api = loader
+        .plugin_api(&ai_descriptor)
+        .unwrap()
+        .with_context(ctx());
+    assert!(
+        ai_api
+            .query("SELECT COUNT(*) AS n FROM ai_items", &json!({}))
+            .await
+            .is_ok()
+    );
+    assert!(matches!(
+        ai_api
+            .query("SELECT * FROM ai_summarizer_items", &json!({}))
+            .await,
+        Err(ApiError::TableNotAllowed { .. })
+    ));
+    pool.close().await;
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn ignore_only_swallows_declared_conflict_key_on_sqlite() {
+    let root = temp_dir("unique-ignore");
+    let schema = r#"table: uniq_items
+on_conflict: ignore
+conflict_key: [email]
+validation: {type: object}
+mapping:
+  id: {path: "$.id", type: text, required: true}
+  email: {path: "$.email", type: text, required: true}
+  slug: {path: "$.slug", type: text, required: true}
+"#;
+    let dir = create_plugin(
+        &root,
+        "uniq",
+        &[("items.yaml", schema)],
+        "CREATE TABLE uniq_items (id TEXT PRIMARY KEY, email TEXT UNIQUE, slug TEXT UNIQUE);",
+        None,
+    );
+    let descriptor = load_manifest(&dir).unwrap();
+    let pool = database(&root).await;
+    install_descriptor(&pool, &descriptor).await;
+    let api = PluginApi::from_descriptor(&descriptor, pool.clone(), None).unwrap();
+    assert_eq!(
+        api.insert_mapped(
+            "items",
+            "uniq_items",
+            &json!({"id": "1", "email": "a@example.org", "slug": "one"})
+        )
+        .await
+        .unwrap(),
+        InsertOutcome::Inserted
+    );
+    // Conflict on the declared conflict_key is ignored.
+    assert_eq!(
+        api.insert_mapped(
+            "items",
+            "uniq_items",
+            &json!({"id": "2", "email": "a@example.org", "slug": "two"})
+        )
+        .await
+        .unwrap(),
+        InsertOutcome::Ignored
+    );
+    // Conflict on another UNIQUE constraint must surface as a DB error.
+    let err = api
+        .insert_mapped(
+            "items",
+            "uniq_items",
+            &json!({"id": "3", "email": "b@example.org", "slug": "one"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ApiError::Db(_)), "{err:?}");
+    assert_eq!(scalar(&pool, "SELECT COUNT(*) FROM uniq_items").await, 1);
     pool.close().await;
     std::fs::remove_dir_all(root).ok();
 }
@@ -1480,4 +1664,313 @@ async fn mapped_db_constraint_error_is_typed_and_rolls_back_own_transaction() {
     assert_eq!(scalar(&pool, "SELECT COUNT(*) FROM dberr_items").await, 0);
     pool.close().await;
     std::fs::remove_dir_all(root).ok();
+}
+
+async fn external_backend_mapper_smoke(dialect: Dialect, env_name: &str) {
+    let Ok(url) = std::env::var(env_name) else {
+        eprintln!("skip plugin_mapper integration for {dialect:?}: {env_name} is not set");
+        return;
+    };
+    if url.trim().is_empty() {
+        eprintln!("skip plugin_mapper integration for {dialect:?}: {env_name} is empty");
+        return;
+    }
+    let mut config = AppConfig::default();
+    config.db.driver = match dialect {
+        Dialect::Postgres => "postgres".into(),
+        Dialect::MySql => "mysql".into(),
+        Dialect::Sqlite => unreachable!(),
+    };
+    let section = DbUrlConfig {
+        url_env: env_name.to_string(),
+        pool: 2,
+    };
+    match dialect {
+        Dialect::Postgres => config.db.postgres = Some(section),
+        Dialect::MySql => config.db.mysql = Some(section),
+        Dialect::Sqlite => unreachable!(),
+    }
+    let url_for_lookup = url.clone();
+    let pool = db::init_with_env(
+        &config,
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations"),
+        &|name| (name == env_name).then(|| url_for_lookup.clone()),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{dialect:?} connect/migrate failed: {error}"));
+    assert_eq!(pool.dialect(), dialect);
+    let root = temp_dir("external");
+    let id = new_ulid().to_lowercase();
+    let name = format!("p{}", &id[..16]);
+    let items = format!("{name}_items");
+    let uniques = format!("{name}_uniques");
+    let dir = root.join(&name);
+    std::fs::create_dir_all(dir.join("migrations")).unwrap();
+    std::fs::create_dir_all(dir.join("schemas")).unwrap();
+    std::fs::write(
+        dir.join("manifest.yaml"),
+        format!("name: {name}\nversion: 1.0.0\ncore_version: \">=0.1.0, <2.0.0\"\ntables: [{items}, {uniques}]\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("migrations/install.sql"),
+        format!(
+            "CREATE TABLE {items} (\
+                chat_id VARCHAR(128) NOT NULL,\n\
+                window_start BIGINT NOT NULL,\n\
+                summary TEXT NOT NULL,\n\
+                topics TEXT,\n\
+                model VARCHAR(128),\n\
+                created_at VARCHAR(64),\n\
+                UNIQUE(chat_id, window_start)\n\
+            );\n\
+            CREATE TABLE {uniques} (\n\
+                id VARCHAR(64) PRIMARY KEY,\n\
+                email VARCHAR(128) NOT NULL UNIQUE,\n\
+                slug VARCHAR(128) NOT NULL UNIQUE\n\
+            );"
+        ),
+    )
+    .unwrap();
+    let items_schema = |mode: &str, key_only: bool| {
+        let mapping = if key_only {
+            "  chat_id: {from: context, key: chat_id, type: text, required: true}\n  window_start: {from: context, key: window_start, type: bigint, required: true}\n"
+        } else {
+            "  summary: {path: \"$.summary\", type: text, required: true}\n  topics: {path: \"$.topics\", type: json, transform: json_encode}\n  chat_id: {from: context, key: chat_id, type: text, required: true}\n  window_start: {from: context, key: window_start, type: bigint, required: true}\n  model: {from: context, key: model, type: text}\n  created_at: {from: system, key: now_iso, type: text}\n"
+        };
+        format!(
+            "table: {items}\non_conflict: {mode}\nconflict_key: [chat_id, window_start]\nvalidation: {{type: object}}\nmapping:\n{mapping}"
+        )
+    };
+    std::fs::write(
+        dir.join("schemas/upsert.yaml"),
+        items_schema("upsert", false),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("schemas/ignore.yaml"),
+        items_schema("ignore", false),
+    )
+    .unwrap();
+    std::fs::write(dir.join("schemas/error.yaml"), items_schema("error", false)).unwrap();
+    std::fs::write(
+        dir.join("schemas/key_only.yaml"),
+        items_schema("upsert", true),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("schemas/uniques.yaml"),
+        format!(
+            "table: {uniques}\non_conflict: ignore\nconflict_key: [email]\nvalidation: {{type: object}}\nmapping:\n  id: {{path: \"$.id\", type: text, required: true}}\n  email: {{path: \"$.email\", type: text, required: true}}\n  slug: {{path: \"$.slug\", type: text, required: true}}\n"
+        ),
+    )
+    .unwrap();
+    let descriptor = load_manifest(&dir).unwrap();
+    let loader = PluginLoader::new(pool.clone(), None);
+    loader
+        .install(&descriptor, &AppConfig::default())
+        .await
+        .unwrap();
+    let ctx = |window: i64| {
+        TaskContext::new()
+            .insert("chat_id", "!room:example.org")
+            .insert("project_id", "project_alpha")
+            .insert("window_start", window)
+            .insert("model", "test-model")
+    };
+    let api = loader.plugin_api(&descriptor).unwrap().with_context(ctx(1));
+    assert_eq!(
+        api.insert_mapped(
+            "upsert",
+            &items,
+            &json!({"summary": "first", "topics": ["a"]})
+        )
+        .await
+        .unwrap(),
+        InsertOutcome::Upserted
+    );
+    assert_eq!(
+        api.insert_mapped(
+            "upsert",
+            &items,
+            &json!({"summary": "updated", "topics": ["b"]})
+        )
+        .await
+        .unwrap(),
+        InsertOutcome::Upserted
+    );
+    let rows = api
+        .query(
+            &format!(
+                "SELECT summary, topics FROM {items} WHERE chat_id = :chat_id AND window_start = :window_start"
+            ),
+            &json!({"window_start": 1}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows[0]["summary"], "updated");
+    assert_eq!(rows[0]["topics"], "[\"b\"]");
+    assert_eq!(
+        api.insert_mapped("ignore", &items, &json!({"summary": "ignored"}))
+            .await
+            .unwrap(),
+        InsertOutcome::Ignored
+    );
+    assert!(matches!(
+        api.insert_mapped("error", &items, &json!({"summary": "conflict"}))
+            .await,
+        Err(ApiError::Conflict { .. })
+    ));
+    let api_second = api.with_context(ctx(2));
+    assert_eq!(
+        api_second
+            .insert_mapped("ignore", &items, &json!({"summary": "second"}))
+            .await
+            .unwrap(),
+        InsertOutcome::Inserted
+    );
+    // MySQL upsert with only conflict columns must be a no-op upsert, not a
+    // duplicate-key error, matching SQLite/PostgreSQL DO NOTHING + Upserted.
+    assert_eq!(
+        api.insert_mapped("key_only", &items, &json!({}))
+            .await
+            .unwrap(),
+        InsertOutcome::Upserted
+    );
+    let rows = api
+        .query(
+            &format!("SELECT COUNT(*) AS n FROM {items} WHERE chat_id = :chat_id"),
+            &json!({}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows[0]["n"], 2);
+
+    // insert_mapped_in_tx rolls back with caller transaction on PG/MySQL.
+    match &pool {
+        DbPool::Postgres(pg) => {
+            let mut tx = pg.begin().await.unwrap();
+            {
+                let mut hook_tx = HookTx::Postgres(&mut tx);
+                api_second
+                    .insert_mapped_in_tx(
+                        &mut hook_tx,
+                        "upsert",
+                        &items,
+                        &json!({"summary": "rolled back"}),
+                    )
+                    .await
+                    .unwrap();
+            }
+            tx.rollback().await.unwrap();
+        }
+        DbPool::MySql(my) => {
+            let mut tx = my.begin().await.unwrap();
+            {
+                let mut hook_tx = HookTx::MySql(&mut tx);
+                api_second
+                    .insert_mapped_in_tx(
+                        &mut hook_tx,
+                        "upsert",
+                        &items,
+                        &json!({"summary": "rolled back"}),
+                    )
+                    .await
+                    .unwrap();
+            }
+            tx.rollback().await.unwrap();
+        }
+        DbPool::Sqlite(_) => unreachable!(),
+    }
+    let third = api.with_context(ctx(50));
+    let rows = third
+        .query(
+            &format!(
+                "SELECT COUNT(*) AS n FROM {items} WHERE chat_id = :chat_id AND window_start = :window_start"
+            ),
+            &json!({"window_start": 50}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows[0]["n"], 0);
+
+    // Targeted ignore semantics: conflict on declared key ignored; other
+    // unique constraint is Db error on PostgreSQL, broad Ignored on MySQL.
+    let uniques_api = api.clone();
+    assert_eq!(
+        uniques_api
+            .insert_mapped(
+                "uniques",
+                &uniques,
+                &json!({"id": "1", "email": "a@example.org", "slug": "one"})
+            )
+            .await
+            .unwrap(),
+        InsertOutcome::Inserted
+    );
+    assert_eq!(
+        uniques_api
+            .insert_mapped(
+                "uniques",
+                &uniques,
+                &json!({"id": "2", "email": "a@example.org", "slug": "two"})
+            )
+            .await
+            .unwrap(),
+        InsertOutcome::Ignored
+    );
+    let other = uniques_api
+        .insert_mapped(
+            "uniques",
+            &uniques,
+            &json!({"id": "3", "email": "b@example.org", "slug": "one"}),
+        )
+        .await;
+    match dialect {
+        Dialect::Postgres => assert!(matches!(other, Err(ApiError::Db(_))), "{other:?}"),
+        Dialect::MySql => assert_eq!(other.unwrap(), InsertOutcome::Ignored),
+        Dialect::Sqlite => unreachable!(),
+    }
+
+    // Row decoding for blob/JSON/numeric/text on PG/MySQL.
+    let (decode_sql, expected_blob, expected_json) = match dialect {
+        Dialect::Postgres => (
+            r#"SELECT '\x0102'::bytea AS blobv, '{"a":1}'::jsonb AS jsonv, 7::bigint AS n, 1.5::double precision AS f, 'txt' AS s"#,
+            "0102",
+            json!({"a": 1}),
+        ),
+        Dialect::MySql => (
+            r#"SELECT X'0102' AS blobv, JSON_OBJECT('a', 1) AS jsonv, 7 AS n, 1.5 AS f, 'txt' AS s"#,
+            "0102",
+            json!({"a": 1}),
+        ),
+        Dialect::Sqlite => unreachable!(),
+    };
+    let prepared = TemplateQuery::prepare(
+        decode_sql,
+        &json!({}),
+        dialect,
+        &QueryScope::for_plugin("unused"),
+    )
+    .unwrap();
+    let decoded = prepared.execute(&pool).await.unwrap();
+    assert_eq!(decoded[0]["blobv"], expected_blob);
+    assert_eq!(decoded[0]["jsonv"], expected_json);
+    assert_eq!(decoded[0]["n"], 7);
+    assert_eq!(decoded[0]["f"], 1.5);
+    assert_eq!(decoded[0]["s"], "txt");
+
+    loader.uninstall(&descriptor, true).await.unwrap();
+    pool.close().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn postgres_mapper_smoke_env_gated() {
+    external_backend_mapper_smoke(Dialect::Postgres, "SEMEMORY_TEST_PG_URL").await;
+}
+
+#[tokio::test]
+async fn mysql_mapper_smoke_env_gated() {
+    external_backend_mapper_smoke(Dialect::MySql, "SEMEMORY_TEST_MYSQL_URL").await;
 }
