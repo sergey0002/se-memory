@@ -1,6 +1,6 @@
 # Core schema, repositories, and search (задача 03, M1)
 
-**Обновлено:** 2026-12-17, задачи 03–05 + 13 (поля/локи AI-очереди, миграции 0003–0004) + 16 (проектные привязки/статистика) + 18 (сессионный слой, миграция 0005) + 21 (backfill store), ветка `feat/18-sessions`.
+**Обновлено:** 2026-12-18, задачи 03–05 + 13 (поля/локи AI-очереди, миграции 0003–0004) + 16 (проектные привязки/статистика) + 18 (сессионный слой, миграция 0005) + 19 (FTS-миграции 00000002) + 21 (backfill store) + 23 (векторные/кэш-таблицы, миграция 0006), ветка `feat/23-kv-vectorizer` (мерж main).
 Фактическое состояние реализации; roadmap — `.doc/plan/se-memory/`.
 
 ## Миграции и таблицы
@@ -9,6 +9,7 @@
 backend-фазы, с checksum-контролем в `_sememory_migrations`:
 
 - `core/migrations/common/0005_common_session_memory.sql` — сессионный слой (задача 18, подробно [sessions.md](sessions.md)): 9 таблиц `agent_sessions`, `session_bindings`, `compaction_events`, `session_state`, `session_notes`, `session_checkpoints`, `summary_nodes`, `session_leases`, `core_file_cursors` (`UNIQUE (harness, external_session_id)`/`UNIQUE (chat_id)`/уникальный индекс `idx_session_bindings_token(token_hash)`, FK на `chats`/`projects`/`agent_sessions`), плюс `messages.token_count` (default 0), `messages.salience`, `messages.normalized_body`. Таблица курсоров tailer’а живёт в ядре (аудит A5), без зависимости от `kv`. Как и `cursor`→`job_cursor` в задаче 03, `trigger` из DDL сессий назван `trigger_kind` в `compaction_events`/`session_checkpoints` (`TRIGGER` зарезервирован в MySQL), а `core_file_cursors.offset` — `byte_offset` (`OFFSET` reserved в PostgreSQL).
+- `core/migrations/common/0006_common_embeddings.sql` — векторный модуль (задача 23, [kv-vectorizer.md](kv-vectorizer.md)): `core_embedding_cache(content_hash, embedding_model, dim, vector, created_at)` PK `(content_hash, embedding_model)` для кэша/дедупа hash(text+model); `core_embeddings(id PK, entity_type, entity_id, embedding_model, dim, content_hash, metadata, status, error, created_at, updated_at)` — метаданные/модель/статус индекса (`indexed|failed|skipped`, failed/skipped строки исключаются из pending до reindex); `core_vector_index_meta(index_name PK, embedding_model, dim, updated_at)` — активная модель индекса (запрет микса, явный reindex). Портативно SQLite/PG/MySQL, безвредно без фичи; backend-таблица `core_vec_embeddings` (vec0/pgvector) создаётся лениво кодом vectorizer.
 - `core/migrations/common/0001_common_core_schema.sql` — 25 таблиц: доменные
   `projects`, `sources`, `chats`, `participants`, `chat_participants`,
   `project_chats`, `project_sources`, `project_participants`, `events`,
@@ -45,8 +46,9 @@ backend-фазы, с checksum-контролем в `_sememory_migrations`:
   диалектам описаны в [ai.md](ai.md).
 
 Первый интеграционный тест применяет миграции на новой SQLite-БД из временного
-каталога (6 применений: `0001`–`0005` common + backend-FTS `00000001_sqlite_*`)
-и проверяет повторный no-op, 35 таблиц и FK. Env-gated тесты используют
+каталога (8 применений: `0001`–`0006` common + backend-FTS
+`00000001_sqlite_*` + `00000002_sqlite_messages_fts_normalized.sql`) и
+проверяет повторный no-op, 38 таблиц и FK. Env-gated тесты используют
 `SEMEMORY_TEST_PG_URL` и `SEMEMORY_TEST_MYSQL_URL` для миграций, репозиториев и
 поиска; без URL пропускаются.
 

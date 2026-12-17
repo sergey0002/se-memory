@@ -39,6 +39,10 @@ pub enum ConfigError {
     InvalidLogLevel(String),
     /// An `ai.*` field has an invalid value.
     InvalidAi(String),
+    /// A `kv.*` field has an invalid value.
+    InvalidKv(String),
+    /// A `vectorizer.*` field has an invalid value.
+    InvalidVectorizer(String),
     /// A `tailer.*` field has an invalid value.
     InvalidTailer(String),
 }
@@ -79,6 +83,12 @@ impl fmt::Display for ConfigError {
                 "invalid config: logging.level \"{level}\" is not a valid log level"
             ),
             ConfigError::InvalidAi(message) => {
+                write!(f, "invalid config: {message}")
+            }
+            ConfigError::InvalidKv(message) => {
+                write!(f, "invalid config: {message}")
+            }
+            ConfigError::InvalidVectorizer(message) => {
                 write!(f, "invalid config: {message}")
             }
             ConfigError::InvalidTailer(message) => {
@@ -123,6 +133,8 @@ impl PartialEq for ConfigError {
             (ConfigError::MissingEnv(a), ConfigError::MissingEnv(b)) => a == b,
             (ConfigError::InvalidLogLevel(a), ConfigError::InvalidLogLevel(b)) => a == b,
             (ConfigError::InvalidAi(a), ConfigError::InvalidAi(b)) => a == b,
+            (ConfigError::InvalidKv(a), ConfigError::InvalidKv(b)) => a == b,
+            (ConfigError::InvalidVectorizer(a), ConfigError::InvalidVectorizer(b)) => a == b,
             (ConfigError::InvalidTailer(a), ConfigError::InvalidTailer(b)) => a == b,
             _ => false,
         }
@@ -163,6 +175,8 @@ pub struct AppConfig {
     pub server: ServerConfig,
     pub db: DbConfig,
     pub ai: AiConfig,
+    pub kv: KvConfig,
+    pub vectorizer: VectorizerConfig,
     pub modules: ModulesConfig,
     pub hooks: HooksConfig,
     pub backfill: BackfillConfig,
@@ -186,6 +200,8 @@ impl Default for AppConfig {
             server: ServerConfig::default(),
             db: DbConfig::default(),
             ai: AiConfig::default(),
+            kv: KvConfig::default(),
+            vectorizer: VectorizerConfig::default(),
             modules: ModulesConfig::default(),
             hooks: HooksConfig::default(),
             backfill: BackfillConfig::default(),
@@ -546,6 +562,72 @@ impl Default for AiCacheConfig {
     }
 }
 
+/// Optional embedded KV module (task 23, spec §6.2/§14). The module is
+/// enabled at runtime by `modules.kv` and must also be compiled with the
+/// `kv` cargo feature.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct KvConfig {
+    /// Embedded KV backend. `redb` is the chosen/default backend (benchmark
+    /// and decision are recorded in task 23 and `.doc/state/kv-vectorizer.md`).
+    pub backend: String,
+    /// Path to the single-file KV database.
+    pub path: String,
+}
+
+impl Default for KvConfig {
+    fn default() -> Self {
+        KvConfig {
+            backend: "redb".to_string(),
+            path: "data/kv.redb".to_string(),
+        }
+    }
+}
+
+/// Optional vectorizer module (task 23, spec §6.1/§6.2/§14).
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct VectorizerConfig {
+    /// Backend selection: `auto` (by `db.driver`: sqlite → sqlite-vec,
+    /// postgres → pgvector), or an explicit `sqlite-vec` / `pgvector` /
+    /// `qdrant` (the latter requires the `vectorizer-qdrant` sub-feature).
+    pub backend: String,
+    /// Embedding model name sent to the AI endpoint and stored with every
+    /// indexed vector. Changing it requires an explicit reindex.
+    pub embedding_model: String,
+    /// Per-request timeout for the embeddings endpoint, in seconds.
+    pub request_timeout_s: u64,
+    /// Number of messages processed per worker/backfill batch.
+    pub batch_size: u32,
+    /// Idle worker poll interval, in milliseconds.
+    pub poll_interval_ms: u64,
+    /// Optional Qdrant URL (required for `vectorizer.backend = qdrant`).
+    pub qdrant_url: Option<String>,
+    /// Qdrant collection name for the external backend.
+    pub qdrant_collection: String,
+    /// Maximum characters of a message sent to the embeddings endpoint;
+    /// longer texts are truncated on a char boundary before hashing/embedding.
+    pub max_text_chars: u32,
+    /// Embedding cache TTL in days (`0` disables purging).
+    pub cache_ttl_days: u32,
+}
+
+impl Default for VectorizerConfig {
+    fn default() -> Self {
+        VectorizerConfig {
+            backend: "auto".to_string(),
+            embedding_model: "text-embedding-3-small".to_string(),
+            request_timeout_s: 30,
+            batch_size: 32,
+            poll_interval_ms: 1000,
+            qdrant_url: None,
+            qdrant_collection: "se_memory_messages".to_string(),
+            max_text_chars: 8000,
+            cache_ttl_days: 30,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct ModulesConfig {
@@ -760,8 +842,81 @@ impl AppConfig {
             .parse::<IpAddr>()
             .map_err(|_| ConfigError::InvalidBind(self.server.bind.clone()))?;
         self.validate_ai()?;
+        self.validate_kv()?;
+        self.validate_vectorizer()?;
         self.validate_tailer()?;
         Ok((driver, bind))
+    }
+
+    /// Validate the `kv` section (task 23).
+    fn validate_kv(&self) -> Result<(), ConfigError> {
+        let backend = self.kv.backend.trim();
+        if !matches!(backend, "redb") {
+            return Err(ConfigError::InvalidKv(format!(
+                "kv.backend \"{}\" is not one of redb",
+                self.kv.backend
+            )));
+        }
+        if self.kv.path.trim().is_empty() {
+            return Err(ConfigError::InvalidKv(
+                "kv.path must not be empty".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate the `vectorizer` section (task 23).
+    fn validate_vectorizer(&self) -> Result<(), ConfigError> {
+        let backend = self.vectorizer.backend.trim();
+        if !matches!(backend, "auto" | "sqlite-vec" | "pgvector" | "qdrant") {
+            return Err(ConfigError::InvalidVectorizer(format!(
+                "vectorizer.backend \"{}\" is not one of auto|sqlite-vec|pgvector|qdrant",
+                self.vectorizer.backend
+            )));
+        }
+        if self.vectorizer.embedding_model.trim().is_empty() {
+            return Err(ConfigError::InvalidVectorizer(
+                "vectorizer.embedding_model must not be empty".to_string(),
+            ));
+        }
+        if self.vectorizer.request_timeout_s == 0 {
+            return Err(ConfigError::InvalidVectorizer(
+                "vectorizer.request_timeout_s must be greater than zero".to_string(),
+            ));
+        }
+        if self.vectorizer.batch_size == 0 {
+            return Err(ConfigError::InvalidVectorizer(
+                "vectorizer.batch_size must be greater than zero".to_string(),
+            ));
+        }
+        if self.vectorizer.poll_interval_ms == 0 {
+            return Err(ConfigError::InvalidVectorizer(
+                "vectorizer.poll_interval_ms must be greater than zero".to_string(),
+            ));
+        }
+        if self.vectorizer.qdrant_collection.trim().is_empty() {
+            return Err(ConfigError::InvalidVectorizer(
+                "vectorizer.qdrant_collection must not be empty".to_string(),
+            ));
+        }
+        if self.vectorizer.max_text_chars == 0 {
+            return Err(ConfigError::InvalidVectorizer(
+                "vectorizer.max_text_chars must be greater than zero".to_string(),
+            ));
+        }
+        if backend == "qdrant" {
+            let url = self.vectorizer.qdrant_url.as_deref().map(str::trim);
+            match url {
+                Some(url) if url.starts_with("http://") || url.starts_with("https://") => {}
+                _ => {
+                    return Err(ConfigError::InvalidVectorizer(
+                        "vectorizer.qdrant_url must be an http:// or https:// URL when backend=qdrant"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Validate the `ai` section: endpoint URL, model name, non-zero timeout.

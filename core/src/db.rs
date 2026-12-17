@@ -374,6 +374,11 @@ fn require_db_url(config: &AppConfig, lookup: EnvLookup<'_>) -> Result<String, D
 }
 
 async fn connect_sqlite(config: &AppConfig) -> Result<DbPool, DbError> {
+    // Audit A7 / task 23: sqlite-vec must be registered process-wide before
+    // any pooled SQLite connection is opened. `sqlite3_auto_extension` only
+    // affects newly opened connections, so this seam runs before connect.
+    #[cfg(feature = "vectorizer-sqlite")]
+    crate::vectorizer::register_sqlite_vec_once();
     let path = PathBuf::from(&config.db.sqlite.path);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
