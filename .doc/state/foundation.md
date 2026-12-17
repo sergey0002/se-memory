@@ -24,7 +24,7 @@
 | `core/src/lib.rs` | Точка входа библиотеки: модули + `run()` (argv без argv[0] → `cli::run_cli`). |
 | `core/src/config.rs` | Конфиг §17: структуры, дефолты, валидация, `*_env`-секреты. |
 | `core/src/logging.rs` | Единый лог `logs/app.log`, ротация по размеру, поле `plugin=`. |
-| `core/src/cli.rs` | `serve` и plugin lifecycle CLI; `backfill`/`import` пока заглушки. `serve` стартует AI-воркеры и регистрирует declarative AI-hooks только при `ai.enabled && client.is_enabled()`, иначе очередь отклоняет enqueue без накопления pending. |
+| `core/src/cli.rs` | `serve` и plugin lifecycle CLI, `import <kind> <path>` (задача 22; `backfill` пока заглушка). `serve` стартует AI-воркеры и регистрирует declarative AI-hooks только при `ai.enabled && client.is_enabled()`, иначе очередь отклоняет enqueue без накопления pending. |
 | `core/src/bootstrap.rs` | Bootstrap-шов (аудит B8): валидация конфига → `BootstrapInfo`. |
 | `core/src/db.rs` | SQL-слой задачи 02: `DbPool` (SQLite/PostgreSQL/MySQL), `Dialect`, пулы и `after_connect`, раннер миграций; см. [storage.md](storage.md). |
 | `core/src/repo.rs` | Репозитории схемы и `SearchProvider` задачи 03; см. [schema.md](schema.md). |
@@ -37,7 +37,8 @@
 | `core/src/sessions.rs` | Реестр сессий/`agent_sessions`, bindings (CSPRNG-токен → sha256, transport http/stdio/matrix, revoke/audit), `SessionScope` и резолв B/C/A задачи 18; см. [sessions.md](sessions.md). |
 | `core/src/mcp/` | rmcp-сервер (stdio + Streamable HTTP с bearer и per-session bindings `/mcp/s/{token}`), read-only core tools v1 (12 шт., включая `session_whoami`), `get_project_stats`, динамические plugin-tools, read-side SQL/SearchProvider-интеграция задач 15–16/18; см. [mcp.md](mcp.md) и [sessions.md](sessions.md). |
 | `core/src/jira.rs` | Builtin polling driver задачи 26 (feature `jira`): `JiraClient`/`JiraSettings`/`JiraAuth`, `JiraConnectorDriver` (`ConnectorDriver`), JQL-пагинация, ingest issue/комментариев/статуса/вложений в CAS, запись свойств через `PluginApi`, курсор per-issue, polling-loop с backoff/shutdown; см. [jira.md](jira.md). |
-| `core/src/backfill/` | Backfill API (`api_port`, bearer), `ConnectorDriver`/режимы `driver.yaml`, fixture и mautrix драйверы, персистентная очередь с `job_cursor`/`chats.backfill_cursor`, `batch_pause_ms`, cron gap-fill и `core/tests/backfill_jobs.rs` задачи 21; см. [backfill.md](backfill.md). |
+| `core/src/backfill/` | Backfill API (`api_port`, bearer), `ConnectorDriver`/режимы `driver.yaml`, fixture и mautrix драйверы, персистентная очередь с `job_cursor`/`chats.backfill_cursor`, `batch_pause_ms`, cron gap-fill и `core/tests/backfill_jobs.rs` задачи 21; importer-драйвер и `importers:` (22); см. [backfill.md](backfill.md). |
+| `core/src/importers/` | Импортёры локальных экспортов задачи 22: общий конвейер `ingest(provenance=import)`, Telegram Desktop JSON, DiscordChatExporter JSON, bulk Claude JSONL (SessionRegistry/parser 19/B5), `ImporterBackfillDriver`; см. [importers.md](importers.md). |
 | `core/src/{transcript,tailer,tool_noise,tokens,session_protocol}.rs` | JSONL-парсер Claude/Codex, polling-tailer с курсорами `core_file_cursors`, tool-noise → `normalized_body`, `TokenEstimator`/salience и HTTP-протокол сжатия (checkpoint/compaction/hook additionalContext); см. [tailer.md](tailer.md). |
 | `tests/cli.rs` | Интеграционные тесты реального бинаря. |
 | `config.yaml` | Конфиг по §17, без секретов (только имена env-переменных). |
@@ -98,7 +99,9 @@ claude_projects_dir, codex_sessions_dir, normalization budgets, max_line_bytes;
 дефолт `enabled=false`, в корневом `config.yaml` явно `true` — см. [tailer.md](tailer.md)),
 `plugins_dir`, `connectors_dir`, `connectors.jira` (`enabled: false`, `source_id: jira_main`,
 `plugin: jira_connector`; задача 26), `files_dir` (local media CAS root, default `data/files`; see
-[hs-shim.md](hs-shim.md)).
+[hs-shim.md](hs-shim.md)), `importers` (список локальных импортёров для
+backfill-драйвера, default `[]`; `source_id`, `kind`, `path`, `chat?`,
+`project?`, `batch_size?`; задача 22).
 
 - **Секреты в файле не живут**: поля `*_env` хранят только *имена* переменных
   окружения; значения резолвятся lookup-closure (`config::env_lookup` в проде,
@@ -194,7 +197,7 @@ claude_projects_dir, codex_sessions_dir, normalization budgets, max_line_bytes;
 | `disable-plugin <name> [--config <path>]` | Снимает subscriptions; таблицы данных остаются. |
 | `uninstall-plugin <name> [--purge-data] [--config <path>]` | Проверяет uninstall.sql; без неё data сохраняются, если не передан purge flag. |
 | `backfill` | Заглушка: `not implemented`, код 2; API/оркестратор задачи 21 доступны через `serve` на `api_port`, CLI-подкоманда не реализовывалась. |
-| `import` | Заглушка: `not implemented`, код 2 (задача 22). |
+| `import <kind> <path> [--source-id …] [--project …] [--chat …] [--config <path>]` | Импорт локального экспорта (`telegram-desktop`, `discord-chat-exporter`, `claude-jsonl`): печатает отчёт `kind/source_id/sources/chats/events/inserted/skipped/errors`, дублирует строку `plugin=importers` в `logging.file`; повторный запуск — no-op по детерминированным event_id; коды 0/1/2. Подробности — [importers.md](importers.md). |
 
 `install-plugin <path> [--config <path>]` устанавливает каталог в выбранную БД;
 `list-plugins`, `enable-plugin`, `disable-plugin`, `uninstall-plugin` также
@@ -348,8 +351,9 @@ Ctrl-C/shutdown) покрыты интеграционным smoke с реаль
 - **Backfill/import orchestration** — backfill API/оркестратор/драйверы/cron
   реализованы задачей 21 ([backfill.md](backfill.md)); Jira polling-коннектор
   (плагин `jira_connector` + builtin driver, feature `jira`) — задача 26
-  ([jira.md](jira.md)); CLI `backfill`/`import` остаются заглушками, импортёры
-  и произвольный период по экспортам — задача 22.
+  ([jira.md](jira.md)); импортёры экспортов, CLI `import` и importer-драйвер
+  backfill API — задача 22 ([importers.md](importers.md)); CLI `backfill`
+  остаётся заглушкой, живые экспорты/стенд не проверялись.
 - **tracing-appender** — не подключён сознательно (см. «Единый лог»).
 
 ## Задача 21: backfill и API

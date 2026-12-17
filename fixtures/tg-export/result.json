@@ -1,0 +1,103 @@
+{
+  "about": "test export",
+  "chats": {
+    "list": [
+      {
+        "id": 100,
+        "name": "Alice",
+        "type": "personal_chat",
+        "messages": [
+          {
+            "id": 1,
+            "type": "message",
+            "date": 1700000000,
+            "date_unixtime": "1700000000",
+            "from": "Alice",
+            "from_id": "user1",
+            "text": "hello",
+            "custom_unknown": {
+              "keep": true
+            }
+          },
+          {
+            "id": 2,
+            "type": "message",
+            "date": 1700000001,
+            "from": "Bob",
+            "from_id": "user2",
+            "reply_to_message_id": 1,
+            "text": [
+              "Look: ",
+              {
+                "type": "bold",
+                "text": "bold"
+              },
+              {
+                "type": "link",
+                "text": " site",
+                "href": "https://example.com"
+              }
+            ]
+          },
+          {
+            "id": 3,
+            "type": "service",
+            "date": 1700000002,
+            "actor": "Alice",
+            "actor_id": "user1",
+            "action": {
+              "type": "phone_call",
+              "text": "Call started"
+            }
+          },
+          {
+            "id": 4,
+            "type": "message",
+            "date": 1700000003,
+            "from": "Alice",
+            "from_id": "user1",
+            "photo": "photos/pic.jpg",
+            "text": "photo caption",
+            "media_type": "photo"
+          },
+          {
+            "id": 5,
+            "type": "message",
+            "date": 1700000004,
+            "from": "Bob",
+            "from_id": "user2",
+            "file": "files/missing.pdf",
+            "file_name": "missing.pdf",
+            "text": "file caption",
+            "media_type": "document"
+          },
+          {
+            "id": 6,
+            "type": "message",
+            "date": 1700000005,
+            "from": "Alice",
+            "from_id": "user1",
+            "text": "edited message",
+            "forwarded_from": "Channel X",
+            "edited": "2023-11-15T00:00:00Z"
+          }
+        ]
+      },
+      {
+        "id": -200,
+        "name": "Dev Group",
+        "type": "supergroup",
+        "messages": [
+          {
+            "id": 1,
+            "type": "message",
+            "date": 1700000010,
+            "from": "Carol",
+            "from_id": "user3",
+            "text": "group hi"
+          }
+        ]
+      }
+    ]
+  }
+}

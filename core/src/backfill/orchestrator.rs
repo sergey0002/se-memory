@@ -306,6 +306,10 @@ impl BackfillOrchestrator {
             self.pool.clone(),
             job.clone(),
             self.config.batch_pause_ms,
+            driver.backfill_provenance(),
+            driver
+                .ingest_source_id()
+                .unwrap_or_else(|| job.source_id.clone()),
             shutdown.clone(),
         );
         let result = match shutdown {
@@ -522,6 +526,17 @@ impl BackfillOrchestrator {
     }
 }
 
+fn sanitize_job_error(message: &str) -> String {
+    let collapsed = message.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() > 400 {
+        let mut truncated: String = collapsed.chars().take(400).collect();
+        truncated.push_str("...(truncated)");
+        truncated
+    } else {
+        collapsed
+    }
+}
+
 /// Wait until the watch channel flips to `true`. Cancel-safe for `select!`.
 pub(crate) async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
     if *rx.borrow() {
@@ -548,6 +563,8 @@ struct JobBatchSink {
     job_id: String,
     source_id: String,
     pause_ms: u64,
+    provenance: &'static str,
+    ingest_source_id: String,
     batch_index: AtomicU64,
     shutdown: Option<watch::Receiver<bool>>,
     state: Mutex<SinkState>,
@@ -558,6 +575,8 @@ impl JobBatchSink {
         pool: DbPool,
         job: BackfillJobRecord,
         pause_ms: u64,
+        provenance: &'static str,
+        ingest_source_id: String,
         shutdown: Option<watch::Receiver<bool>>,
     ) -> Self {
         let stats = job.parsed_stats();
@@ -567,6 +586,8 @@ impl JobBatchSink {
             job_id: job.job_id,
             source_id: job.source_id,
             pause_ms,
+            provenance,
+            ingest_source_id,
             batch_index: AtomicU64::new(0),
             shutdown,
             state: Mutex::new(SinkState { stats, cursor }),
@@ -659,7 +680,7 @@ impl BackfillBatchSink for JobBatchSink {
         }
         let received = events.len();
         let report = Ingestor::new(&self.pool)
-            .ingest(&self.source_id, "backfill", &events)
+            .ingest(&self.ingest_source_id, self.provenance, &events)
             .await
             .map_err(|error| DriverError::Ingest(error.to_string()))?;
         let skipped = received.saturating_sub(report.inserted_events);
@@ -683,6 +704,54 @@ impl BackfillBatchSink for JobBatchSink {
             inserted: report.inserted_events,
             skipped,
         })
+    }
+
+    async fn record_import_summary(&self, sources: u64, chats: u64) {
+        let (stats, cursor) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.stats.sources = sources;
+            state.stats.chats = chats;
+            (state.stats.clone(), state.cursor.clone())
+        };
+        if let Err(error) = self.persist_progress(&stats, cursor.as_deref()).await {
+            tracing::warn!(
+                plugin = "backfill",
+                job_id = %self.job_id,
+                error = %error,
+                "failed to persist importer summary stats"
+            );
+        }
+    }
+
+    async fn record_error(&self, message: &str) {
+        let sanitized = sanitize_job_error(message);
+        let (stats, cursor) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.stats.errors += 1;
+            state.stats.last_error = Some(sanitized.clone());
+            (state.stats.clone(), state.cursor.clone())
+        };
+        tracing::warn!(
+            plugin = "backfill",
+            job_id = %self.job_id,
+            source_id = %self.source_id,
+            error = %sanitized,
+            "importer record error"
+        );
+        if let Err(error) = self.persist_progress(&stats, cursor.as_deref()).await {
+            tracing::warn!(
+                plugin = "backfill",
+                job_id = %self.job_id,
+                error = %error,
+                "failed to persist importer error stats"
+            );
+        }
     }
 
     async fn progress(&self, message: &str) {

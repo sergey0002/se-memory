@@ -1145,7 +1145,112 @@ macro_rules! write_batch {
                     if message_inserted {
                         report.projected_messages += 1;
                     }
-                    if let Some(mxc) = mxc {
+                    if let Some(mentions) = event.content.get("mentions").and_then(Value::as_array) {
+                        for mention in mentions {
+                            let external_id = match mention {
+                                Value::String(text) => {
+                                    let trimmed = text.trim();
+                                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                                }
+                                Value::Object(object) => object
+                                    .get("id")
+                                    .or_else(|| object.get("external_id"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|value| !value.is_empty())
+                                    .map(str::to_string),
+                                _ => None,
+                            };
+                            let Some(external_id) = external_id else {
+                                continue;
+                            };
+                            let participant_id = if let Some(participant_id) =
+                                participant_cache.get(&external_id)
+                            {
+                                participant_id.clone()
+                            } else {
+                                let participant_id = $resolve_participant(
+                                    &mut **$tx,
+                                    dialect,
+                                    $source_id,
+                                    &external_id,
+                                )
+                                .await?;
+                                participant_cache.insert(external_id, participant_id.clone());
+                                participant_id
+                            };
+                            let mention_insert = format!(
+                                "INSERT INTO mentions (event_id, participant_id) VALUES ({}, {}) {}",
+                                dialect.placeholder(1),
+                                dialect.placeholder(2),
+                                conflict_nothing(dialect, "event_id, participant_id")
+                            );
+                            sqlx::query(&mention_insert)
+                                .bind(&event.event_id)
+                                .bind(&participant_id)
+                                .execute(&mut **$tx)
+                                .await?;
+                        }
+                    }
+                    // Imported events may carry an explicit list of
+                    // attachments (multiple Discord files / Telegram media).
+                    // The standard single-mxc path below stays unchanged for
+                    // live Matrix events.
+                    if let Some(import_attachments) = event
+                        .content
+                        .get("import_attachments")
+                        .and_then(Value::as_array)
+                    {
+                        for (index, item) in import_attachments.iter().enumerate() {
+                            let Some(mxc_uri) = item
+                                .get("mxc")
+                                .or_else(|| item.get("url"))
+                                .and_then(Value::as_str)
+                                .filter(|url| url.starts_with("mxc://"))
+                            else {
+                                continue;
+                            };
+                            let map_sql = format!(
+                                "SELECT m.sha256, f.disk_path, f.mime_type FROM core_media_map m JOIN files f ON f.sha256 = m.sha256 WHERE m.mxc = {}",
+                                dialect.placeholder(1)
+                            );
+                            let media: Option<(String, String, String)> = sqlx::query_as(&map_sql)
+                                .bind(mxc_uri)
+                                .fetch_optional(&mut **$tx)
+                                .await?;
+                            if let Some((sha256, disk_path, mime)) = media {
+                                let role = item
+                                    .get("role")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(if msg_type == "image" { "image" } else { "file" });
+                                let filename = item
+                                    .get("filename")
+                                    .or_else(|| item.get("source_path"))
+                                    .and_then(Value::as_str);
+                                let attachment_id = format!("{}:att:{}", event.event_id, index);
+                                let attachment_insert = format!(
+                                    "INSERT INTO attachments (attachment_id, event_id, sha256, filename, role) VALUES ({}) {}",
+                                    placeholders(dialect, 5),
+                                    conflict_nothing(dialect, "attachment_id")
+                                );
+                                sqlx::query(&attachment_insert)
+                                    .bind(&attachment_id)
+                                    .bind(&event.event_id)
+                                    .bind(&sha256)
+                                    .bind(filename)
+                                    .bind(role)
+                                    .execute(&mut **$tx)
+                                    .await?;
+                                stored_attachments.push(StoredAttachment {
+                                    attachment_id,
+                                    event_id: event.event_id.clone(),
+                                    sha256,
+                                    disk_path,
+                                    mime,
+                                });
+                            }
+                        }
+                    } else if let Some(mxc) = mxc {
                         let map_sql = format!(
                             "SELECT m.sha256, f.disk_path, f.mime_type FROM core_media_map m JOIN files f ON f.sha256 = m.sha256 WHERE m.mxc = {}",
                             dialect.placeholder(1)

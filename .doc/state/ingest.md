@@ -31,6 +31,15 @@
 - Поддержана классификация `m.room.message`, замен `m.replace`, `m.room.member`,
   `m.room.name`, `m.room.topic`, `m.room.redaction` и `m.reaction`. Неизвестные
   типы и `m.room.encrypted` сохраняются в `events`, но не получают проекцию.
+- Задача 22 расширила проекцию импортных `m.room.message` без изменения live
+  пути: `content.mentions: [external_id]` резолвит/создаёт участников и пишет
+  `mentions(event_id, participant_id)` в той же TX; `content.
+  import_attachments: [{mxc, filename?, role?}]` вставляет несколько
+  `attachments` (`{event_id}:att:{index}`) через `core_media_map`→`files`.
+  Обычные события с одним `content.url`/`content.file.url` по-прежнему идут
+  прежним single-mxc путём (`{event_id}:{role}`). Импортёры (задача 22)
+  пишут provenance=`import` и сохраняют полный raw-объект в `events.json`
+  (неизвестные поля не теряются, аудит C8); подробности — [importers.md](importers.md).
 
 ## Транзакция и проекции
 

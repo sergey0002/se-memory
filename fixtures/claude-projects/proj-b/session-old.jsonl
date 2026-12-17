@@ -1,0 +1,2 @@
+{"type": "user", "uuid": "ou1", "sessionId": "session-old", "timestamp": "2026-12-16T09:00:00Z", "cwd": "/work/old", "message": {"role": "user", "content": "old question"}}
+{"type": "assistant", "uuid": "oa1", "sessionId": "session-old", "timestamp": "2026-12-16T09:00:01Z", "cwd": "/work/old", "message": {"role": "assistant", "model": "claude-opus", "content": [{"type": "text", "text": "old answer"}]}}

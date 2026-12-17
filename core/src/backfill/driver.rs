@@ -142,6 +142,12 @@ pub trait BackfillBatchSink: Send + Sync {
     async fn backoff(&self, message: &str) {
         self.progress(message).await;
     }
+
+    /// Importer drivers may expose source/chat counters in job `stats`.
+    async fn record_import_summary(&self, _sources: u64, _chats: u64) {}
+
+    /// Record a non-fatal per-record import error in job `stats`.
+    async fn record_error(&self, _message: &str) {}
 }
 
 /// Connector driver lifecycle (FR-2.2, spec §12.2).
@@ -154,6 +160,19 @@ pub trait ConnectorDriver: Send + Sync {
     /// Local export directory for importer drivers. Cron gap-filling only
     /// schedules sources that expose local exports (importer driver v1).
     fn local_exports_dir(&self) -> Option<PathBuf> {
+        None
+    }
+
+    /// Provenance written by the orchestrator's batch sink. Default is the
+    /// task-21 `backfill` value; importer drivers override it with `import`.
+    fn backfill_provenance(&self) -> &'static str {
+        "backfill"
+    }
+
+    /// Optional overrides of the DB source used by `ingest` (task 22 Claude
+    /// sessions always live under the registry source `sessions:claude_code`
+    /// while the job/driver may use a different `source_id`).
+    fn ingest_source_id(&self) -> Option<String> {
         None
     }
 

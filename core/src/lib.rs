@@ -20,6 +20,7 @@ pub mod cli;
 pub mod config;
 pub mod db;
 pub mod hooks;
+pub mod importers;
 pub mod ingest;
 #[cfg(feature = "jira")]
 pub mod jira;
@@ -57,6 +58,10 @@ pub use cli::run_cli;
 pub use config::{AppConfig, DbDriver, JsonMode};
 pub use db::{DbPool, Dialect};
 pub use hooks::{HookEngine, HookEvent, HookPhase, HookRegistration, InternalHandler, OnError};
+pub use importers::{
+    IMPORT_PROVENANCE, ImportError, ImportKind, ImportOptions, ImportReport,
+    ImporterBackfillDriver, import_path, load_configured_importers,
+};
 pub use ingest::{HookDispatcher, Ingestor, NoopHookDispatcher, NormalizedEvent};
 pub use repo::{
     Hit, MessageFilters, Repository, SearchFilters, SearchMatch, SearchOutcome, SearchProvider,

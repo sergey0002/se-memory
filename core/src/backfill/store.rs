@@ -86,6 +86,16 @@ pub struct BackfillStats {
     /// Last error message, if any (informational; no secrets).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// Importer driver: parsed input files/exports (omitted when zero).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub sources: u64,
+    /// Importer driver: chats/sessions touched (omitted when zero).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub chats: u64,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 impl BackfillStats {

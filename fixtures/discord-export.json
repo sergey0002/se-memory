@@ -1,0 +1,132 @@
+{
+  "guild": {
+    "id": "g1",
+    "name": "Test Guild"
+  },
+  "channel": {
+    "id": "555",
+    "type": "GuildText",
+    "categoryId": "cat1",
+    "category": "Text Channels",
+    "name": "general",
+    "topic": "General talk"
+  },
+  "exportedAt": "2023-11-15T00:00:00Z",
+  "messageCount": 3,
+  "messages": [
+    {
+      "id": "9001",
+      "type": "Default",
+      "timestamp": "2023-11-14T22:13:20.000+00:00",
+      "timestampEdited": null,
+      "isPinned": false,
+      "content": "Hello world",
+      "author": {
+        "id": "alice",
+        "name": "alice",
+        "nickname": "Alice",
+        "isBot": false
+      },
+      "attachments": [
+        {
+          "id": "a1",
+          "url": "attachments/note.txt",
+          "localPath": "attachments/note.txt",
+          "fileName": "note.txt",
+          "fileSizeBytes": 11,
+          "contentType": "text/plain"
+        },
+        {
+          "id": "a2",
+          "url": "https://cdn.example/remote.png",
+          "fileName": "remote.png",
+          "contentType": "image/png"
+        }
+      ],
+      "embeds": [],
+      "reactions": [],
+      "mentions": []
+    },
+    {
+      "id": "9002",
+      "type": "Default",
+      "timestamp": "2023-11-14T22:13:21.000+00:00",
+      "timestampEdited": "2023-11-14T22:14:00.000+00:00",
+      "content": "Reply with embed",
+      "author": {
+        "id": "bob",
+        "name": "bob",
+        "nickname": "Bob",
+        "isBot": false
+      },
+      "attachments": [],
+      "embeds": [
+        {
+          "title": "Embed title",
+          "description": "Embed desc",
+          "url": "https://example.com"
+        }
+      ],
+      "reactions": [
+        {
+          "emoji": {
+            "name": "👍"
+          },
+          "count": 2,
+          "users": [
+            {
+              "id": "bob",
+              "name": "bob",
+              "nickname": "Bob"
+            },
+            {
+              "id": "carol",
+              "name": "carol",
+              "nickname": "Carol"
+            }
+          ]
+        }
+      ],
+      "mentions": [
+        {
+          "id": "bob",
+          "name": "bob",
+          "nickname": "Bob",
+          "isBot": false
+        }
+      ],
+      "reference": {
+        "messageId": "9001",
+        "channelId": "555",
+        "guildId": "g1"
+      },
+      "customUnknown": {
+        "x": 1
+      }
+    },
+    {
+      "id": "9003",
+      "type": "Default",
+      "timestamp": "2023-11-14T22:13:22.000+00:00",
+      "content": "",
+      "author": {
+        "id": "alice",
+        "name": "alice",
+        "nickname": "Alice",
+        "isBot": false
+      },
+      "attachments": [
+        {
+          "id": "a3",
+          "url": "attachments/pic.bin",
+          "localPath": "attachments/pic.bin",
+          "fileName": "pic.bin",
+          "contentType": "image/png"
+        }
+      ],
+      "embeds": [],
+      "reactions": [],
+      "mentions": []
+    }
+  ]
+}
