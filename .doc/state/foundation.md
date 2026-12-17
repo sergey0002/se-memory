@@ -312,3 +312,9 @@ Ctrl-C/shutdown) покрыты интеграционным smoke с реаль
 - **Backfill/import orchestration** — задачи 21/22; ingest API готов, CLI всё
   ещё заглушки до подключения этих задач.
 - **tracing-appender** — не подключён сознательно (см. «Единый лог»).
+
+## Сборка Cargo и обслуживание диска
+
+- `Cargo.toml`: `[profile.dev]`/`[profile.test]` — `debug = 0`, `incremental = false`; `.cargo/config.toml`: `jobs = 2`. Цель — меньше писать в `target/` и `ext4.vhdx` на WSL.
+- Зависимости уже в локальном кэше Cargo; при неизменном `Cargo.lock` допустимы `cargo test --offline --locked` и точечные `--test <target>`.
+- Регламент очистки `target/` и `tmp/` для агентов — в [AGENTS.md](../../AGENTS.md): проверять `du -sh target tmp`, удалять старые `*-target`/worktree после задачи, полные прогоны — только финально.
