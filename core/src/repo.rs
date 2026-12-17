@@ -1182,7 +1182,7 @@ impl<'a> Repository<'a> {
         let limit = filters.limit.unwrap_or(50).clamp(1, 1000);
         let sql = match dialect {
             Dialect::Sqlite => format!(
-                "SELECT m.event_id, bm25(messages_fts) AS score, m.text_body FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid WHERE messages_fts MATCH {} AND NOT m.is_deleted AND ({} IS NULL OR m.chat_id = {}) AND ({} IS NULL OR EXISTS (SELECT 1 FROM project_chats pc WHERE pc.chat_id = m.chat_id AND pc.project_id = {})) AND ({} IS NULL OR m.origin_server_ts >= {}) AND ({} IS NULL OR m.origin_server_ts <= {}) ORDER BY score LIMIT {}",
+                "SELECT m.event_id, bm25(messages_fts) AS score, COALESCE(NULLIF(m.normalized_body, ''), m.text_body) AS body FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid WHERE messages_fts MATCH {} AND NOT m.is_deleted AND ({} IS NULL OR m.chat_id = {}) AND ({} IS NULL OR EXISTS (SELECT 1 FROM project_chats pc WHERE pc.chat_id = m.chat_id AND pc.project_id = {})) AND ({} IS NULL OR m.origin_server_ts >= {}) AND ({} IS NULL OR m.origin_server_ts <= {}) ORDER BY score LIMIT {}",
                 dialect.placeholder(1),
                 dialect.placeholder(2),
                 dialect.placeholder(3),
@@ -1196,7 +1196,7 @@ impl<'a> Repository<'a> {
             ),
             Dialect::Postgres => {
                 "WITH q AS (SELECT plainto_tsquery('russian', $1) || plainto_tsquery('english', $1) AS query) \
-                 SELECT m.event_id, ts_rank(m.text_search, q.query)::double precision AS score, m.text_body \
+                 SELECT m.event_id, ts_rank(m.text_search, q.query)::double precision AS score, COALESCE(NULLIF(m.normalized_body, ''), m.text_body) AS body \
                  FROM messages m CROSS JOIN q WHERE m.text_search @@ q.query AND NOT m.is_deleted \
                  AND ($2 IS NULL OR m.chat_id = $3) \
                  AND ($4 IS NULL OR EXISTS (SELECT 1 FROM project_chats pc WHERE pc.chat_id = m.chat_id AND pc.project_id = $5)) \
@@ -1206,7 +1206,7 @@ impl<'a> Repository<'a> {
                     .to_string()
             }
             Dialect::MySql => format!(
-                "SELECT m.event_id, MATCH(m.text_body) AGAINST ({} IN NATURAL LANGUAGE MODE) AS score, m.text_body FROM messages m WHERE MATCH(m.text_body) AGAINST ({} IN NATURAL LANGUAGE MODE) AND NOT m.is_deleted AND ({} IS NULL OR m.chat_id = {}) AND ({} IS NULL OR EXISTS (SELECT 1 FROM project_chats pc WHERE pc.chat_id = m.chat_id AND pc.project_id = {})) AND ({} IS NULL OR m.origin_server_ts >= {}) AND ({} IS NULL OR m.origin_server_ts <= {}) ORDER BY score DESC LIMIT {}",
+                "SELECT m.event_id, GREATEST(CASE WHEN (m.normalized_body IS NULL OR m.normalized_body = '') THEN MATCH(m.text_body) AGAINST ({} IN NATURAL LANGUAGE MODE) ELSE 0 END, CASE WHEN (m.normalized_body IS NOT NULL AND m.normalized_body <> '') THEN MATCH(m.normalized_body) AGAINST ({} IN NATURAL LANGUAGE MODE) ELSE 0 END) AS score, COALESCE(NULLIF(m.normalized_body, ''), m.text_body) AS body FROM messages m WHERE (((m.normalized_body IS NULL OR m.normalized_body = '') AND MATCH(m.text_body) AGAINST ({} IN NATURAL LANGUAGE MODE)) OR ((m.normalized_body IS NOT NULL AND m.normalized_body <> '') AND MATCH(m.normalized_body) AGAINST ({} IN NATURAL LANGUAGE MODE))) AND NOT m.is_deleted AND ({} IS NULL OR m.chat_id = {}) AND ({} IS NULL OR EXISTS (SELECT 1 FROM project_chats pc WHERE pc.chat_id = m.chat_id AND pc.project_id = {})) AND ({} IS NULL OR m.origin_server_ts >= {}) AND ({} IS NULL OR m.origin_server_ts <= {}) ORDER BY score DESC LIMIT {}",
                 dialect.placeholder(1),
                 dialect.placeholder(2),
                 dialect.placeholder(3),
@@ -1217,7 +1217,9 @@ impl<'a> Repository<'a> {
                 dialect.placeholder(8),
                 dialect.placeholder(9),
                 dialect.placeholder(10),
-                dialect.placeholder(11)
+                dialect.placeholder(11),
+                dialect.placeholder(12),
+                dialect.placeholder(13)
             ),
         };
         let rows: Vec<SearchRow> = match self.pool {
@@ -1256,6 +1258,8 @@ impl<'a> Repository<'a> {
                 sqlx::query_as(&sql)
                     .bind(query)
                     .bind(query)
+                    .bind(query)
+                    .bind(query)
                     .bind(filters.chat_id.as_deref())
                     .bind(filters.chat_id.as_deref())
                     .bind(filters.project_id.as_deref())
@@ -1282,8 +1286,8 @@ impl<'a> Repository<'a> {
         let pattern = format!("%{query}%");
         let sql = match dialect {
             Dialect::Postgres => {
-                "SELECT m.event_id, 0.0::double precision AS score, m.text_body FROM messages m \
-                 WHERE m.text_body ILIKE $1 AND NOT m.is_deleted \
+                "SELECT m.event_id, 0.0::double precision AS score, COALESCE(NULLIF(m.normalized_body, ''), m.text_body) AS body FROM messages m \
+                 WHERE COALESCE(NULLIF(m.normalized_body, ''), m.text_body) ILIKE $1 AND NOT m.is_deleted \
                  AND ($2 IS NULL OR m.chat_id = $3) \
                  AND ($4 IS NULL OR EXISTS (SELECT 1 FROM project_chats pc WHERE pc.chat_id = m.chat_id AND pc.project_id = $5)) \
                  AND ($6 IS NULL OR m.origin_server_ts >= $7) \
@@ -1292,7 +1296,7 @@ impl<'a> Repository<'a> {
                     .to_string()
             }
             Dialect::Sqlite | Dialect::MySql => format!(
-                "SELECT m.event_id, 0.0 AS score, m.text_body FROM messages m WHERE m.text_body LIKE {} AND NOT m.is_deleted AND ({} IS NULL OR m.chat_id = {}) AND ({} IS NULL OR EXISTS (SELECT 1 FROM project_chats pc WHERE pc.chat_id = m.chat_id AND pc.project_id = {})) AND ({} IS NULL OR m.origin_server_ts >= {}) AND ({} IS NULL OR m.origin_server_ts <= {}) ORDER BY m.origin_server_ts DESC LIMIT {}",
+                "SELECT m.event_id, 0.0 AS score, COALESCE(NULLIF(m.normalized_body, ''), m.text_body) AS body FROM messages m WHERE COALESCE(NULLIF(m.normalized_body, ''), m.text_body) LIKE {} AND NOT m.is_deleted AND ({} IS NULL OR m.chat_id = {}) AND ({} IS NULL OR EXISTS (SELECT 1 FROM project_chats pc WHERE pc.chat_id = m.chat_id AND pc.project_id = {})) AND ({} IS NULL OR m.origin_server_ts >= {}) AND ({} IS NULL OR m.origin_server_ts <= {}) ORDER BY m.origin_server_ts DESC LIMIT {}",
                 dialect.placeholder(1),
                 dialect.placeholder(2),
                 dialect.placeholder(3),

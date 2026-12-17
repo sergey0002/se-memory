@@ -406,7 +406,7 @@ async fn sqlite_schema_repositories_fts_and_fallback() {
     let config = sqlite_config(&dir.join("schema.sqlite"));
     let pool = db::connect_with_env(&config, &|_| None).await.unwrap();
     let applied = db::migrate(&pool, &migration_dir()).await.unwrap();
-    assert_eq!(applied.len(), 6);
+    assert_eq!(applied.len(), 7);
     assert_eq!(
         applied,
         [
@@ -416,6 +416,7 @@ async fn sqlite_schema_repositories_fts_and_fallback() {
             "0004_common_ai_queue_locks.sql",
             "0005_common_session_memory.sql",
             "00000001_sqlite_messages_fts.sql",
+            "00000002_sqlite_messages_fts_normalized.sql",
         ]
     );
     assert!(

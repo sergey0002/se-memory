@@ -1211,6 +1211,47 @@ impl<'a> SessionRegistry<'a> {
         Ok(row.map(session_from_row))
     }
 
+    /// Resolve a session by external session id when it is unique across
+    /// harnesses. Returns `None` when no row matches or when it is ambiguous.
+    pub async fn find_session_by_external_any(
+        &self,
+        external_session_id: &str,
+    ) -> Result<Option<AgentSession>, SessionError> {
+        let dialect = self.pool.dialect();
+        let sql = format!(
+            "SELECT {SESSION_COLUMNS} FROM agent_sessions WHERE external_session_id = {} ORDER BY created_at LIMIT 2",
+            p(dialect, 1)
+        );
+        let rows: Vec<SessionRow> = match self.pool {
+            DbPool::Sqlite(pool) => sqlx::query(&sql)
+                .bind(external_session_id)
+                .fetch_all(pool)
+                .await?
+                .into_iter()
+                .map(|row| decode_session_row!(row))
+                .collect::<Result<Vec<_>, sqlx::Error>>()?,
+            DbPool::Postgres(pool) => sqlx::query(&sql)
+                .bind(external_session_id)
+                .fetch_all(pool)
+                .await?
+                .into_iter()
+                .map(|row| decode_session_row!(row))
+                .collect::<Result<Vec<_>, sqlx::Error>>()?,
+            DbPool::MySql(pool) => sqlx::query(&sql)
+                .bind(external_session_id)
+                .fetch_all(pool)
+                .await?
+                .into_iter()
+                .map(|row| decode_session_row!(row))
+                .collect::<Result<Vec<_>, sqlx::Error>>()?,
+        };
+        if rows.len() == 1 {
+            Ok(Some(session_from_row(rows.into_iter().next().unwrap())))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub async fn find_session_by_chat(
         &self,
         chat_id: &str,

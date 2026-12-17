@@ -2,7 +2,7 @@
 
 **Правило:** файлы в этом каталоге всегда отражают *фактическое* состояние кода в репозитории, а не планы из `.doc/plan/`. Если код изменился — обнови соответствующий state-файл в том же коммите. Не пиши сюда то, чего в коде нет: нереализованное помечай явно как «не реализовано» со ссылкой на задачу плана.
 
-**Обновлено:** задачи 05–14 (CS ingest, HS-shim, Hook Engine, plugin loader, Plugin API/mapper, demo_echo, AI-клиент, AI-очередь/воркеры, declarative AI-плагин `ai_summarizer`), 15–16 (MCP core tools, проекты/статистика, declarative plugin-tools), 18 (сессионный слой/bindings/MCP scope), 21 (backfill jobs API, ConnectorDriver, cron gap-fill), 25 (модуль media) и 26 (Jira-коннектор: declarative-плагин + builtin polling driver), ветка `main`.
+**Обновлено:** задачи 05–14 (CS ingest, HS-shim, Hook Engine, plugin loader, Plugin API/mapper, demo_echo, AI-клиент, AI-очередь/воркеры, declarative AI-плагин `ai_summarizer`), 15–16 (MCP core tools, проекты/статистика, declarative plugin-tools), 18 (сессионный слой/bindings/MCP scope), 19 (JSONL-tailer, tool-noise, токены/salience, протокол сжатия), 21 (backfill jobs API, ConnectorDriver, cron gap-fill), 25 (модуль media) и 26 (Jira-коннектор: declarative-плагин + builtin polling driver), ветка `main`.
 
 ## Домены
 
@@ -11,7 +11,8 @@
 | [foundation.md](foundation.md) | Workspace, конфиг, логирование, CLI, bootstrap, запуск, тесты | Реализовано в задаче 01; обновлено в 02–03 |
 | [storage.md](storage.md) | SQL-слой: `DbPool` (SQLite/PostgreSQL/MySQL), `Dialect`, пулы, `after_connect`, раннер миграций с checksum, CI-матрица | Реализовано в задачах 02–03 |
 | [schema.md](schema.md) | Таблицы ядра, backend FTS, репозитории и SearchProvider; привязки проектов/пересчёт `messages.project_id`; миграция сессионного слоя | Реализовано в задаче 03; проектные привязки/stats — задача 16; сессионные таблицы — 18 ([sessions.md](sessions.md)); Plugin API — [plugin-api.md](plugin-api.md) |
-| [sessions.md](sessions.md) | Сессионный слой: миграция 0005 (agent_sessions/session_bindings/notes/checkpoints/summary/leases/cursors), реестр сессий и bindings, MCP scope B/C/A, `session_whoami` | Реализовано в задаче 18; tailer/сжатие (19) и session-tools/leases API (20) отложены |
+| [sessions.md](sessions.md) | Сессионный слой: миграция 0005 (agent_sessions/session_bindings/notes/checkpoints/summary/leases/cursors), реестр сессий и bindings, MCP scope B/C/A, `session_whoami` | Реализовано в задаче 18; tailer/сжатие (19) — [tailer.md](tailer.md); session-tools/leases API (20) отложены |
+| [tailer.md](tailer.md) | JSONL-парсер Claude/Codex, polling-tailer и `core_file_cursors`, tool-noise → `normalized_body`, FTS-миграции 00000002, `TokenEstimator`/salience, HTTP-протокол сжатия (`/sessions/{id}/checkpoint|compaction`, hook additionalContext), fallback gap | Реализовано в задаче 19 |
 | [ingest.md](ingest.md) | Matrix-нормализация, транзакционная запись, проекции и hook seam | Реализовано в задаче 04 |
 | [hooks.md](hooks.md) | Hook Engine: реестр internal/preprocessor bindings, фазы, ошибки и аудит; declarative AI bindings исполняются очередью (13) | Реализовано в задаче 08; AI queue execution — 13 |
 | [plugins.md](plugins.md) | Plugin kinds, manifest, compile/runtime gates, AST prefix guard, config и lifecycle CLI; builtin demo_echo + declarative MCP-tools (task 16) + declarative AI-плагин `ai_summarizer` (task 14: manifest/config/migrations/prompt/hook/schema) | Реализовано в задачах 09–11, 14, 16 (schemas — 10, demo_echo — 11); AI execution (13) — [ai.md](ai.md) |

@@ -669,7 +669,11 @@ fn serve(config_path: &std::path::Path) -> i32 {
             plugin_tool_registry.clone(),
         )
     });
-    let api_app = crate::backfill::api::router(orchestrator.clone(), bearer_token);
+    let tailer_config = config.tailer.clone();
+    let tailer_enabled = tailer_config.enabled;
+    let api_app = crate::backfill::api::router(orchestrator.clone(), bearer_token.clone()).merge(
+        crate::session_protocol::router(shared_pool.clone(), bearer_token, tailer_config.clone()),
+    );
 
     tracing::info!(
         plugin = %"core",
@@ -713,6 +717,12 @@ fn serve(config_path: &std::path::Path) -> i32 {
                 })
                 .await
         });
+        let tailer_task = if tailer_enabled {
+            let tailer = crate::tailer::Tailer::new((*shared_pool).clone(), tailer_config.clone());
+            Some(tailer.spawn(shutdown_rx.clone()))
+        } else {
+            None
+        };
         let worker_orchestrator = orchestrator.clone();
         let worker_shutdown = shutdown_rx.clone();
         let worker_task = tokio::spawn(async move {
@@ -741,6 +751,9 @@ fn serve(config_path: &std::path::Path) -> i32 {
             })
             .await;
         let _ = shutdown_tx.send(true);
+        if let Some(task) = tailer_task {
+            let _ = task.await;
+        }
         #[cfg(feature = "mcp")]
         if let Some(task) = mcp_task
             && let Ok(Err(err)) = task.await

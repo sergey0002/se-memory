@@ -67,3 +67,18 @@ connectors:
     enabled: false                   # opt-in polling driver (no webhook in MVP)
     source_id: jira_main
     plugin: jira_connector
+
+# JSONL transcript tailer (task 19). Portable polling watcher; missing
+# directories are skipped safely. Normalization budgets apply to
+# messages.normalized_body / FTS; full text stays in events.json.
+tailer:
+  enabled: true
+  poll_interval_ms: 1000
+  claude_projects_dir: "~/.claude/projects"
+  codex_sessions_dir: "~/.codex/sessions"
+  normalization:
+    dump_budget_chars: 4096
+    test_log_budget_chars: 3000
+    tool_args_budget_chars: 500
+    repeated_min_chars: 1024
+  max_line_bytes: 16777216

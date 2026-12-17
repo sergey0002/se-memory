@@ -1,6 +1,6 @@
 # Foundation: workspace, конфиг, лог, CLI, bootstrap (задача 01, M0)
 
-**Обновлено:** задача 01 (M0, скелет репозитория); сведения о SQL-слое актуализированы после задачи 02, см. [storage.md](storage.md); задачи 09–11, 13–16 (плагины, AI-очередь/ai_summarizer, MCP core/plugin tools), 18 (сессионный слой/bindings), 21 и 26 (Jira-плагин + polling driver) отражены ниже.
+**Обновлено:** задача 01 (M0, скелет репозитория); сведения о SQL-слое актуализированы после задачи 02, см. [storage.md](storage.md); задачи 09–11, 13–16 (плагины, AI-очередь/ai_summarizer, MCP core/plugin tools), 18 (сессионный слой/bindings), 19 (JSONL-tailer/протокол сжатия), 21 и 26 (Jira-плагин + polling driver) отражены ниже.
 Фактическое состояние кода; планы — в `.doc/plan/`, здесь только реализованное
 и явно помеченное нереализованное.
 
@@ -38,6 +38,7 @@
 | `core/src/mcp/` | rmcp-сервер (stdio + Streamable HTTP с bearer и per-session bindings `/mcp/s/{token}`), read-only core tools v1 (12 шт., включая `session_whoami`), `get_project_stats`, динамические plugin-tools, read-side SQL/SearchProvider-интеграция задач 15–16/18; см. [mcp.md](mcp.md) и [sessions.md](sessions.md). |
 | `core/src/jira.rs` | Builtin polling driver задачи 26 (feature `jira`): `JiraClient`/`JiraSettings`/`JiraAuth`, `JiraConnectorDriver` (`ConnectorDriver`), JQL-пагинация, ingest issue/комментариев/статуса/вложений в CAS, запись свойств через `PluginApi`, курсор per-issue, polling-loop с backoff/shutdown; см. [jira.md](jira.md). |
 | `core/src/backfill/` | Backfill API (`api_port`, bearer), `ConnectorDriver`/режимы `driver.yaml`, fixture и mautrix драйверы, персистентная очередь с `job_cursor`/`chats.backfill_cursor`, `batch_pause_ms`, cron gap-fill и `core/tests/backfill_jobs.rs` задачи 21; см. [backfill.md](backfill.md). |
+| `core/src/{transcript,tailer,tool_noise,tokens,session_protocol}.rs` | JSONL-парсер Claude/Codex, polling-tailer с курсорами `core_file_cursors`, tool-noise → `normalized_body`, `TokenEstimator`/salience и HTTP-протокол сжатия (checkpoint/compaction/hook additionalContext); см. [tailer.md](tailer.md). |
 | `tests/cli.rs` | Интеграционные тесты реального бинаря. |
 | `config.yaml` | Конфиг по §17, без секретов (только имена env-переменных). |
 | `core/migrations/{common,sqlite,postgres,mysql}/` | Common core schema (`0001`/`0002` задачи 03, `0003`/`0004` AI-очереди задачи 13, `0005` сессионного слоя задачи 18) и per-backend FTS migrations из задачи 03; раннер миграций реализован в задаче 02. |
@@ -92,9 +93,11 @@ Builtin-плагины по аудиту A1 будут жить модулями
 (mcp/kv/vectorizer/semantic/graph/media/graph_backend), `builtin_plugins`
 (явный opt-in список compiled builtin plugins), `hooks`
 (pre_commit_timeout_ms, default_on_error), `backfill` (cron, batch_pause_ms),
-`logging` (file, level, rotate_mb, keep_files), `plugins_dir`, `connectors_dir`,
-`connectors.jira` (`enabled: false`, `source_id: jira_main`, `plugin: jira_connector`; задача 26),
-`files_dir` (local media CAS root, default `data/files`; see
+`logging` (file, level, rotate_mb, keep_files), `tailer` (enabled, poll_interval_ms,
+claude_projects_dir, codex_sessions_dir, normalization budgets, max_line_bytes;
+дефолт `enabled=false`, в корневом `config.yaml` явно `true` — см. [tailer.md](tailer.md)),
+`plugins_dir`, `connectors_dir`, `connectors.jira` (`enabled: false`, `source_id: jira_main`,
+`plugin: jira_connector`; задача 26), `files_dir` (local media CAS root, default `data/files`; see
 [hs-shim.md](hs-shim.md)).
 
 - **Секреты в файле не живут**: поля `*_env` хранят только *имена* переменных
@@ -183,7 +186,7 @@ Builtin-плагины по аудиту A1 будут жить модулями
 
 | Подкоманда | Поведение сейчас |
 |---|---|
-| `serve [--config <path>]` (дефолт `config.yaml`) | Читает YAML, bootstrap валидирует конфиг, ставит лог, подключает/мигрирует БД, сканирует `connectors_dir`, загружает enabled-плагины (подписки хуков + declarative MCP-tools в общем registry; declarative AI-hooks `ai_summarizer` регистрируются очередью при готовом AI), поднимает объединённый Matrix CS/HS-shim router на `bind:appservice_port`, backfill API router на `bind:api_port` (задача 21, bearer обязателен всегда — даже при `modules.mcp=false`/без feature `mcp`; тот же `server.mcp_bearer_env`, без env — ошибка старта, код 1) и (при `modules.mcp` + feature `mcp`) MCP HTTP router `router_with_registry` на `bind:mcp_port` с тем же bearer и plugin-tools из registry; загружает `driver.yaml` коннекторов, восстанавливает прерванные backfill-джобы, запускает worker и cron-gap-fill (если `backfill.cron` задан/валиден, иначе ошибка старта), CAS root берёт из `files_dir`; при сборке с `--features media` и `modules.media=true` регистрирует post-commit обработчик `attachment.stored`; при feature `jira` и `connectors.jira.enabled=true` (плагин enabled + креды env) запускает polling-loop Jira с graceful stop, без env пишет warn и не падает (задача 26); обслуживает запросы до Ctrl-C и выполняет graceful shutdown всех серверов/задач. Startup-ошибки — stderr и код 1. |
+| `serve [--config <path>]` (дефолт `config.yaml`) | Читает YAML, bootstrap валидирует конфиг, ставит лог, подключает/мигрирует БД, сканирует `connectors_dir`, загружает enabled-плагины (подписки хуков + declarative MCP-tools в общем registry; declarative AI-hooks `ai_summarizer` регистрируются очередью при готовом AI), поднимает объединённый Matrix CS/HS-shim router на `bind:appservice_port`, backfill API router на `bind:api_port` (задача 21, bearer обязателен всегда — даже при `modules.mcp=false`/без feature `mcp`; тот же `server.mcp_bearer_env`, без env — ошибка старта, код 1) и (при `modules.mcp` + feature `mcp`) MCP HTTP router `router_with_registry` на `bind:mcp_port` с тем же bearer и plugin-tools из registry; загружает `driver.yaml` коннекторов, восстанавливает прерванные backfill-джобы, запускает worker и cron-gap-fill (если `backfill.cron` задан/валиден, иначе ошибка старта), CAS root берёт из `files_dir`; при сборке с `--features media` и `modules.media=true` регистрирует post-commit обработчик `attachment.stored`; при feature `jira` и `connectors.jira.enabled=true` (плагин enabled + креды env) запускает polling-loop Jira с graceful stop, без env пишет warn и не падает (задача 26); при `tailer.enabled=true` запускает polling-watcher JSONL (задача 19), а на `api_port` вместе с backfill API смонтированы `/sessions/{id}/checkpoint|compaction|post-compact-context` и `/hooks/session-start` (та же bearer-auth, см. [tailer.md](tailer.md)); обслуживает запросы до Ctrl-C и выполняет graceful shutdown всех серверов/задач. Startup-ошибки — stderr и код 1. |
 | `mcp [--config <path>]` | Только при feature `mcp`: подключает/мигрирует БД, загружает enabled-плагины и их declarative MCP-tools, обслуживает read-only core tools + plugin-tools по stdio (rmcp); bearer не нужен; variant-C env `CHATSINK_SESSION_ID` + `CHATSINK_SESSION_TOKEN` (алиас `CHATSINK_SESSION_BINDING_TOKEN`) при задании валидируется на старте и на каждом вызове (невалидный/отозванный — код 1/ошибка tool), без env скоупа нет; выход по EOF с кодом 0. |
 | `install-plugin <path> [--config <path>]` | Устанавливает каталог через SQL lifecycle loader задачи 09; ошибки операции — код 1. |
 | `list-plugins [--config <path>]` | Выводит установленные плагины, версии, schema_version и enabled. |
@@ -234,15 +237,15 @@ api_port=8085 mcp_port=8090`), SIGINT → строка shutdown, код 0.
 
 ## Тесты
 
-Всего **378** при дефолтных фичах (`ai`+`mcp`+`jira`): 174 unit в `core`
-(включая `ai_queue::tests`, `backfill::cron`, `jira::tests` и `cli::tests`
-fail-closed stdio-env) + 204 интеграционных (12 `tests/cli.rs`, 15 `ai_client`,
-28 `ai_queue`, 5 `ai_summarizer`, 16 `backfill_jobs`, 8 `cs_ingest`,
-2 env-gated DB smoke, 6 `demo_plugin`, 17 `hooks`, 4 `hs_shim`, 4 `ingest`,
-15 `jira_connector`, 1 `logging_init`, 7 `mcp_core`, 7 `mcp_plugin_tools`,
-6 `mcp_projects`, 15 `plugin_mapper`, 24 `plugins_lifecycle`, 3 `schema`,
-9 `sessions_registry`). Doc-тестов нет.
-`cargo test --features media` — **398** (183 unit + 215 интеграционных,
+Всего **394** при дефолтных фичах (`ai`+`mcp`+`jira`): 180 unit в `core`
+(включая `ai_queue::tests`, `backfill::cron`, `jira::tests`, tool_noise/tailer
+unit и `cli::tests` fail-closed stdio-env) + 214 интеграционных (12 `tests/cli.rs`,
+15 `ai_client`, 28 `ai_queue`, 5 `ai_summarizer`, 16 `backfill_jobs`,
+8 `cs_ingest`, 2 env-gated DB smoke, 6 `demo_plugin`, 17 `hooks`, 4 `hs_shim`,
+4 `ingest`, 15 `jira_connector`, 10 `jsonl_tailer`, 1 `logging_init`, 7 `mcp_core`,
+7 `mcp_plugin_tools`, 6 `mcp_projects`, 15 `plugin_mapper`, 24 `plugins_lifecycle`,
+3 `schema`, 9 `sessions_registry`). Doc-тестов нет.
+`cargo test --features media` — **414** (189 unit + 225 интеграционных,
 включая 11 `media_module`). `--no-default-features` отключает
 `mcp`-unit/`mcp_core`/`mcp_*`, CLI-тест stdio и cfg-тесты `ai`/`mcp`;
 `--all-features` проверяется CI. cfg-тесты `compiled_modules` проверяют
