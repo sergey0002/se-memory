@@ -128,7 +128,8 @@ resolver features); схема должна описывать и структу
   `[demo_echo_seen_messages]`, hooks `message.created` pre_commit/internal с
   `on_error: rollback` и post_commit/internal, `config_schema:
   config.schema.json`), `config.yaml` (`defaults.fail_on_text: "BOOM"`) и
-  `config.schema.json` (defaults + sources/chats/projects overrides),
+  `config.schema.json` (defaults-only: per-source/chat/project overrides не
+  поддерживаются и отклоняются схемой),
   `migrations/install.sql` (таблица `demo_echo_seen_messages(event_id,
   chat_id, text_prefix, created_at)`) / `uninstall.sql` (`DROP TABLE IF EXISTS
   demo_echo_seen_messages`) и `README.md`. Каталог остаётся data-only.
@@ -170,10 +171,12 @@ install и list на временном config/DB. `core/tests/demo_plugin.rs` (
 SQLite) проверяет `plugins/demo_echo`: manifest/pre+post hooks, builtin opt-in
 (`BuiltinNotEnabled` для install и `load_enabled` без `builtin_plugins`,
 восстановление подписок с opt-in), install → ingest/ingest_send → строка в
-`demo_echo_seen_messages` и лог `plugin=demo_echo hook=message.created`, `BOOM`
-→ rollback всего батча (`events=0`), `core_hook_failures rolled_back=true` и
-лог с `plugin=demo_echo`, uninstall удаляет только таблицу плагина (чужая
-таблица цела), снимает хуки и повторная установка чистая.
+`demo_echo_seen_messages` (включая обрезку `text_prefix` до 64 символов) и
+post-commit-строка лога `plugin=demo_echo hook=message.created`, `BOOM` →
+rollback всего батча (`events=0`), `core_hook_failures rolled_back=true` и
+лог с `plugin=demo_echo` (включая сценарий через `ingest_send`), uninstall
+удаляет только таблицу плагина (чужая таблица цела), снимает хуки и
+повторная установка чистая.
 PostgreSQL/MySQL plugin lifecycle пока не имеют отдельных env-gated smoke
 тестов; MySQL implicit commit отмечен выше.
 

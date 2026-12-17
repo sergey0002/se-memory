@@ -14,7 +14,7 @@
 | [ingest.md](ingest.md) | Matrix-нормализация, транзакционная запись, проекции и hook seam | Реализовано в задаче 04 |
 | [hooks.md](hooks.md) | Hook Engine: реестр internal/preprocessor bindings, фазы, ошибки и аудит | Реализовано в задаче 08; AI queue execution отложен |
 | [plugins.md](plugins.md) | Plugin kinds, manifest, compile/runtime gates, AST prefix guard, config и lifecycle CLI; builtin demo_echo | Реализовано в задачах 09–11 (schemas — 10, demo_echo — 11); AI execution и MCP-tools отложены |
-| [plugin-api.md](plugin-api.md) | PluginApi, declarative mapper `schemas/*.yaml`, transforms, template query engine (аудит A6) и интеграция с loader/HookEngine | Реализовано в задаче 10; AI-очередь 13, kv/graph 23/24, MCP-tools 16 и демо-плагин 11 отложены |
+| [plugin-api.md](plugin-api.md) | PluginApi, declarative mapper `schemas/*.yaml`, transforms, template query engine (аудит A6) и интеграция с loader/HookEngine | Реализовано в задаче 10 (демо-плагин 11 — [plugins.md](plugins.md)); AI-очередь 13, kv/graph 23/24 и MCP-tools 16 отложены |
 | [matrix-cs-ingest.md](matrix-cs-ingest.md) | CS API sink, appservice auth/registry и идемпотентность send | Реализовано в задаче 05 |
 | [hs-shim.md](hs-shim.md) | Matrix homeserver shim, media upload/download и локальный CAS; живой mautrix-гейт | Shim реализован в задаче 06; фаза A ожидает стенд задачи 07 |
 | [media.md](media.md) | Опциональный модуль `media`: feature flag, WebP-превью, метаданные и post-commit триггер `attachment.stored` | Реализовано в задаче 25; ffmpeg/видео duration и транскрипция не входят |

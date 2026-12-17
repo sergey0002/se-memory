@@ -210,12 +210,12 @@ api_port=8085 mcp_port=8090`), SIGINT → строка shutdown, код 0.
 
 ## Тесты
 
-Всего **256** при дефолтных фичах (`ai`+`mcp`): 159 unit в `core` + 97
+Всего **262** при дефолтных фичах (`ai`+`mcp`): 159 unit в `core` + 103
 интеграционных (12 `tests/cli.rs`, 2 env-gated DB smoke, 8 `cs_ingest`,
-17 `hooks`, 4 `hs_shim`, 4 `ingest`, 1 `logging_init`, 7 `mcp_core`,
-15 `plugin_mapper`, 24 `plugins_lifecycle`, 3 `schema`). Doc-тестов нет.
-`cargo test --features media` — **276** (159+9 unit + 97 интеграционных,
-включая 11 `media_module`). `--no-default-features` отключает
+6 `demo_plugin`, 17 `hooks`, 4 `hs_shim`, 4 `ingest`, 1 `logging_init`,
+7 `mcp_core`, 15 `plugin_mapper`, 24 `plugins_lifecycle`, 3 `schema`).
+Doc-тестов нет. `cargo test --features media` — **282** (159+9 unit + 103
+базовых интеграционных + 11 `media_module`). `--no-default-features` отключает
 `mcp`-unit/`mcp_core`, CLI-тест stdio и cfg-тесты `ai`/`mcp`.
 `--all-features` проверяется CI; cfg-тесты `compiled_modules` проверяют
 включённые и выключенные `ai`/`mcp`/`kv`.

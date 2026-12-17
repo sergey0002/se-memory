@@ -141,7 +141,7 @@ impl InternalHandler for DemoEchoPostCommit {
             .or(event.event_id.as_deref());
         let chat_id = event.payload.get("chat_id").and_then(Value::as_str);
         tracing::info!(
-            plugin = DEMO_ECHO,
+            plugin = %DEMO_ECHO,
             hook = %event.name,
             event_id = ?event_id,
             chat_id = ?chat_id,

@@ -217,12 +217,11 @@ async fn install_ingest_writes_seen_row_and_post_commit_log() {
     );
     assert_eq!(hooks.subscribed_events().len(), 2);
 
+    let event_id = "$demo-ok";
+    let long_body = format!("{}unique-tail", "x".repeat(70));
+    assert!(long_body.chars().count() > 64);
     Ingestor::with_hooks(&db.pool, hooks)
-        .ingest(
-            SOURCE_ID,
-            "live",
-            &[normalized("$demo-ok", "hello demo echo")],
-        )
+        .ingest(SOURCE_ID, "live", &[normalized(event_id, &long_body)])
         .await
         .expect("ingest with demo_echo hooks");
 
@@ -232,17 +231,20 @@ async fn install_ingest_writes_seen_row_and_post_commit_log() {
     );
     let rows = seen_rows(&db.pool).await;
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].0, "$demo-ok");
+    assert_eq!(rows[0].0, event_id);
     assert_eq!(rows[0].1, ROOM_ID);
-    assert_eq!(rows[0].2, "hello demo echo");
+    assert_eq!(rows[0].2, "x".repeat(64));
+    assert_ne!(rows[0].2, long_body);
     assert!(!rows[0].3.is_empty());
 
     let output = logs();
-    assert!(
-        output.contains("plugin=demo_echo hook=message.created"),
-        "{output}"
-    );
-    assert!(output.contains("$demo-ok"), "{output}");
+    let line = output
+        .lines()
+        .find(|line| line.contains(event_id) && line.contains("demo_echo observed message"))
+        .unwrap_or_else(|| panic!("missing post-commit log for {event_id}:\n{output}"));
+    assert!(line.contains("plugin=demo_echo"), "{line}");
+    assert!(line.contains("hook=message.created"), "{line}");
+    assert!(!line.contains("plugin=\"demo_echo\""), "{line}");
     db.close().await;
 }
 
@@ -297,9 +299,27 @@ async fn boom_message_rolls_back_whole_batch_and_audits_failure() {
     assert_eq!(row.4, 1);
 
     let output = logs();
-    assert!(output.contains("plugin=demo_echo"), "{output}");
-    assert!(output.contains("hook=message.created"), "{output}");
-    assert!(output.contains("rolled_back=true"), "{output}");
+    let failure_line = output
+        .lines()
+        .find(|line| line.contains("$demo-boom") && line.contains("hook handler failed"))
+        .unwrap_or_else(|| panic!("missing rollback failure log for $demo-boom:\n{output}"));
+    assert!(failure_line.contains("plugin=demo_echo"), "{failure_line}");
+    assert!(
+        !failure_line.contains("plugin=\"demo_echo\""),
+        "{failure_line}"
+    );
+    assert!(
+        failure_line.contains("hook=message.created"),
+        "{failure_line}"
+    );
+    assert!(failure_line.contains("rolled_back=true"), "{failure_line}");
+    assert!(failure_line.contains("fail_on_text"), "{failure_line}");
+    assert!(
+        !output.lines().any(|line| {
+            line.contains("$demo-boom") && line.contains("demo_echo observed message")
+        }),
+        "rolled back message must not reach post-commit: {output}"
+    );
     db.close().await;
 }
 
@@ -477,6 +497,40 @@ async fn ingest_send_triggers_demo_hooks_once_per_transaction() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].0, "$demo-send");
     assert_eq!(rows[0].2, "sent through cs");
+
+    let boom = normalized("$demo-send-boom", "BOOM");
+    let boom_send = SendTxn {
+        token_hash: "demo-send-token".into(),
+        user_id: "@alice:example.org".into(),
+        room_id: ROOM_ID.into(),
+        event_type: "m.room.message".into(),
+        txn_id: "demo-send-boom-txn".into(),
+        event_id: Some(boom.event_id.clone()),
+    };
+    let error = ingestor
+        .ingest_send(SOURCE_ID, &boom, &boom_send)
+        .await
+        .expect_err("ingest_send BOOM must roll back");
+    assert!(error.to_string().contains("fail_on_text"), "{error}");
+    assert_eq!(
+        sqlite_scalar(&db.pool, "SELECT COUNT(*) FROM events").await,
+        1
+    );
+    let rows = seen_rows(&db.pool).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "$demo-send");
+    let DbPool::Sqlite(sqlite) = &db.pool else {
+        unreachable!("these tests use SQLite")
+    };
+    let failure: (String, String, Option<String>, i64) =
+        sqlx::query_as("SELECT hook, plugin, event_id, rolled_back FROM core_hook_failures")
+            .fetch_one(sqlite)
+            .await
+            .expect("ingest_send rollback audit row");
+    assert_eq!(failure.0, "message.created");
+    assert_eq!(failure.1, "demo_echo");
+    assert_eq!(failure.2.as_deref(), Some("$demo-send-boom"));
+    assert_eq!(failure.3, 1);
     db.close().await;
 }
 

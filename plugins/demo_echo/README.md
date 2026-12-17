@@ -15,6 +15,10 @@
   `rolled_back=true`.
 - `post_commit` на `message.created`: пишет в лог строку
   `plugin=demo_echo hook=message.created ...` для проверки grep-фильтра.
+- Конфиг `config.yaml` — **defaults-only**: builtin-хендлер читает только
+  `defaults.fail_on_text`; per-source/chat/project overrides не
+  поддерживаются, и `config.schema.json` их не допускает
+  (`additionalProperties: false`).
 
 ## Установка и удаление
 
