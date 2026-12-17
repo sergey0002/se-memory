@@ -17,3 +17,6 @@ hooks:
     on_error: continue
     handler: internal
 config_schema: config.schema.json
+mcp_tools:
+  - name: demo_echo_get_seen
+    handler: mcp/demo_echo_get_seen.yaml

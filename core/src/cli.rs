@@ -246,7 +246,14 @@ fn mcp_stdio(config_path: &std::path::Path) -> i32 {
         )
         .await
         .map_err(|error| error.to_string())?;
-        crate::mcp::ChatSinkMcp::run_stdio(Arc::new(pool)).await
+        let mut plugin_loader = crate::plugins::PluginLoader::new(pool.clone(), None);
+        crate::builtin_plugins::register_builtin_plugins(&mut plugin_loader);
+        plugin_loader
+            .load_enabled(std::path::Path::new(&config.plugins_dir), &config)
+            .await
+            .map_err(|error| format!("failed to load enabled plugins: {error}"))?;
+        let registry = plugin_loader.tool_registry();
+        crate::mcp::ChatSinkMcp::run_stdio_with_registry(Arc::new(pool), registry).await
     });
     match result {
         Ok(()) => 0,
@@ -396,6 +403,8 @@ fn serve(config_path: &std::path::Path) -> i32 {
         eprintln!("error: failed to load enabled plugins: {error}");
         return 1;
     }
+    #[cfg(feature = "mcp")]
+    let plugin_tool_registry = plugin_loader.tool_registry();
     // Task 25: optional media module subscribes to post-commit
     // `attachment.stored` and derives thumbnails/metadata asynchronously.
     // Compiled out entirely without `--features media`; runtime config can
@@ -427,7 +436,13 @@ fn serve(config_path: &std::path::Path) -> i32 {
         hooks,
     );
     #[cfg(feature = "mcp")]
-    let mcp_app = mcp_bearer.map(|token| crate::mcp::http::router(shared_pool.clone(), token));
+    let mcp_app = mcp_bearer.map(|token| {
+        crate::mcp::http::router_with_registry(
+            shared_pool.clone(),
+            token,
+            plugin_tool_registry.clone(),
+        )
+    });
 
     tracing::info!(
         plugin = %"core",

@@ -1,6 +1,6 @@
 # Plugin API и declarative mapper (задача 10, M2)
 
-**Обновлено:** 2026-12-17, ветка `feat/11-demo-plugin` (plugin_api — правки ревью задачи 10; статус demo_echo актуализирован после задачи 11).
+**Обновлено:** 2026-12-17, ветка `feat/16-projects-mcp` (задача 16: расширение `TemplateQuery` для plugin MCP-tools).
 Фактическое состояние; контракт задачи — `.doc/plan/se-memory/tasks/10-plugin-api-mapper.md`.
 
 ## Модуль и публичный API
@@ -159,7 +159,13 @@ mapping:
     условия — `ApiError::ScopeViolation`. Свои таблицы плагина этим фильтром не
     ограничиваются.
   - трансляция: SQLite/MySQL `?`, PostgreSQL `$1..$N`; `TemplateQuery::sql()`,
-    `bindings()`, `relations()` доступны для задачи 16.
+    `bindings()`, `relations()` доступны для задачи 16; дополнительно
+    `placeholders()` (имена `:name` по порядку использования),
+    `has_limit()` и `limit_placeholder()` (имя named-placeholder'а прямо из
+    AST `query.limit`, например `Some("limit")` для `LIMIT :limit`; литерал,
+    другой placeholder и выражения вроде `:limit + :other` дают `None`)
+    используются валидацией `plugin_tools` (обязательный именно
+    `LIMIT :limit`).
   - `execute(&DbPool)` выполняет на SQLite/PostgreSQL/MySQL (диалект должен
     совпадать); Row декодируется в JSON: SQLite — int/real/text/blob-hex/null;
     PostgreSQL/MySQL — int/real/bool/text/blob (BYTEA/BLOB → hex)/native JSON
@@ -167,7 +173,9 @@ mapping:
 - `PluginApi::query` использует этот же движок и строит `QueryScope` из
   дескриптора (manifest tables + schema tables) и `TaskContext.project_id()`;
   повторно используемая точка для plugin MCP-tools (задача 16) — `QueryScope`
-  + `TemplateQuery`.
+  + `TemplateQuery`; `plugin_tools::CompiledPluginTool` строит scope только из
+  `manifest.tables` (без project scope core-отношения недоступны) и исполняет
+  один SELECT/WITH с bind-параметрами.
 
 ## Интеграция
 
@@ -223,8 +231,12 @@ scope/locks.
   `ApiError::NotImplemented`, строк в `core_ai_tasks` не создаётся).
 - Модули `kv` (`KvStore`) и `graph` (`GraphStore`) — задачи 23/24; API отдаёт
   `None` без инъекции.
-- Реестр/исполнение plugin MCP-tools — задача 16 (движок `TemplateQuery` готов
-  к переиспользованию; YAML-формат MCP-шаблонов не изобретался).
+- Реестр/исполнение declarative plugin MCP-tools реализован задачей 16 в
+  отдельном модуле `core/src/plugin_tools.rs` поверх этого движка (свой SQL-
+  синтаксис не вводился): формат `mcp/<tool>.yaml`, валидация на load,
+  `PluginToolRegistry` в MCP `tools/list`/`tools/call`, demo tool
+  `demo_echo_get_seen`; ограничения и детали — [mcp.md](mcp.md). В этом
+  модуле `PluginApi::query` по-прежнему доступен плагинам для AI-чтения.
 - AI-суммаризатор — задача 14; демо-плагин `demo_echo` реализован задачей 11
   ([plugins.md](plugins.md)).
 - Живые PostgreSQL/MySQL тесты требуют env-gated переменных и в локальном

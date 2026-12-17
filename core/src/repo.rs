@@ -1130,7 +1130,7 @@ impl<'a> Repository<'a> {
     pub async fn list_messages(&self, filters: &MessageFilters) -> Result<Vec<Message>, RepoError> {
         let dialect = self.pool.dialect();
         let sql = format!(
-            "{MESSAGE_SELECT} WHERE ({} IS NULL OR chat_id = {}) AND ({} IS NULL OR project_id = {}) ORDER BY origin_server_ts, event_id LIMIT {}",
+            "{MESSAGE_SELECT} WHERE ({} IS NULL OR chat_id = {}) AND ({} IS NULL OR EXISTS (SELECT 1 FROM project_chats pc WHERE pc.chat_id = messages.chat_id AND pc.project_id = {})) ORDER BY origin_server_ts, event_id LIMIT {}",
             dialect.placeholder(1),
             dialect.placeholder(2),
             dialect.placeholder(3),

@@ -23,6 +23,7 @@ pub const MAX_HITS: i64 = 50;
 pub const MAX_CONTEXT: i64 = 50;
 pub const MAX_THREAD: i64 = 100;
 pub const MAX_PARTICIPANTS: i64 = 100;
+pub const MAX_TOP_CHATS: i64 = 10;
 
 const DEFAULT_FIELDS: &[&str] = &[
     "id",
@@ -171,10 +172,13 @@ pub struct SearchMessagesParams {
     pub limit: Option<i64>,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct GetContextParams {
     /// Event ID of the anchor message.
     pub event_id: String,
+    /// Optional project filter; the anchor chat must be linked to this project.
+    #[serde(default)]
+    pub project_id: Option<String>,
     /// Messages before the anchor; values above 50 are clamped to 50.
     #[serde(default)]
     pub before: Option<i64>,
@@ -183,10 +187,13 @@ pub struct GetContextParams {
     pub after: Option<i64>,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct GetThreadParams {
     /// Event ID of a message in the thread.
     pub event_id: String,
+    /// Optional project filter; the anchor chat must be linked to this project.
+    #[serde(default)]
+    pub project_id: Option<String>,
     /// Total result limit; values above 100 are clamped to 100.
     #[serde(default)]
     pub limit: Option<i64>,
@@ -198,19 +205,39 @@ pub struct GetCoverageParams {
     pub source_id: Option<String>,
     #[serde(default)]
     pub chat_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct ListParticipantsParams {
     pub chat_id: String,
+    /// Optional project filter; requires the chat to be linked to this project.
+    #[serde(default)]
+    pub project_id: Option<String>,
     /// Page size; values above 100 are clamped to 100.
     #[serde(default)]
     pub limit: Option<i64>,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct GetChatInfoParams {
     pub chat_id: String,
+    /// Optional project filter; the chat must be linked to this project.
+    #[serde(default)]
+    pub project_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct GetProjectStatsParams {
+    /// Project ID to aggregate.
+    pub project_id: String,
+    /// Inclusive lower bound for message origin_server_ts (ms).
+    #[serde(default, alias = "from_ts")]
+    pub from: Option<i64>,
+    /// Inclusive upper bound for message origin_server_ts (ms).
+    #[serde(default, alias = "to_ts")]
+    pub to: Option<i64>,
 }
 
 pub fn clamp_limit(limit: Option<i64>, default: i64, max: i64) -> i64 {
@@ -509,6 +536,14 @@ pub async fn get_context(pool: &DbPool, params: GetContextParams) -> Result<Valu
         .await?
         .filter(|message| !message.is_deleted)
         .ok_or_else(|| ToolError::not_found(format!("message not found: {}", params.event_id)))?;
+    if let Some(project_id) = params.project_id.as_deref()
+        && !store::chat_in_project(pool, &anchor.chat_id, project_id).await?
+    {
+        return Err(ToolError::not_found(format!(
+            "message not found in project: {}",
+            params.event_id
+        )));
+    }
     let mut before = if before_limit == 0 {
         Vec::new()
     } else {
@@ -555,6 +590,14 @@ pub async fn get_thread(pool: &DbPool, params: GetThreadParams) -> Result<Value,
         .await?
         .filter(|message| !message.is_deleted)
         .ok_or_else(|| ToolError::not_found(format!("message not found: {}", params.event_id)))?;
+    if let Some(project_id) = params.project_id.as_deref()
+        && !store::chat_in_project(pool, &anchor.chat_id, project_id).await?
+    {
+        return Err(ToolError::not_found(format!(
+            "message not found in project: {}",
+            params.event_id
+        )));
+    }
 
     // Walk reply_to links from the anchor up to the earliest available root.
     let mut chain: Vec<Message> = Vec::new();
@@ -571,6 +614,11 @@ pub async fn get_thread(pool: &DbPool, params: GetThreadParams) -> Result<Value,
         let Some(parent) = store::get_message(pool, &id).await? else {
             break;
         };
+        if let Some(project_id) = params.project_id.as_deref()
+            && !store::chat_in_project(pool, &parent.chat_id, project_id).await?
+        {
+            break;
+        }
         parent_id = parent.reply_to_event_id.clone();
         if !parent.is_deleted {
             chain.push(parent);
@@ -581,16 +629,22 @@ pub async fn get_thread(pool: &DbPool, params: GetThreadParams) -> Result<Value,
         .last()
         .map(|message| message.event_id.clone())
         .unwrap_or_else(|| anchor.event_id.clone());
-    let root_id = anchor
+    let mut root_id = anchor
         .thread_root_id
         .clone()
         .unwrap_or_else(|| chain_top.clone());
     if root_id != chain_top
         && let Some(root) = store::get_message(pool, &root_id).await?
-        && !root.is_deleted
-        && seen_ids.insert(root.event_id.clone())
     {
-        chain.push(root);
+        let in_project = match params.project_id.as_deref() {
+            Some(project_id) => store::chat_in_project(pool, &root.chat_id, project_id).await?,
+            None => true,
+        };
+        if !in_project {
+            root_id = chain_top.clone();
+        } else if !root.is_deleted && seen_ids.insert(root.event_id.clone()) {
+            chain.push(root);
+        }
     }
 
     // Collect thread messages and reply descendants breadth-first.
@@ -639,12 +693,20 @@ pub async fn get_thread(pool: &DbPool, params: GetThreadParams) -> Result<Value,
 }
 
 pub async fn get_coverage(pool: &DbPool, params: GetCoverageParams) -> Result<Value, ToolError> {
-    let chats =
-        store::list_coverage_chats(pool, params.source_id.as_deref(), params.chat_id.as_deref())
-            .await?;
-    let jobs =
-        store::list_backfill_jobs(pool, params.source_id.as_deref(), params.chat_id.as_deref())
-            .await?;
+    let chats = store::list_coverage_chats(
+        pool,
+        params.source_id.as_deref(),
+        params.chat_id.as_deref(),
+        params.project_id.as_deref(),
+    )
+    .await?;
+    let jobs = store::list_backfill_jobs(
+        pool,
+        params.source_id.as_deref(),
+        params.chat_id.as_deref(),
+        params.project_id.as_deref(),
+    )
+    .await?;
     let mut status: BTreeMap<String, i64> = BTreeMap::new();
     for key in ["queued", "running", "done", "failed", "paused"] {
         status.insert(key.to_string(), 0);
@@ -676,7 +738,9 @@ pub async fn list_participants(
     params: ListParticipantsParams,
 ) -> Result<Value, ToolError> {
     let limit = clamp_limit(params.limit, MAX_PARTICIPANTS, MAX_PARTICIPANTS);
-    let participants = store::list_participants(pool, &params.chat_id, limit).await?;
+    let participants =
+        store::list_participants(pool, &params.chat_id, params.project_id.as_deref(), limit)
+            .await?;
     Ok(Value::Array(
         participants
             .into_iter()
@@ -698,6 +762,14 @@ pub async fn get_chat_info(pool: &DbPool, params: GetChatInfoParams) -> Result<V
         .get_chat(&params.chat_id)
         .await?
         .ok_or_else(|| ToolError::not_found(format!("chat not found: {}", params.chat_id)))?;
+    if let Some(project_id) = params.project_id.as_deref()
+        && !store::chat_in_project(pool, &chat.chat_id, project_id).await?
+    {
+        return Err(ToolError::not_found(format!(
+            "chat not found in project: {}",
+            params.chat_id
+        )));
+    }
     let msg_count = store::chat_message_count(pool, &chat.chat_id).await?;
     let participant_count = store::chat_participant_count(pool, &chat.chat_id).await?;
     let projects = store::chat_project_ids(pool, &chat.chat_id).await?;
@@ -713,6 +785,64 @@ pub async fn get_chat_info(pool: &DbPool, params: GetChatInfoParams) -> Result<V
         "participant_count": participant_count,
         "cursor": chat.backfill_cursor,
         "projects": projects,
+    }))
+}
+
+pub async fn get_project_stats(
+    pool: &DbPool,
+    params: GetProjectStatsParams,
+) -> Result<Value, ToolError> {
+    if params.project_id.trim().is_empty() {
+        return Err(ToolError::invalid("project_id must not be empty"));
+    }
+    let stats = store::get_project_stats(
+        pool,
+        &params.project_id,
+        params.from,
+        params.to,
+        MAX_TOP_CHATS,
+    )
+    .await?;
+    let participants: Vec<Value> = stats
+        .participants
+        .into_iter()
+        .map(|participant| {
+            json!({
+                "id": participant.participant_id,
+                "name": participant.display_name,
+                "username": participant.username,
+                "messages": participant.messages,
+                "chars": participant.chars,
+                "first_ts": participant.first_ts,
+                "last_ts": participant.last_ts,
+            })
+        })
+        .collect();
+    let top_chats: Vec<Value> = stats
+        .top_chats
+        .into_iter()
+        .map(|chat| {
+            json!({
+                "id": chat.chat_id,
+                "source": chat.source_id,
+                "title": chat.title,
+                "messages": chat.messages,
+                "chars": chat.chars,
+                "first_ts": chat.first_ts,
+                "last_ts": chat.last_ts,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "project_id": params.project_id,
+        "totals": {
+            "messages": stats.totals.messages,
+            "chars": stats.totals.chars,
+            "first_ts": stats.totals.first_ts,
+            "last_ts": stats.totals.last_ts,
+        },
+        "participants": participants,
+        "top_chats": top_chats,
     }))
 }
 

@@ -1,6 +1,6 @@
 # Plugin loader и lifecycle (задача 09, M2)
 
-**Обновлено:** 2026-12-17, ветка `feat/11-demo-plugin` (добавлен builtin demo_echo).
+**Обновлено:** 2026-12-17, ветка `feat/16-projects-mcp` (задача 16: declarative MCP-tools/registry; demo_echo tool).
 Фактическое состояние; контракт задачи — `.doc/plan/se-memory/tasks/09-plugin-loader-lifecycle.md`.
 
 ## Модель и границы безопасности
@@ -64,8 +64,11 @@ YAML preprocessors/schemas/MCP читаются и синтаксически п
 `schemas/*.yaml` дополнительно валидируются и компилируются как declarative
 mapper-схемы (`validate_plugin_schemas` из задачи 10): невалидная схема
 (prefix/whitelist/тип/transform/JSON Schema/conflict_key) даёт
-`PluginError::InvalidSchema` при load/install/upgrade/enable до DDL. Исполнение
-preprocessor/MCP — задачи 13/16. Исходный документ `config.yaml`
+`PluginError::InvalidSchema` при load/install/upgrade/enable до DDL. Исполнение preprocessor — задача 13; `mcp/*.yaml` валидируются и исполняются
+в задаче 16 через `plugin_tools::load_plugin_tools`/`TemplateQuery` (формат:
+`name`, `description`, `sql` с named `:placeholders` и обязательным bound
+`LIMIT :limit`, `params` с `limit.max`, `response` JSON Schema; интерполяция
+`{`/`}`/`${` и чужие таблицы отклоняются до DDL). Исходный документ `config.yaml`
 валидируется по `config.schema.json` через `jsonschema` 0.29 (без HTTP/file
 resolver features); схема должна описывать и структуру overrides. `config_get()`
 объединяет defaults, source, chat wildcard, chat-specific и project overrides,
@@ -110,8 +113,17 @@ resolver features); схема должна описывать и структу
   связывается с Rust handler, ранее зарегистрированным кодом. `HookEngine`
   получил `unregister_plugin`; `serve` поднимает HookEngine и регистрирует
   persisted enabled plugins. Отключение снимает подписки.
-- MCP tool declarations доступны в in-memory `PluginLoader::mcp_tools()` как
-  registry placeholder. Реальная регистрация/исполнение — задача 16.
+- MCP tools: `PluginLoader` держит `PluginToolRegistry` (общий с MCP-сервером,
+  `PluginLoader::tool_registry()`/`with_tool_registry`); `install`/`enable`/
+  `load_enabled`/`upgrade` компилируют `mcp_tools` и регистрируют в
+  `tools/list`, `disable`/`uninstall` удаляют. `PluginLoader::mcp_tools()`
+  возвращает manifest-declarations из registry. Реализация движка/валидации —
+  `core/src/plugin_tools.rs`, демо-тул `demo_echo_get_seen` — [mcp.md](mcp.md).
+  Имена tool, совпадающие с core tools, и дубли между плагинами отклоняются
+  при load/validate (`PluginError::DuplicateMcpTool`) и на preflight
+  install/enable/upgrade до DDL/изменения `core_plugins`/хуков; регистрация
+  registry-then-hooks атомарна, конфликт upgrade сохраняет старый tool/хуки/БД,
+  успешный upgrade заменяет tool.
 - Реализованы `install-plugin <path> [--config config.yaml]`,
   `list-plugins`, `enable-plugin <name>`, `disable-plugin <name>` и
   `uninstall-plugin <name> [--purge-data]`; plugin operations используют
@@ -127,9 +139,12 @@ resolver features); схема должна описывать и структу
   `1.0.0`, `core_version: ">=0.1.0, <2.0.0"`, whitelist
   `[demo_echo_seen_messages]`, hooks `message.created` pre_commit/internal с
   `on_error: rollback` и post_commit/internal, `config_schema:
-  config.schema.json`), `config.yaml` (`defaults.fail_on_text: "BOOM"`) и
-  `config.schema.json` (defaults-only: per-source/chat/project overrides не
-  поддерживаются и отклоняются схемой),
+  config.schema.json`, `mcp_tools: [{name: demo_echo_get_seen, handler:
+  mcp/demo_echo_get_seen.yaml}]`), `config.yaml` (`defaults.fail_on_text:
+  "BOOM"`) и `config.schema.json` (defaults-only: per-source/chat/project
+  overrides не поддерживаются и отклоняются схемой), `mcp/demo_echo_get_seen.yaml`
+  (declarative read-only SELECT по `demo_echo_seen_messages` с `chat_id?` и
+  `limit ≤ 100`),
   `migrations/install.sql` (таблица `demo_echo_seen_messages(event_id,
   chat_id, text_prefix, created_at)`) / `uninstall.sql` (`DROP TABLE IF EXISTS
   demo_echo_seen_messages`) и `README.md`. Каталог остаётся data-only.
@@ -184,8 +199,8 @@ PostgreSQL/MySQL plugin lifecycle пока не имеют отдельных en
 lifecycle branches требуют env-gated стендов.
 
 Plugin API/mapper реализован задачей 10 (`PluginLoader::plugin_api`, см.
-[plugin-api.md](plugin-api.md)); `describe`/`mcp_tools` остаётся registry
-placeholder. Демо-плагин `demo_echo` реализован задачей 11 (выше). Не
-реализованы: AI preprocessor execution — задача 13; настоящее выполнение plugin
-MCP-tools — задача 16. `matrix_connectors/` остаётся отдельной системой
-процессов.
+[plugin-api.md](plugin-api.md)); declarative plugin MCP-tools и registry
+реализованы задачей 16 (`core/src/plugin_tools.rs`, см. [mcp.md](mcp.md)).
+Демо-плагин `demo_echo` реализован задачей 11 (выше) и получил tool
+`demo_echo_get_seen` в задаче 16. Не реализованы: AI preprocessor execution —
+задача 13. `matrix_connectors/` остаётся отдельной системой процессов.

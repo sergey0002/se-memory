@@ -6,27 +6,42 @@
 
 use std::sync::Arc;
 
+use rmcp::handler::server::common::reject_cursor;
+use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{ServerCapabilities, ServerConfig};
-use rmcp::service::ServiceExt;
-use rmcp::{ServerHandler, tool, tool_handler, tool_router};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListToolsResult,
+    PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
+};
+use rmcp::service::{RequestContext, RoleServer, ServiceExt};
+use rmcp::{ServerHandler, tool, tool_router};
 use serde_json::Value;
 
 use crate::db::DbPool;
 use crate::mcp::tools::{
     self, GetChatInfoParams, GetContextParams, GetCoverageParams, GetMessagesParams,
-    GetThreadParams, ListChatsParams, ListParticipantsParams, ListProjectsParams,
-    ListSourcesParams, SearchMessagesParams, ToolError,
+    GetProjectStatsParams, GetThreadParams, ListChatsParams, ListParticipantsParams,
+    ListProjectsParams, ListSourcesParams, SearchMessagesParams, ToolError,
 };
+use crate::plugin_tools::PluginToolRegistry;
 
 #[derive(Clone)]
 pub struct ChatSinkMcp {
     pool: Arc<DbPool>,
+    plugin_tools: PluginToolRegistry,
 }
 
 impl ChatSinkMcp {
     pub fn new(pool: Arc<DbPool>) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            plugin_tools: PluginToolRegistry::new(),
+        }
+    }
+
+    /// Attach the shared tool registry populated by the plugin loader.
+    pub fn with_registry(pool: Arc<DbPool>, plugin_tools: PluginToolRegistry) -> Self {
+        Self { pool, plugin_tools }
     }
 
     fn render(result: Result<Value, ToolError>) -> Result<String, String> {
@@ -39,7 +54,15 @@ impl ChatSinkMcp {
     /// Serve the MCP server over stdio (used by the `mcp` CLI command and
     /// integration tests). Returns when the client closes the stream.
     pub async fn run_stdio(pool: Arc<DbPool>) -> Result<(), String> {
-        let server = Self::new(pool);
+        Self::run_stdio_with_registry(pool, PluginToolRegistry::new()).await
+    }
+
+    /// Serve stdio with declarative plugin tools enabled.
+    pub async fn run_stdio_with_registry(
+        pool: Arc<DbPool>,
+        plugin_tools: PluginToolRegistry,
+    ) -> Result<(), String> {
+        let server = Self::with_registry(pool, plugin_tools);
         let service = server
             .serve(rmcp::transport::stdio())
             .await
@@ -233,9 +256,45 @@ impl ChatSinkMcp {
     ) -> Result<String, String> {
         Self::render(tools::get_chat_info(&self.pool, params).await)
     }
+
+    #[tool(
+        name = "get_project_stats",
+        description = "Get project contribution stats (participants, characters, first/last activity, top chats) for an optional inclusive time range; deleted messages are excluded.",
+        annotations(
+            title = "Get project stats",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn get_project_stats(
+        &self,
+        Parameters(params): Parameters<GetProjectStatsParams>,
+    ) -> Result<String, String> {
+        Self::render(tools::get_project_stats(&self.pool, params).await)
+    }
 }
 
-#[tool_handler(router = Self::tool_router())]
+fn plugin_tool_definition(tool: &crate::plugin_tools::CompiledPluginTool) -> Tool {
+    let input = match tool.input_schema() {
+        Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    Tool::new(
+        tool.name().to_string(),
+        tool.description().to_string(),
+        Arc::new(input),
+    )
+    .with_annotations(ToolAnnotations::from_raw(
+        Some(tool.name().to_string()),
+        Some(true),
+        Some(false),
+        Some(true),
+        Some(false),
+    ))
+}
+
 impl ServerHandler for ChatSinkMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
@@ -244,7 +303,67 @@ impl ServerHandler for ChatSinkMcp {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "Read-only ChatSink (se-memory) core history tools. All list responses are bounded and deleted messages are omitted.",
+                "Read-only ChatSink (se-memory) core history and declarative plugin tools. All list responses are bounded and deleted messages are omitted.",
             )
+    }
+
+    async fn list_tools(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, rmcp::ErrorData> {
+        reject_cursor(request.as_ref())?;
+        let mut tools = Self::tool_router().list_all();
+        tools.extend(
+            self.plugin_tools
+                .tools()
+                .iter()
+                .map(|tool| plugin_tool_definition(tool)),
+        );
+        Ok(ListToolsResult::with_all_items(tools))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, rmcp::ErrorData> {
+        let name = request.name.to_string();
+        if !Self::tool_router().has_route(&name) && self.plugin_tools.contains(&name) {
+            let arguments = request
+                .arguments
+                .clone()
+                .map(Value::Object)
+                .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+            return match self
+                .plugin_tools
+                .execute(&name, &self.pool, &arguments)
+                .await
+            {
+                Ok(value) => {
+                    let text = serde_json::to_string(&value).map_err(|error| {
+                        rmcp::ErrorData::internal_error(
+                            format!("failed to serialize plugin tool result: {error}"),
+                            None,
+                        )
+                    })?;
+                    Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into())
+                }
+                Err(error) => {
+                    Ok(CallToolResult::error(vec![ContentBlock::text(error.to_string())]).into())
+                }
+            };
+        }
+        let context = ToolCallContext::new(self, request, context);
+        Self::tool_router().call(context).await
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        if let Some(tool) = Self::tool_router().get(name) {
+            return Some(tool.clone());
+        }
+        self.plugin_tools
+            .find(name)
+            .map(|tool| plugin_tool_definition(&tool))
     }
 }
