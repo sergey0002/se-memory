@@ -29,3 +29,15 @@ se-memory-core = { path = "core", default-features = false }
 
 [dev-dependencies]
 serde_json = "1"
+
+# Development/test builds: no DWARF debug info and no incremental cache.
+# This keeps target/ small and avoids ext4.vhdx write storms on WSL when
+# running cargo test/clippy repeatedly. For debug symbols build explicitly
+# with `RUSTFLAGS="-C debuginfo=2" cargo build` or use --release.
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false

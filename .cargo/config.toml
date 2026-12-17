@@ -1,0 +1,4 @@
+# Limit parallel rustc jobs to reduce peak CPU/disk I/O on WSL (ext4.vhdx).
+# Override locally with CARGO_BUILD_JOBS=4 if needed.
+[build]
+jobs = 2
