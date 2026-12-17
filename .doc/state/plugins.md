@@ -1,6 +1,6 @@
 # Plugin loader и lifecycle (задача 09, M2)
 
-**Обновлено:** 2026-12-16, ветка `feat/10-plugin-api-mapper`.
+**Обновлено:** 2026-12-17, ветка `feat/11-demo-plugin` (добавлен builtin demo_echo).
 Фактическое состояние; контракт задачи — `.doc/plan/se-memory/tasks/09-plugin-loader-lifecycle.md`.
 
 ## Модель и границы безопасности
@@ -8,10 +8,13 @@
 - `core/src/plugins.rs` различает `declarative`, `builtin` и
   `external_connector`. Declarative plugins — data-only директории. Builtin —
   скомпилированный Rust-модуль в `core`; каталог плагина остаётся data-only,
-  а executable hook доступен только через `PluginLoader::register_builtin_handler`
-  и явный список `builtin_plugins` в runtime config. Встроенных демо-модулей
-  пока нет (задача 11). `external_connector` намеренно отклоняется: процессы
-  мостов принадлежат `matrix_connectors/`, не plugin loader.
+  а executable hook доступен только через `PluginLoader::register_builtin_handler` /
+  `register_builtin_factory` и явный список `builtin_plugins` в runtime config.
+  Встроенный демо-модуль `demo_echo` реализован в
+  `core/src/builtin_plugins.rs` (задача 11) и регистрируется явным вызовом
+  `register_builtin_plugins` из CLI (`serve`/plugin-команды) и тестов.
+  `external_connector` намеренно отклоняется: процессы мостов принадлежат
+  `matrix_connectors/`, не plugin loader.
 - Declarative/builtin-каталоги принимают только ожидаемые manifest/config,
   SQL migrations, YAML schemas/MCP/preprocessor hooks, Markdown prompts и
   README. Symlink, executable bit, NUL/binary content, неизвестные расширения
@@ -97,6 +100,11 @@ resolver features); схема должна описывать и структу
 
 ## Hooks, MCP и CLI
 
+- `PluginLoader::register_builtin_factory` (задача 11) — вариант
+  `register_builtin_handler`, где фабрика получает проверенный дескриптор при
+  регистрации и может прочитать validated config плагина (используется
+  `demo_echo`); `register_builtin_handler` сохранён для фиксированных
+  обработчиков.
 - `PluginLoader` регистрирует declarative handlers как `PreprocessorBinding`
   (метаданные для будущего AI queue), а builtin `handler: internal` только
   связывается с Rust handler, ранее зарегистрированным кодом. `HookEngine`
@@ -112,6 +120,44 @@ resolver features); схема должна описывать и структу
   перезапуска (in-process `PluginLoader::disable` отписывает сразу).
   `backfill` и `import` остаются заглушками (exit 2).
 
+## Демо-плагин demo_echo (задача 11, M2)
+
+- Каталог `plugins/demo_echo/` (отслеживается в git как исключение из
+  `/plugins/*` в `.gitignore`): `manifest.yaml` (`kind: builtin`, version
+  `1.0.0`, `core_version: ">=0.1.0, <2.0.0"`, whitelist
+  `[demo_echo_seen_messages]`, hooks `message.created` pre_commit/internal с
+  `on_error: rollback` и post_commit/internal, `config_schema:
+  config.schema.json`), `config.yaml` (`defaults.fail_on_text: "BOOM"`) и
+  `config.schema.json` (defaults + sources/chats/projects overrides),
+  `migrations/install.sql` (таблица `demo_echo_seen_messages(event_id,
+  chat_id, text_prefix, created_at)`) / `uninstall.sql` (`DROP TABLE IF EXISTS
+  demo_echo_seen_messages`) и `README.md`. Каталог остаётся data-only.
+- Хендлеры скомпилированы в `core/src/builtin_plugins.rs`:
+  `DemoEchoPreCommit` в `message.created` pre_commit вставляет параметризованным
+  SQL (SQLite/PostgreSQL/MySQL ветки `HookTx`) строку `(event_id, chat_id,
+  text_prefix, created_at)` в той же TX батча; `text_prefix` — первые 64
+  символа `text_body`, `created_at` — RFC3339 UTC. Если `text_body` совпадает
+  с `fail_on_text` из валидированного конфига плагина, хендлер возвращает
+  `HookError`; manifest `on_error: rollback` откатывает весь батч ingest (в
+  т.ч. `ingest_send`), `core_hook_failures` получает запись `plugin=demo_echo`,
+  `rolled_back=true`, в лог пишется `plugin=demo_echo hook=message.created ...
+  rolled_back=true`. `DemoEchoPostCommit` после commit пишет
+  `plugin=demo_echo hook=message.created event_id=... chat_id=...`.
+- Регистрация builtin: `register_builtin_plugins(&mut PluginLoader)` вызывается
+  в `cli::serve` перед `load_enabled` и в `run_plugin_command` для
+  `install-plugin`/`enable`/`disable`/`uninstall`; `load_enabled` и `install`
+  подключают подписки только если плагин установлен/enabled и
+  `config.builtin_plugins` содержит `demo_echo` (иначе
+  `PluginError::BuiltinNotEnabled`). В корневом `config.yaml` opt-in
+  `builtin_plugins: [demo_echo]`; `AppConfig::default()` остаётся без opt-in.
+- Установка/удаление: `install-plugin <path>` валидирует manifest/config/SQL и
+  выполняет миграции + `core_plugins`/`core_plugin_migrations` (schema_version
+  1) + подписки; `uninstall-plugin demo_echo` выполняет `uninstall.sql`
+  (удаляет только `demo_echo_seen_messages`), чистит metadata и снимает
+  подписки; повторная установка создаёт чистую пустую таблицу. `install.sql`
+  использует portable `TEXT`-колонки; MySQL DDL implicit commit — общее
+  ограничение lifecycle.
+
 ## Проверки и не входит
 
 `core/tests/plugins_lifecycle.rs` проверяет на SQLite manifest/name/unknown
@@ -120,7 +166,14 @@ fields, semver/dependency order/cycle/module layers, AST prefix whitelist
 schema/overrides, install/idempotency/DB metadata, upgrade/dependency/checksum,
 enabled dependency protection, hook unsubscribe, builtin opt-in, uninstall и
 сохранность чужих/не удаляемых без purge таблиц. `tests/cli.rs` проверяет
-install и list на временном config/DB.
+install и list на временном config/DB. `core/tests/demo_plugin.rs` (6 тестов,
+SQLite) проверяет `plugins/demo_echo`: manifest/pre+post hooks, builtin opt-in
+(`BuiltinNotEnabled` для install и `load_enabled` без `builtin_plugins`,
+восстановление подписок с opt-in), install → ingest/ingest_send → строка в
+`demo_echo_seen_messages` и лог `plugin=demo_echo hook=message.created`, `BOOM`
+→ rollback всего батча (`events=0`), `core_hook_failures rolled_back=true` и
+лог с `plugin=demo_echo`, uninstall удаляет только таблицу плагина (чужая
+таблица цела), снимает хуки и повторная установка чистая.
 PostgreSQL/MySQL plugin lifecycle пока не имеют отдельных env-gated smoke
 тестов; MySQL implicit commit отмечен выше.
 
@@ -129,5 +182,7 @@ lifecycle branches требуют env-gated стендов.
 
 Plugin API/mapper реализован задачей 10 (`PluginLoader::plugin_api`, см.
 [plugin-api.md](plugin-api.md)); `describe`/`mcp_tools` остаётся registry
-placeholder. Не реализованы: AI preprocessor execution — задача 13; настоящее
-выполнение plugin MCP-tools — задача 16; builtin demo — задача 11. `matrix_connectors/` остаётся отдельной системой процессов.
+placeholder. Демо-плагин `demo_echo` реализован задачей 11 (выше). Не
+реализованы: AI preprocessor execution — задача 13; настоящее выполнение plugin
+MCP-tools — задача 16. `matrix_connectors/` остаётся отдельной системой
+процессов.

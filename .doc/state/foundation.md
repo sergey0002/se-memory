@@ -302,8 +302,10 @@ Ctrl-C/shutdown) покрыты интеграционным smoke с реаль
   core tools v1 — задача 15 ([mcp.md](mcp.md)); backfill API — задача 21.
 - **Плагины/коннекторы**: Hook Engine и plugin loader/lifecycle реализованы
   задачами 08–09 ([hooks.md](hooks.md), [plugins.md](plugins.md)); Plugin
-  API/mapper, AI execution и builtin demo — задачи 10/13/11. Runtime каталоги
-  `plugins/` и `matrix_connectors/` не содержат bundled plugin/process code.
+  API/mapper — задача 10 ([plugin-api.md](plugin-api.md)); builtin-демо
+  `demo_echo` — задача 11 (data-only каталог `plugins/demo_echo/` и
+  Rust-хендлеры в `core/src/builtin_plugins.rs`). AI preprocessor execution —
+  задача 13. `matrix_connectors/` не содержит bundled process code.
 - **Модули ai/mcp/kv/vectorizer/semantic/graph**: `mcp` реализован в
   задаче 15 (feature `mcp`, rmcp; plugin/session/semantic tools отложены);
   `media` реализован в задаче 25 при `--features media` и `modules.media=true`

@@ -10,6 +10,7 @@
 //! [`cli`] (clap shell around `serve` / stubs).
 
 pub mod bootstrap;
+pub mod builtin_plugins;
 pub mod cli;
 pub mod config;
 pub mod db;

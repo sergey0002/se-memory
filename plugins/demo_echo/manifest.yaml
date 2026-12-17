@@ -1,0 +1,19 @@
+name: demo_echo
+version: 1.0.0
+description: Demo builtin plugin that records seen messages and rolls back on a configured text
+kind: builtin
+core_version: ">=0.1.0, <2.0.0"
+requires_modules: []
+depends_on: []
+tables:
+  - demo_echo_seen_messages
+hooks:
+  - event: message.created
+    phase: pre_commit
+    on_error: rollback
+    handler: internal
+  - event: message.created
+    phase: post_commit
+    on_error: continue
+    handler: internal
+config_schema: config.schema.json
