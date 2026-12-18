@@ -17,12 +17,16 @@ Connector directory for the Telegram mautrix bridge (spec §12.1).
   Only the tracked stub with `REPLACE_ME_*` placeholders in **both** `as_token`
   and `hs_token` is exempt so a fresh checkout with default `connectors_dir`
   still starts.
-- `driver.yaml` — `mode: config_only` and the honest FR-2.5 limitation; the
-  bridge version is intentionally **not pinned** because no live stand was run
-  in this environment — pin Go bridgev2 or legacy Python mautrix-telegram on
-  the task 07 stand after logging its CS API calls.
+- `driver.yaml` — `mode: config_only`, the honest FR-2.5 limitation and the
+  pinned bridge (mautrix-telegram `v0.2612.0`, Go bridgev2, sha256) plus the
+  recorded `cs_calls` (startup calls verified against the local sink; live
+  Telegram login/message calls still pending a real test account).
 - `config.yaml` — bridge config stub; tokens are placeholders only (`chmod 600`
   the local file once real tokens are filled in).
+- `stand/` — pinned stand workflow for task 07: `prepare.sh` downloads/verifies
+  the bridge binary and generates config + `registration.yaml` + stand-local
+  sink config under `tmp/telegram-stand/` (directories `0700`, files `0600`);
+  `run.sh` starts sink + bridge. See `stand/README.md`.
 
 **Honest limitation (FR-2.5).** mautrix backfill is enabled in the bridge config
 **before the first login** (`bridge.backfill.enabled`, limits). Switching it on later
@@ -31,6 +35,7 @@ magically request an arbitrary period for existing rooms through mautrix; that n
 an importer driver (task 22). The driver returns an explicit `UnsupportedMode` error
 for `backfill()` in `config_only` mode instead of pretending to work.
 
-**Not verified here:** no live Telegram account/mautrix stand was run in this
-environment (same as the task 07 gate); only config parsing, fixture-driver tests and
-honest error behavior are covered.
+**Not verified here:** no live Telegram account login/message flow was run in
+this environment (no account credentials); the pinned bridge startup against the
+local sink is verified (see `driver.yaml` `cs_calls.startup_verified`). Config
+parsing, fixture-driver tests and honest error behavior are covered.

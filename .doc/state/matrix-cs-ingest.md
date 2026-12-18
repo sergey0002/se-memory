@@ -89,5 +89,7 @@ key и ingest через pre-commit hook, а также HTTP-инъекцию `H
 аудита не пересчитывалось; предыдущие цифры и методика — [hs-shim.md](hs-shim.md).
 
 Не реализованы: outbound HS→AS transactions, federation, E2EE/keys, настоящие
-sync и backfill (задача 21). Реальные вызовы mautrix не проверены — фаза A
-задачи 06 ожидает стенд задачи 07.
+sync и backfill (задача 21). Стартовые вызовы mautrix-telegram v0.2612.0 против
+shim проверены (200) и записаны в `matrix_connectors/telegram/driver.yaml`
+(`cs_calls.startup_verified`); живые вызовы этапа Telegram-логина/сообщений
+(фаза A) ещё ожидают реальный тестовый аккаунт (задача 07).

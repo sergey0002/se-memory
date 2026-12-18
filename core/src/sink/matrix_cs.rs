@@ -85,6 +85,7 @@ where
     };
     Router::new()
         .route("/_matrix/client/versions", get(versions))
+        .route("/_matrix/client/v3/account/whoami", get(whoami))
         .route("/_matrix/client/v3/register", post(register))
         .route("/_matrix/client/v3/createRoom", post(create_room::<H>))
         .route(
@@ -117,8 +118,13 @@ where
             "/_matrix/client/v3/profile/{user_id}/displayname",
             get(get_displayname::<H>).put(put_displayname::<H>),
         )
+        .route(
+            "/_matrix/client/v3/profile/{user_id}/avatar_url",
+            get(get_avatar_url::<H>).put(put_avatar_url::<H>),
+        )
         .route("/_matrix/client/v3/joined_rooms", get(joined_rooms::<H>))
         .route("/_matrix/client/v3/sync", get(sync::<H>))
+        .route("/_matrix/client/v1/media/config", get(media_config::<H>))
         .route(
             "/_matrix/client/v1/appservice/{appservice_id}/ping",
             post(appservice_ping::<H>),
@@ -302,6 +308,23 @@ async fn versions() -> Json<Value> {
     }))
 }
 
+/// `GET /_matrix/client/v3/account/whoami` with the appservice `as_token`
+/// (MSC4190 style `?user_id=`). bridgev2 verifies its own identity at startup
+/// right after `/register` and aborts if this returns 404.
+async fn whoami<H>(
+    State(state): State<AppState<H>>,
+    Query(query): Query<SendQuery>,
+    headers: HeaderMap,
+) -> Response
+where
+    H: HookDispatcher + Clone + 'static,
+{
+    match authorize(&state, &headers, query.user_id.as_deref()).await {
+        Ok(auth) => (StatusCode::OK, Json(json!({"user_id": auth.user_id}))).into_response(),
+        Err(response) => response,
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct RegisterQuery {
     kind: Option<String>,
@@ -461,6 +484,24 @@ where
         .into_response()
 }
 
+async fn media_config<H>(
+    State(state): State<AppState<H>>,
+    Query(query): Query<SendQuery>,
+    headers: HeaderMap,
+) -> Response
+where
+    H: HookDispatcher + Clone + 'static,
+{
+    if let Err(response) = authorize(&state, &headers, query.user_id.as_deref()).await {
+        return response;
+    }
+    (
+        StatusCode::OK,
+        Json(json!({"m.upload.size": MAX_UPLOAD_BYTES})),
+    )
+        .into_response()
+}
+
 async fn appservice_ping<H>(
     State(state): State<AppState<H>>,
     AxumPath(appservice_id): AxumPath<String>,
@@ -584,6 +625,61 @@ where
         Ok(()) => (StatusCode::OK, Json(json!({}))).into_response(),
         Err(_) => internal_error(),
     }
+}
+
+/// `GET /_matrix/client/v3/profile/{user_id}/avatar_url`. Matrix profile
+/// avatars (`mxc://` URLs) are not mirrored by the HS-shim, so this reports
+/// no avatar instead of 404 (bridgev2 checks it during bot profile update).
+async fn get_avatar_url<H>(
+    State(state): State<AppState<H>>,
+    AxumPath(user_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response
+where
+    H: HookDispatcher + Clone + 'static,
+{
+    if let Err(response) = authorize_profile_user(&state, &headers, &user_id).await {
+        return response;
+    }
+    (StatusCode::OK, Json(json!({}))).into_response()
+}
+
+/// `PUT /_matrix/client/v3/profile/{user_id}/avatar_url`. Accepted for
+/// bridge startup compatibility (the bridge sets its configured bot avatar);
+/// the `mxc://` value is validated but not persisted or downloaded.
+async fn put_avatar_url<H>(
+    State(state): State<AppState<H>>,
+    AxumPath(user_id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response
+where
+    H: HookDispatcher + Clone + 'static,
+{
+    if let Err(response) = authorize_profile_user(&state, &headers, &user_id).await {
+        return response;
+    }
+    let Ok(body) = serde_json::from_slice::<Value>(&body) else {
+        return matrix_error(
+            StatusCode::BAD_REQUEST,
+            "M_BAD_JSON",
+            "avatar_url body must be a JSON object",
+        );
+    };
+    let valid = body.as_object().is_some_and(|object| {
+        object.is_empty()
+            || object
+                .get("avatar_url")
+                .is_none_or(|value| value.is_null() || value.is_string())
+    });
+    if !valid {
+        return matrix_error(
+            StatusCode::BAD_REQUEST,
+            "M_BAD_JSON",
+            "avatar_url must be a JSON string or null",
+        );
+    }
+    (StatusCode::OK, Json(json!({}))).into_response()
 }
 
 async fn authorize_profile_user<H>(
@@ -903,16 +999,15 @@ async fn authorize<H>(
         .map_err(|_| internal_error())?
         .ok_or_else(unknown_token)?;
 
+    let sender = format!("@{}:{}", appservice.sender_localpart, state.server_name);
     let (user_id, explicit) = match requested_user_id {
         Some(user_id) => (user_id.to_owned(), true),
-        None => (
-            format!("@{}:{}", appservice.sender_localpart, state.server_name),
-            false,
-        ),
+        None => (sender.clone(), false),
     };
-    // The appservice's own sender_localpart identity is always allowed;
-    // only an explicitly asserted ?user_id= must fall into the users namespace.
-    if explicit && !is_in_users_namespace(&appservice.namespaces, &user_id) {
+    // The appservice's own sender_localpart identity is always allowed (even
+    // when explicitly asserted as ?user_id=, as bridgev2 does); other explicit
+    // user IDs must fall into the users namespace.
+    if explicit && user_id != sender && !is_in_users_namespace(&appservice.namespaces, &user_id) {
         return Err(matrix_error(
             StatusCode::FORBIDDEN,
             "M_FORBIDDEN",

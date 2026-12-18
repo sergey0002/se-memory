@@ -311,17 +311,18 @@ ingest/перепривязке (135 мс на 20k единоразово + ам
 - `cargo clippy --offline --locked --all-targets -- -D warnings` — зелёный (default);
   также проверены `cargo clippy --offline --locked --all-targets --all-features -- -D warnings`
   и `cargo check --offline --locked --no-default-features` — зелёные.
-- `cargo test --offline --locked --quiet` — **469 passed, 5 ignored, 0 failed** (default
+- `cargo test --offline --locked --quiet` — **470 passed, 5 ignored, 0 failed** (default
   `ai+mcp+jira`; `release_hardening` 15 passed + 3 ignored, включая tampered manifest/CAS,
   staged restore/rollback/retry, repeated backup/0700-0600, importer redaction, registration
   permissions/symlink, DDL-guard, loopback/URL/config/driver, AI/Jira/tailer redaction;
   +1 тест `ai_queue` 1000 сообщений после рестарта; +1 unit `backup::tests` пути/манифест;
-  +2 unit sanitize importers; +1 CLI backup/restore; ignored: 3 perf-бенча `release_hardening`
+  +2 unit sanitize importers; +1 CLI backup/restore; +1 hs_shim тест стартового контракта
+  bridgev2 после задачи 07; ignored: 3 perf-бенча `release_hardening`
   + 2 session MCP bench).
-- `cargo test --offline --locked --quiet --features media` — **489 passed, 5 ignored, 0 failed**
+- `cargo test --offline --locked --quiet --features media` — **490 passed, 5 ignored, 0 failed**
   (+20 media-тестов/юнитов к default).
 - `cargo test --offline --locked --release --quiet` — **469 passed, 5 ignored, 0 failed**
-  (полный релизный прогон, не только `release_hardening`).
+  (полный релизный прогон после задачи 28; +1 тест задачи 07 в release не перезапускался).
 - `cargo check --offline --locked --no-default-features` — зелёный (backup/config/cli доступны
   без feature-модулей).
 - Immutable `fixtures/` и `matrix_connectors/telegram/registration.yaml` не ломались; реальные
@@ -329,10 +330,11 @@ ingest/перепривязке (135 мс на 20k единоразово + ам
 
 ## 6. Known issues / отклонения
 
-- **Живой mautrix-telegram/Telegram (задача 07)** не выполнен — нет стенда/аккаунта; M1 live
-  criterion и пин версии моста остаются в Known issues (`matrix_connectors/telegram/driver.yaml`).
-  Также открыт **гейт фазы A задачи 06**: `cs_calls` (лог фактических CS-вызовов моста) не
-  записан, CS-контракт основан на §8.2/референсе bridgekit (см. `.doc/state/hs-shim.md`,
+- **Живой mautrix-telegram/Telegram (задача 07, live TG-часть)** не выполнен — нет реального
+  тестового аккаунта (креды в `tmp/telegram-stand.env` пока заглушки). Стенд подготовлен и
+  пин `v0.2612.0` проверен: мост стартует против sink, стартовые `cs_calls` записаны в
+  `matrix_connectors/telegram/driver.yaml`; **гейт фазы A задачи 06 (живой логин/сообщение и
+  CS-вызовы этапа логина) остаётся открытым** (см. `.doc/state/hs-shim.md`,
   `tasks/06-hs-shim-and-media-cas.md`); это часть M1 live-блока.
 - **Живые PG/MySQL/Qdrant/pgvector/Jira/LLM endpoints** не проверялись; PG/MySQL — env-gated
   CI-тесты, Jira/LLM — локальные HTTP-моки, Qdrant/pgvector компилируются, но live-стендов нет.
