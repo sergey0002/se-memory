@@ -367,7 +367,7 @@ fn run_backup_command(config_path: &std::path::Path, out_dir: &std::path::Path) 
             println!(
                 "backup complete: db={} cas_files={} cas_bytes={} out={}",
                 manifest.database_file,
-                manifest.cas_files,
+                manifest.cas_files.len(),
                 manifest.cas_bytes,
                 out_dir.display()
             );
@@ -403,7 +403,7 @@ fn run_restore_command(config_path: &std::path::Path, from_dir: &std::path::Path
             println!(
                 "restore complete: db={} cas_files={} cas_bytes={} from={}",
                 manifest.database_file,
-                manifest.cas_files,
+                manifest.cas_files.len(),
                 manifest.cas_bytes,
                 from_dir.display()
             );

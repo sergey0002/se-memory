@@ -40,9 +40,10 @@
   санитайзятся (`core/src/vectorizer/embedding.rs::sanitize_excerpt_redacts_key_and_truncates`,
   интеграционный `core/tests/modules_kv_vector.rs` проверяет отсутствие `SECRET_KEY` в error/log).
 - **Jira:** `JiraAuth`/`JiraClient`/`JiraConnectorDriver` Debug редактированы; `JiraError::Transport`
-  проходит `sanitize_diagnostic` (URL userinfo/query/fragment, Bearer/Basic, key=value, обрезка);
-  `validate_base_url` отклоняет credentials/query/fragment; тесты `core/tests/jira_connector.rs`
-  проверяют отсутствие токена в логах/ошибках/URL и `release_hardening::jira_auth_and_client_debug_redact_credentials`.
+  проходит `sanitize_diagnostic` (URL userinfo/query/fragment, явные secrets, Bearer/Basic-заголовки,
+  обрезка — без generic `key=value` эвристики); `validate_base_url` отклоняет
+  credentials/query/fragment; тесты `core/tests/jira_connector.rs` проверяют отсутствие токена
+  в логах/ошибках/URL и `release_hardening::jira_auth_and_client_debug_redact_credentials`.
 - **MCP/API:** токены сравниваются constant-time, per-session токен только sha256 в БД,
   ответы 401 не эхоят токен, токены не логируются (`core/src/mcp/http.rs`, `tests/cli.rs`).
 - **Backfill driver:** `sanitize_diagnostic`/`sanitize_url_for_log` редактируют URL query,
@@ -57,14 +58,17 @@
   `release_hardening::tailer_parser_error_does_not_echo_line_secret` и
   `tailer_scan_logs_do_not_echo_malformed_line_secret` (реальный `Tailer::scan_once` с
   захватом `tracing`-логов и секретом в битой строке).
-- **Matrix registration (новое):** `sink::matrix_cs::load_and_register` проверяет права
-  `registration.yaml`: для реальных токенов (не `REPLACE_ME_*`) на Unix требуется mode
-  `0600` (group/other bits запрещены), иначе `RegistryError::InsecurePermissions` с подсказкой
-  `chmod 600`. Отслеживаемая заглушка `matrix_connectors/telegram/registration.yaml` содержит
-  `REPLACE_ME_*` и освобождена, чтобы свежий checkout с `connectors_dir: matrix_connectors`
-  стартовал; в README/комментариях указано `chmod 600` для реального стенда. Тест
-  `release_hardening::real_registration_tokens_require_0600_and_placeholders_are_exempt`,
-  существующие `cs_ingest`-тесты выставляют 0600 helper'ом.
+- **Matrix registration:** `sink::matrix_cs::load_and_register` читает `registration.yaml`
+  через один открытый fd: symlink и не-regular файл отклоняются (`RegistryError::UnsafeRegistration`),
+  на Unix сверяются `dev/ino` lstat и fstat (защита от подмены пути), права проверяются по
+  metadata того же fd. Для реальных токенов требуется owner-only `mode & 0o077 == 0` (`0600`
+  или строже, например `0400`), иначе `RegistryError::InsecurePermissions` с подсказкой
+  `chmod 600` без раскрытия токенов. Освобождена только заглушка, где **оба** токена
+  `as_token`/`hs_token` начинаются с `REPLACE_ME_` (если `hs_token` отсутствует или один из
+  токенов реальный — проверка прав применяется). Тесты
+  `release_hardening::real_registration_tokens_require_0600_and_placeholders_are_exempt`
+  покрывают 0644/0600/0400, оба placeholder, mixed/missing hs_token и symlink; в
+  `matrix_connectors/telegram/README.md`/`registration.yaml` указано `chmod 600` для стенда.
 - Ручная проверка: лог `serve` после 2000 CS-сообщений/дублей не содержит ни bearer
   (`measure-token-do-not-log`), ни appservice `as_token` (`measure-as-token`).
 
@@ -129,7 +133,7 @@ grep -rnE "format!\(.*(SELECT|INSERT|UPDATE|DELETE|WHERE|FROM|JOIN)" core/src --
 
 Профиль: **release** (`cargo build --release --offline --locked`, rustc 1.100.1, `debug=0`,
 jobs=2, `CARGO_TARGET_DIR=/home/newuser/projects/se-memory/tmp/shared-target`). Бинарь
-`45,783,928` байт (default features `ai+mcp+jira`, без `media`/`kv`/`vectorizer`).
+≈46.2 МБ (`46,214,896` байт; default features `ai+mcp+jira`, без `media`/`kv`/`vectorizer`).
 Методика и команды — в задаче 28/`release_hardening`; `/usr/bin/time` в окружении отсутствует,
 поэтому пик снят эквивалентно через `/proc/<pid>/status VmHWM` и `os.wait4` → `ru_maxrss`
 (честное отклонение от буквального `/usr/bin/time -v`).
@@ -142,8 +146,17 @@ jobs=2, `CARGO_TARGET_DIR=/home/newuser/projects/se-memory/tmp/shared-target`). 
 `serve` запущен, дождались стартовой строки в логе, warm-up 2 с, затем 25 замеров
 `ps -o rss= -p <pid>` с интервалом 100 мс.
 
-- **RSS idle: median = 18 032 КБ = 17.61 МБ** (min=max=18 032 КБ, стабильно; все 25 отсчётов
+- **RSS idle: median = 17 224 КБ = 16.82 МБ** (min=max=17 224 КБ, стабильно; все 25 отсчётов
   одинаковы). NFR-1 (10–30 МБ) **выполнен**. SIGINT → graceful exit 0.
+- Воспроизводимый скрипт: `scripts/rss_smoke.sh [path/to/se-memory]` (release-бинарь;
+  создаёт временный конфиг/БД/registration в `<repo>/tmp`, выполняет обе фазы — idle 25×
+  `ps -o rss=` после warm-up 2 с и батч 2000 CS HTTP + 10 дублей — печатает
+  `IDLE_RSS ...`/`BATCH ...`, проверяет порог ≤30 МБ и отсутствие токенов в логе, удаляет
+  временный каталог). Контрольный запуск скрипта на финальном release-бинарнике (2026-12-18):
+  `IDLE_RSS median_kb=17224 median_mb=16.82`; `BATCH events=2000 messages=2000
+  elapsed_s=6.97 http_msg_s=287.0 peak_vmhwm_kb=23836 ru_maxrss_kb=23604 ru_maxrss_mb=23.05
+  duplicate_retries_noop=true tokens_in_log=False exit=0` (расхождения с ручным прогоном
+  выше в пределах ~1 МБ/шума планировщика; оба запуска ≤30 МБ).
 
 ### Пик RSS на приёме батча через реальный CS HTTP sink
 
@@ -151,18 +164,22 @@ jobs=2, `CARGO_TARGET_DIR=/home/newuser/projects/se-memory/tmp/shared-target`). 
 тестовый `as_token`; 2000 уникальных сообщений отправлены `PUT /_matrix/client/v3/rooms/.../send/...`
 с 8 потоками (synthetic батч), затем 10 повторных отправок тех же txnId.
 
-- Время: **6.58 с** для 2000 HTTP-запросов (≈ **304 msg/s** через HTTP с 8-way concurrency;
-  это оценка HTTP-контура, не только ingest).
-- Результат: `events = 2000`, `messages = 2000`; повторные txnId не добавили дублей.
-- **Пик RSS: VmHWM = 23 864 КБ, ru_maxrss = 23 872 КБ = 23.31 МБ** (до батча idle 18 236 КБ →
-  после 23 944 КБ); NFR-1 по пику на батче также ≤30 МБ.
-- Токены (`CHATSINK_MEASURE_TOKEN`, `as_token`) в логе отсутствуют; exit 0.
+- Ручной прогон: **6.58 с** для 2000 HTTP-запросов (≈304 msg/s с 8-way concurrency; оценка
+  HTTP-контура, не только ingest); до батча idle 18 236 КБ → после 23 944 КБ; пик
+  **VmHWM = 23 864 КБ, ru_maxrss = 23 872 КБ = 23.31 МБ**.
+- Контрольный запуск `scripts/rss_smoke.sh` на финальном release-бинарнике: **6.97 с**
+  (≈287 msg/s), baseline HWM 18 112 КБ → после 23 920 КБ; пик **VmHWM = 23 836 КБ,
+  ru_maxrss = 23 604 КБ = 23.05 МБ**.
+- Результат: `events = 2000`, `messages = 2000`; повторные txnId (10 шт.) не добавили дублей;
+  NFR-1 по пику на батче также ≤30 МБ.
+- Токены (`CHATSINK_MEASURE_TOKEN`, `as_token`) в логе отсутствуют; exit 0 в обоих прогонах.
 
 ### Синтетический корпус и запись батчами
 
 Генератор — `core/tests/support/synthetic.rs` (`SyntheticSpec`, `synthetic_event`,
-`synthetic_batch`, `ingest_synthetic`; переиспользуется замерами 16/20/28 через
-`#[path = "support/synthetic.rs"] mod synthetic;`). Ignored release-бенчи:
+`synthetic_batch`, `ingest_synthetic`); сейчас он подключён только в
+`core/tests/release_hardening.rs` через `#[path = "support/synthetic.rs"] mod synthetic;`
+и может переиспользоваться будущими замерами 16/20. Ignored release-бенчи:
 `cargo test --release --offline --locked --test release_hardening -- --ignored --nocapture --test-threads=1`.
 
 | Сценарий (release, SQLite WAL) | Время | Скорость | Размер БД | Примечание |
@@ -212,13 +229,31 @@ ingest/перепривязке (135 мс на 20k единоразово + ам
 - `sqlite3` CLI в окружении отсутствует, поэтому реализован встроенный Rust/sqlx-путь:
   `core/src/backup.rs` + CLI `se-memory backup --config ... --out DIR` и
   `se-memory restore --config ... --from DIR`.
-- SQLite: `VACUUM INTO ?` (консистентный standalone-снимок, WAL/SHM не нужны) → `PRAGMA
-  integrity_check` → атомарная публикация; режим файла `0600`; в `manifest.json` пишутся
-  `format_version=1`, `created_at`, `driver=sqlite`, имя БД, `database_sha256`, счётчики CAS.
-- CAS: рекурсивное копирование только `files_dir` с сохранением относительных путей; symlink
-  отклоняются; **`logs/` не копируется**; секреты не пишутся. В `manifest.json` нет секретов.
-- Restore: проверяет `manifest.json`/версию/sha256, `integrity_check` БД, копирует БД в
-  **чистое** место (существующая БД не перезаписывается — отказ с ошибкой), копирует CAS.
+- **Формат manifest v2** (`BACKUP_FORMAT_VERSION=2`): `database_file`/`files_dir` должны
+  быть ровно `db.sqlite`/`files`; `database_sha256`; `cas_files: [{path, size_bytes, sha256}]`
+  (полный список с per-file sha256 и размером) + `cas_bytes`; `driver=sqlite`, `created_at`.
+  Пути CAS — только безопасные относительные (`/`-разделители, без absolute/`..`/`\`/`//`/
+  symlink), дубликаты/неизвестные/недостающие/изменённые файлы отклоняются.
+- **Backup:** staging-каталог рядом с `out_dir` (0700) → `VACUUM INTO` + `integrity_check`
+  (0600) → копирование CAS с проверкой размера/sha256 и повторным сканом staged-дерева →
+  `manifest.json` (0600) → атомарный `rename` всего каталога в `out_dir`. `out_dir` должен
+  отсутствовать или быть пустым; непустой `out_dir` отклоняется с ошибкой до любых изменений
+  (старый бэкап не смешивается с новыми CAS-файлами и остаётся нетронутым). Каталоги/CAS-
+  подкаталоги бэкапа — 0700, все файлы (БД, manifest, CAS) — 0600. `backup_sqlite` отдельно
+  делает атомарную замену через temp+rename (без pre-delete). Логи не копируются; секреты
+  не пишутся.
+- **Restore (staged + атомарная публикация):** до касания target проверяются:
+  `from_dir`/manifest/DB/CAS не symlink (lstat), canonical containment внутри `from_dir`,
+  manifest v2 (фиксированные имена, безопасные пути, sha256/размеры каждого CAS-файла,
+  `cas_bytes`, отсутствие лишних/недостающих/изменённых файлов), sha256 БД + `PRAGMA
+  integrity_check`, а также чистый target: `target_db` не существует, `files_dir`
+  отсутствует или пуст (непустой/файл/symlink отклоняются; пересечение путей запрещено).
+  Затем БД и CAS копируются в staging-локации рядом с target, проверяются повторно
+  (sha256 БД, integrity, staged CAS == manifest), после чего публикуются: CAS-каталог
+  (rename в чистый/отсутствующий, 0700/0600) → БД через `hard_link` no-clobber (0600).
+  При любой ошибке staging и созданные пустые родительские каталоги удаляются, уже
+  опубликованный CAS откатывается (пустой существовавший `files_dir` восстанавливается),
+  target остаётся нетронутым; повторный restore после исправления бэкапа успешен.
 - Скрипты: `scripts/backup.sh [config.yaml] [out_dir]` и `scripts/restore.sh [config.yaml] <backup_dir>`
   (обёртки над бинарём; `SE_MEMORY_BIN` или `target/release|debug/se-memory`). PG/MySQL-команды
   (`pg_dump --format=custom` / `pg_restore`, `mysqldump --single-transaction` / `mysql`,
@@ -227,9 +262,22 @@ ingest/перепривязке (135 мс на 20k единоразово + ам
   (`backup_rejects_non_sqlite_driver_with_documented_dump_commands`).
 - Проверено:
   - `core/tests/release_hardening.rs::backup_and_restore_roundtrip_sqlite_and_cas_on_clean_directory`:
-    импорт события + файл CAS + лог → backup → restore в чистый каталог → БД читается
-    (`list_messages`/`get_file`), CAS байты совпадают, лог не восстановлен, повторный restore
-    отклонён, пост-рестор ingest пишет новое сообщение.
+    импорт события + файл CAS + лог → backup → проверка manifest v2/sha256/прав 0700-0600 →
+    restore в чистый каталог → БД читается (`list_messages`/`get_file`), CAS байты совпадают,
+    лог не восстановлен, повторный restore отклонён, пост-рестор ingest пишет новое сообщение.
+  - `restore_rejects_tampered_manifest_paths_symlinks_and_cas_mismatches`: tampered manifest
+    `database_file`/`files_dir` (`../`/absolute), CAS path traversal/absolute, symlink CAS/DB,
+    missing/corrupted/extra CAS, substituted size-only update, `cas_bytes`/DB digest mismatch —
+    всё отклонено с ошибкой до копирования, target не создан, валидный бэкап после отката
+    изменений восстанавливается.
+  - `restore_is_staged_clean_only_and_retryable_after_cas_failure`: сбой CAS → target не создан
+    и staging удалён; повторный restore исправного бэкапа успешен; непустой `files_dir` и
+    существующая БД отклоняются без порчи sentinel-данных; пустой `files_dir` принимается;
+    `restore_cas` проверяет non-empty/clean.
+  - `repeated_backup_requires_clean_out_dir_atomic_sqlite_replace_and_permissions`: повторный
+    backup в непустой `out_dir` отклоняется, старый manifest/CAS байт-в-байт цел; пустой
+    `out_dir` и свежий каталог дают консистентный manifest без старых файлов; `backup_sqlite`
+    дважды атомарно заменяет dest без `.tmp`; проверены 0700/0600.
   - `tests/cli.rs::backup_and_restore_cli_roundtrip_sqlite_and_cas`: импорт `fixtures/tg-export`
     (8 событий, 1 файл CAS `photos/pic.jpg`), `backup`/`restore` бинарём, повторный импорт
     `inserted=0 skipped=8`, CAS идентичен, лог не в бэкапе, повторный restore — код 1.
@@ -263,13 +311,16 @@ ingest/перепривязке (135 мс на 20k единоразово + ам
 - `cargo clippy --offline --locked --all-targets -- -D warnings` — зелёный (default);
   также проверены `cargo clippy --offline --locked --all-targets --all-features -- -D warnings`
   и `cargo check --offline --locked --no-default-features` — зелёные.
-- `cargo test --offline --locked --quiet` — **463 passed, 5 ignored, 0 failed** (default
-  `ai+mcp+jira`; +11 новых тестов `release_hardening`, +2 unit sanitize importers, +1 CLI
-  backup/restore, +1 shipped config/driver check; ignored: 3 perf-бенча `release_hardening` +
-  2 session MCP bench).
-- `cargo test --offline --locked --quiet --features media` — **483 passed, 5 ignored, 0 failed**
-  (+20 media-тестов/юнитов).
-- `cargo test --offline --locked --release --quiet` — **463 passed, 5 ignored, 0 failed**
+- `cargo test --offline --locked --quiet` — **469 passed, 5 ignored, 0 failed** (default
+  `ai+mcp+jira`; `release_hardening` 15 passed + 3 ignored, включая tampered manifest/CAS,
+  staged restore/rollback/retry, repeated backup/0700-0600, importer redaction, registration
+  permissions/symlink, DDL-guard, loopback/URL/config/driver, AI/Jira/tailer redaction;
+  +1 тест `ai_queue` 1000 сообщений после рестарта; +1 unit `backup::tests` пути/манифест;
+  +2 unit sanitize importers; +1 CLI backup/restore; ignored: 3 perf-бенча `release_hardening`
+  + 2 session MCP bench).
+- `cargo test --offline --locked --quiet --features media` — **489 passed, 5 ignored, 0 failed**
+  (+20 media-тестов/юнитов к default).
+- `cargo test --offline --locked --release --quiet` — **469 passed, 5 ignored, 0 failed**
   (полный релизный прогон, не только `release_hardening`).
 - `cargo check --offline --locked --no-default-features` — зелёный (backup/config/cli доступны
   без feature-модулей).
@@ -280,6 +331,9 @@ ingest/перепривязке (135 мс на 20k единоразово + ам
 
 - **Живой mautrix-telegram/Telegram (задача 07)** не выполнен — нет стенда/аккаунта; M1 live
   criterion и пин версии моста остаются в Known issues (`matrix_connectors/telegram/driver.yaml`).
+  Также открыт **гейт фазы A задачи 06**: `cs_calls` (лог фактических CS-вызовов моста) не
+  записан, CS-контракт основан на §8.2/референсе bridgekit (см. `.doc/state/hs-shim.md`,
+  `tasks/06-hs-shim-and-media-cas.md`); это часть M1 live-блока.
 - **Живые PG/MySQL/Qdrant/pgvector/Jira/LLM endpoints** не проверялись; PG/MySQL — env-gated
   CI-тесты, Jira/LLM — локальные HTTP-моки, Qdrant/pgvector компилируются, но live-стендов нет.
   PG-партиционирование >10M не подтверждено живым замером (отложено).
@@ -293,6 +347,9 @@ ingest/перепривязке (135 мс на 20k единоразово + ам
   работают через JOIN.
 - **Реальные экспорты** Telegram Desktop/Discord/Claude проверены на фикстурах, не на живых
   архивах.
+- **Формат бэкапа v2** (manifest со списком CAS sha256) сознательно несовместим с бэкапом v1
+  (v1 отклоняется проверкой версии); до релиза v1 формат изменён ревью-исправлением,
+  старые v1-каталоги нужно пересоздать.
 - `cargo metadata --offline` не работает из-за отсутствующего в кэше `bitflags 1.3.2`
   (Windows/Redox-only); лицензии собраны из локальных crate-манифестов, пробел отмечен в
   `THIRD-PARTY-LICENSES.md`.

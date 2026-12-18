@@ -92,7 +92,7 @@ MCP core tools — 23 read-only инструмента (проекты/чаты/
 `matrix_connectors/telegram/` — заглушка коннектора (`manifest.yaml`, `config.yaml`, `registration.yaml`, `driver.yaml`, README). Живой стенд mautrix-telegram/Telegram в этом окружении **не поднимался** (задача 07 — блокер стенда):
 
 - `driver.yaml`: `mode: config_only`, честное ограничение FR-2.5 (mautrix-backfill включается в конфиге моста **до первого логина**, иначе историю не добрать; произвольный период — через importer task 22), версия моста не запинена намеренно — запомнить Go bridgev2 или legacy Python на стенде 07 после лога CS-вызовов.
-- `registration.yaml`: отслеживаемая заглушка с `REPLACE_ME_*` токенами. На реальном стенде заменить токены и сделать `chmod 600 matrix_connectors/telegram/registration.yaml`; `serve` отклоняет реальные registration-файлы с правами шире `0600` (`RegistryError::InsecurePermissions`), заглушка исключена.
+- `registration.yaml`: отслеживаемая заглушка с `REPLACE_ME_*` токенами **обоих** (`as_token` и `hs_token`) — только тогда она освобождена от проверки прав. На реальном стенде заменить токены и сделать `chmod 600 matrix_connectors/telegram/registration.yaml` (принимается `0600` или строже, без group/other bits); `serve` отклоняет реальные registration-файлы с правами шире (`RegistryError::InsecurePermissions`), symlink-файлы (`RegistryError::UnsafeRegistration`), а metadata проверяется по тому же открытому fd (lstat/fstat).
 - E2EE в HS-shim нет: мост должен работать с `encryption.allow: false` (plaintext).
 
 ## Бэкап и восстановление
@@ -111,15 +111,15 @@ cargo run --release -- restore --config config.restore.yaml --from backups/2026-
 scripts/restore.sh config.restore.yaml backups/2026-12-18
 ```
 
-- Бэкап содержит `db.sqlite`, `files/` (CAS) и `manifest.json` (формат, sha256 БД, счётчики). **Логи не бэкапятся как данные**; секреты в скрипты/манифест не пишутся.
-- Восстановление проверяет `manifest.json`, SHA-256 и `PRAGMA integrity_check`, затем копирует БД и CAS; после него работают `serve`/`mcp` на тех же данных (проверено roundtrip-тестом SQLite+CAS и smoke-serve).
+- Бэкап содержит `db.sqlite`, `files/` (CAS) и `manifest.json` формата **v2**: sha256 БД и полный список CAS-файлов (`path`, `size_bytes`, `sha256`) + `cas_bytes`. Бэкап собирается в staging-каталоге рядом и публикуется атомарно; `out_dir` должен отсутствовать или быть пустым (непустой отклоняется, старые CAS-файлы не смешиваются с новым манифестом). Каталоги бэкапа — `0700`, файлы — `0600`. **Логи не бэкапятся как данные**; секреты в скрипты/манифест не пишутся.
+- Восстановление требует чистый target: `target_db` не должен существовать, `files_dir` — отсутствовать или быть пустым. До публикации проверяются `manifest.json` (фиксированные имена `db.sqlite`/`files`, безопасные относительные пути без `..`/absolute/symlink, sha256/size каждого CAS-файла, отсутствие лишних/недостающих файлов, sha256 и `PRAGMA integrity_check` БД); БД и CAS предварительно stage-ятся и проверяются, затем публикуются атомарно (CAS → БД no-clobber, при ошибке второго шага первый откатывается). После восстановления работают `serve`/`mcp` на тех же данных (проверено roundtrip/CLI-тестами и smoke-serve на восстановленной БД).
 - PostgreSQL/MySQL живьём не проверялись; команды для них документированы в `scripts/backup.sh`/`scripts/restore.sh` и [`.doc/state/release-hardening.md`](.doc/state/release-hardening.md): `pg_dump --format=custom` / `pg_restore`, `mysqldump --single-transaction` / `mysql`, CAS — `rsync -a --delete <files_dir>/ <out>/files/` или `rclone` (без `logs/`).
 
 ## Опциональные модули и перф
 
 - Feature flags: `ai`, `mcp`, `jira` (default) + `kv`, `vectorizer`/`vectorizer-*`, `semantic`, `graph`, `media` (опциональные; выключенный модуль не тянет зависимости в бинарь — см. `cargo tree`). SQL-драйверы всегда скомпилированы все три, выбор — `db.driver`.
 - Perf/RAM v1 (методика и цифры — [`.doc/state/release-hardening.md`](.doc/state/release-hardening.md), [`.doc/state/release-checklist.md`](.doc/state/release-checklist.md)): idle SQLite `serve` укладывается в NFR-1 10–30 МБ RSS (фактический замер релизного профиля и пик под батчем указаны в state); синтетический бенч ingest/масштаба 10k/100k, сравнение multi-project JOIN vs материализованный `message_projects`, вывод по PG-партиционированию (§21.5) — там же.
-- Воспроизвести бенчи: `cargo test --release --offline --locked --test release_hardening -- --ignored --nocapture`.
+- Воспроизвести бенчи: `cargo test --release --offline --locked --test release_hardening -- --ignored --nocapture`; RSS idle/пик на реальном CS HTTP: `scripts/rss_smoke.sh` (release-бинарь).
 
 ## Ограничения v1 (честно)
 

@@ -14,10 +14,14 @@ mod synthetic;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use se_memory_core::backup::{BACKUP_DATABASE_FILE, BACKUP_FILES_DIR, run_backup, run_restore};
+use se_memory_core::backup::{
+    BACKUP_DATABASE_FILE, BACKUP_FILES_DIR, BACKUP_MANIFEST_FILE, BackupManifest, backup_sqlite,
+    restore_cas, run_backup, run_restore,
+};
 use se_memory_core::bootstrap::bootstrap;
 use se_memory_core::config::{AppConfig, ConfigError};
 use se_memory_core::db::{self, DbPool};
+use se_memory_core::importers::{ImportKind, ImportOptions, import_path};
 use se_memory_core::ingest::{Ingestor, NormalizedEvent};
 use se_memory_core::new_ulid;
 use se_memory_core::plugins::{PluginError, validate_migration_sql};
@@ -50,6 +54,89 @@ fn sqlite_config(db_path: &Path) -> AppConfig {
     config.db.driver = "sqlite".into();
     config.db.sqlite.path = db_path.to_string_lossy().into_owned();
     config
+}
+
+async fn live_backup_fixture(root: &Path, cas_files: &[(&str, &[u8])]) -> AppConfig {
+    let db_path = root.join("live/chatsink.db");
+    let files_dir = root.join("live/files");
+    let mut config = sqlite_config(&db_path);
+    config.files_dir = files_dir.to_string_lossy().into_owned();
+    let pool = fresh_pool(&config).await;
+    pool.close().await;
+    for (relative, bytes) in cas_files {
+        let path = files_dir.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+    }
+    config
+}
+
+fn copy_dir_recursive(source: &Path, dest: &Path) {
+    std::fs::create_dir_all(dest).unwrap();
+    for entry in std::fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let target = dest.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir_recursive(&path, &target);
+        } else {
+            std::fs::copy(&path, &target).unwrap();
+        }
+    }
+}
+
+fn read_manifest(dir: &Path) -> BackupManifest {
+    serde_json::from_str(&std::fs::read_to_string(dir.join(BACKUP_MANIFEST_FILE)).unwrap()).unwrap()
+}
+
+fn write_manifest(dir: &Path, manifest: &BackupManifest) {
+    std::fs::write(
+        dir.join(BACKUP_MANIFEST_FILE),
+        serde_json::to_vec_pretty(manifest).unwrap(),
+    )
+    .unwrap();
+}
+
+fn assert_no_staging_leftovers(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.contains(".tmp") && !name.contains(".restore"),
+            "staging leftover must be cleaned up: {name}"
+        );
+    }
+}
+
+async fn assert_restore_fails_without_target(
+    config: &AppConfig,
+    backup_dir: &Path,
+    message_part: &str,
+) -> String {
+    let err = run_restore(config, backup_dir)
+        .await
+        .expect_err("tampered backup must be rejected");
+    let text = err.to_string();
+    assert!(
+        text.contains(message_part),
+        "error should mention '{message_part}': {text}"
+    );
+    assert!(
+        !Path::new(&config.db.sqlite.path).exists(),
+        "target database must not be created on failed restore"
+    );
+    assert!(
+        !Path::new(&config.files_dir).exists(),
+        "target files_dir must not be created on failed restore"
+    );
+    assert_no_staging_leftovers(
+        Path::new(&config.db.sqlite.path)
+            .parent()
+            .unwrap_or_else(|| Path::new(".")),
+    );
+    text
 }
 
 #[test]
@@ -153,36 +240,110 @@ async fn real_registration_tokens_require_0600_and_placeholders_are_exempt() {
     let pool = fresh_pool(&cfg).await;
     let connectors = dir.join("connectors");
 
-    let real_dir = connectors.join("telegram");
-    std::fs::create_dir_all(&real_dir).unwrap();
-    let real_path = real_dir.join("registration.yaml");
-    std::fs::write(
-        &real_path,
-        "id: telegram-as\nas_token: real-secret-token\nsender_localpart: telegrambot\nnamespaces:\n  users:\n    - exclusive: false\n      regex: \"@telegram_.*:localhost\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&real_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    fn write_reg(connectors: &Path, name: &str, contents: &str, mode: u32) -> PathBuf {
+        let connector_dir = connectors.join(name);
+        std::fs::create_dir_all(&connector_dir).unwrap();
+        let path = connector_dir.join("registration.yaml");
+        std::fs::write(&path, contents).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        path
+    }
+
+    let real = "id: telegram-as\nas_token: real-as-secret-token\nhs_token: real-hs-secret-token\nsender_localpart: telegrambot\nnamespaces:\n  users:\n    - exclusive: false\n      regex: \"@telegram_.*:localhost\"\n";
+    let path = write_reg(&connectors, "telegram", real, 0o644);
     let err = load_and_register(&pool, &connectors).await.unwrap_err();
     assert!(
         matches!(err, RegistryError::InsecurePermissions(_)),
         "{err:?}"
     );
-    assert!(err.to_string().contains("0600"), "{err}");
+    let text = err.to_string();
+    assert!(text.contains("0600"), "{text}");
+    assert!(
+        !text.contains("real-as-secret-token") && !text.contains("real-hs-secret-token"),
+        "token leaked in error: {text}"
+    );
 
-    std::fs::set_permissions(&real_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // 0600 and stricter 0400 are accepted; no token appears in errors.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(load_and_register(&pool, &connectors).await.unwrap(), 1);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
     assert_eq!(load_and_register(&pool, &connectors).await.unwrap(), 1);
 
-    // Tracked placeholder stub (REPLACE_ME_*) is exempt even at git checkout mode.
-    let stub_dir = connectors.join("placeholder");
-    std::fs::create_dir_all(&stub_dir).unwrap();
-    let stub_path = stub_dir.join("registration.yaml");
+    // Both-token placeholder stub is exempt even at git checkout mode 0644.
+    let connectors2 = dir.join("connectors-placeholder");
+    write_reg(
+        &connectors2,
+        "placeholder",
+        "id: placeholder-as\nas_token: REPLACE_ME_placeholder_as\nhs_token: REPLACE_ME_placeholder_hs\nsender_localpart: placeholder\nnamespaces:\n  users: []\n",
+        0o644,
+    );
+    assert_eq!(load_and_register(&pool, &connectors2).await.unwrap(), 1);
+
+    // Only real token or missing hs_token is NOT a placeholder -> 0644 rejected.
+    let mixed1 = dir.join("connectors-mixed1");
+    write_reg(
+        &mixed1,
+        "mixed",
+        "id: mixed1-as\nas_token: real-mixed-secret\nhs_token: REPLACE_ME_placeholder_hs\nsender_localpart: mixed1\nnamespaces:\n  users: []\n",
+        0o644,
+    );
+    let err = load_and_register(&pool, &mixed1).await.unwrap_err();
+    assert!(
+        matches!(err, RegistryError::InsecurePermissions(_)),
+        "{err:?}"
+    );
+    assert!(!err.to_string().contains("real-mixed-secret"), "{err}");
+
+    let mixed2 = dir.join("connectors-mixed2");
+    write_reg(
+        &mixed2,
+        "mixed2",
+        "id: mixed2-as\nas_token: REPLACE_ME_placeholder_as\nhs_token: real-hs-mixed-secret\nsender_localpart: mixed2\nnamespaces:\n  users: []\n",
+        0o644,
+    );
+    let err = load_and_register(&pool, &mixed2).await.unwrap_err();
+    assert!(
+        matches!(err, RegistryError::InsecurePermissions(_)),
+        "{err:?}"
+    );
+    assert!(!err.to_string().contains("real-hs-mixed-secret"), "{err}");
+
+    let missing_hs = dir.join("connectors-missing-hs");
+    write_reg(
+        &missing_hs,
+        "missing-hs",
+        "id: missing-hs-as\nas_token: real-missing-hs-secret\nsender_localpart: missing\nnamespaces:\n  users: []\n",
+        0o644,
+    );
+    let err = load_and_register(&pool, &missing_hs).await.unwrap_err();
+    assert!(
+        matches!(err, RegistryError::InsecurePermissions(_)),
+        "{err:?}"
+    );
+    assert!(!err.to_string().contains("real-missing-hs-secret"), "{err}");
+
+    // Symlink registration is rejected even if the target is a valid 0600 file.
+    let symlink_root = dir.join("connectors-symlink");
+    let target_dir = dir.join("real-registration");
+    std::fs::create_dir_all(&target_dir).unwrap();
+    let target_file = target_dir.join("registration.yaml");
     std::fs::write(
-        &stub_path,
-        "id: placeholder-as\nas_token: REPLACE_ME_placeholder_token\nsender_localpart: placeholder\nnamespaces:\n  users: []\n",
+        &target_file,
+        "id: symlink-as\nas_token: symlink-as-secret-token\nhs_token: symlink-hs-secret-token\nsender_localpart: symlinkbot\nnamespaces:\n  users: []\n",
     )
     .unwrap();
-    std::fs::set_permissions(&stub_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    assert_eq!(load_and_register(&pool, &connectors).await.unwrap(), 2);
+    std::fs::set_permissions(&target_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let link_dir = symlink_root.join("linked");
+    std::fs::create_dir_all(&link_dir).unwrap();
+    std::os::unix::fs::symlink(&target_file, link_dir.join("registration.yaml")).unwrap();
+    let err = load_and_register(&pool, &symlink_root).await.unwrap_err();
+    assert!(
+        matches!(err, RegistryError::UnsafeRegistration(_)),
+        "{err:?}"
+    );
+    let text = err.to_string();
+    assert!(text.contains("symlink"), "{text}");
+    assert!(!text.contains("symlink-as-secret-token"), "{text}");
 
     pool.close().await;
     std::fs::remove_dir_all(&dir).ok();
@@ -311,12 +472,47 @@ async fn backup_and_restore_roundtrip_sqlite_and_cas_on_clean_directory() {
     let backup_dir = dir.join("backup");
     let manifest = run_backup(&config, &backup_dir).await.expect("backup");
     assert!(backup_dir.join(BACKUP_DATABASE_FILE).is_file());
-    assert!(backup_dir.join("manifest.json").is_file());
-    assert_eq!(manifest.cas_files, 1);
+    assert!(backup_dir.join(BACKUP_MANIFEST_FILE).is_file());
+    assert_eq!(manifest.format_version, 2);
+    assert_eq!(manifest.cas_files.len(), 1);
+    assert_eq!(manifest.cas_files[0].path, disk_path);
+    assert_eq!(manifest.cas_files[0].size_bytes, cas_bytes.len() as u64);
+    assert_eq!(manifest.cas_files[0].sha256, sha);
     assert_eq!(manifest.cas_bytes, cas_bytes.len() as u64);
     assert!(backup_dir.join(BACKUP_FILES_DIR).join(&disk_path).is_file());
     assert!(!backup_dir.join("logs").exists());
     assert!(!backup_dir.join("app.log").exists());
+    assert_eq!(read_manifest(&backup_dir), manifest);
+    // Every manifest CAS digest matches actual backup bytes.
+    for entry in &manifest.cas_files {
+        let bytes = std::fs::read(backup_dir.join(BACKUP_FILES_DIR).join(&entry.path)).unwrap();
+        assert_eq!(bytes.len() as u64, entry.size_bytes);
+        let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+        assert_eq!(digest, entry.sha256);
+    }
+    let db_digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+        std::fs::read(backup_dir.join(BACKUP_DATABASE_FILE)).unwrap(),
+    ));
+    assert_eq!(db_digest, manifest.database_sha256);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!(mode(&backup_dir), 0o700);
+        assert_eq!(mode(&backup_dir.join(BACKUP_DATABASE_FILE)), 0o600);
+        assert_eq!(mode(&backup_dir.join(BACKUP_MANIFEST_FILE)), 0o600);
+        assert_eq!(mode(&backup_dir.join(BACKUP_FILES_DIR)), 0o700);
+        assert_eq!(
+            mode(&backup_dir.join(BACKUP_FILES_DIR).join(&disk_path)),
+            0o600
+        );
+    }
 
     // Restore into a clean directory/config.
     let restored_dir = dir.join("restored");
@@ -338,6 +534,20 @@ async fn backup_and_restore_roundtrip_sqlite_and_cas_on_clean_directory() {
         cas_bytes
     );
     assert!(!restored_dir.join("logs/app.log").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!(mode(&restored_db), 0o600);
+        assert_eq!(mode(&restored_files), 0o700);
+        assert_eq!(mode(&restored_files.join(&disk_path)), 0o600);
+    }
 
     // Second restore into the same (now non-clean) location must be refused.
     let err = run_restore(&restored_config, &backup_dir)
@@ -385,6 +595,436 @@ async fn backup_and_restore_roundtrip_sqlite_and_cas_on_clean_directory() {
         .unwrap();
     assert_eq!(extra_report.inserted_events, 1);
     restored_pool.close().await;
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn restore_rejects_tampered_manifest_paths_symlinks_and_cas_mismatches() {
+    let dir = temp_dir("backup-tamper");
+    let config = live_backup_fixture(
+        &dir.join("live"),
+        &[
+            ("aa/bb/data.bin", b"cas-data-one"),
+            ("cc/dd/other.bin", b"cas-data-two"),
+        ],
+    )
+    .await;
+    let backup = dir.join("backup");
+    let manifest = run_backup(&config, &backup).await.expect("backup");
+    let original_manifest = std::fs::read(backup.join(BACKUP_MANIFEST_FILE)).unwrap();
+    let original_db = std::fs::read(backup.join(BACKUP_DATABASE_FILE)).unwrap();
+    let cas_one = backup.join(BACKUP_FILES_DIR).join("aa/bb/data.bin");
+    let original_cas_one = std::fs::read(&cas_one).unwrap();
+
+    let target_dir = dir.join("target");
+    let target_db = target_dir.join("chatsink.db");
+    let target_files = target_dir.join("files");
+    let target_config = {
+        let mut cfg = sqlite_config(&target_db);
+        cfg.files_dir = target_files.to_string_lossy().into_owned();
+        cfg
+    };
+
+    // 1. Manifest database_file: relative traversal + absolute path.
+    for bad in ["../outside.sqlite", "/etc/passwd"] {
+        let mut tampered = manifest.clone();
+        tampered.database_file = bad.to_string();
+        write_manifest(&backup, &tampered);
+        assert_restore_fails_without_target(
+            &target_config,
+            &backup,
+            "unsafe manifest database_file",
+        )
+        .await;
+        assert!(!dir.join("outside.sqlite").exists());
+    }
+    // 2. Manifest files_dir traversal / absolute.
+    for bad in ["../outside-files", "/tmp/outside-files"] {
+        let mut tampered = manifest.clone();
+        tampered.files_dir = bad.to_string();
+        write_manifest(&backup, &tampered);
+        assert_restore_fails_without_target(&target_config, &backup, "unsafe manifest files_dir")
+            .await;
+    }
+    // 3. Manifest CAS path traversal / absolute.
+    let mut tampered = manifest.clone();
+    tampered.cas_files[0].path = "../outside.bin".into();
+    write_manifest(&backup, &tampered);
+    assert_restore_fails_without_target(&target_config, &backup, "path escapes").await;
+    let mut tampered = manifest.clone();
+    tampered.cas_files[0].path = "/etc/passwd".into();
+    write_manifest(&backup, &tampered);
+    assert_restore_fails_without_target(&target_config, &backup, "absolute path").await;
+    std::fs::write(backup.join(BACKUP_MANIFEST_FILE), &original_manifest).unwrap();
+
+    // 4. Symlink inside backup CAS (even if it points at matching bytes).
+    let outside_copy = dir.join("outside-copy.bin");
+    std::fs::write(&outside_copy, &original_cas_one).unwrap();
+    std::fs::remove_file(&cas_one).unwrap();
+    std::os::unix::fs::symlink(&outside_copy, &cas_one).unwrap();
+    assert_restore_fails_without_target(&target_config, &backup, "symlink").await;
+    assert!(!dir.join("outside-copy-target").exists());
+    std::fs::remove_file(&cas_one).unwrap();
+    std::fs::write(&cas_one, &original_cas_one).unwrap();
+
+    // 5. Symlink as backup DB / manifest.
+    let db_copy = dir.join("db-copy.sqlite");
+    std::fs::write(&db_copy, &original_db).unwrap();
+    std::fs::remove_file(backup.join(BACKUP_DATABASE_FILE)).unwrap();
+    std::os::unix::fs::symlink(&db_copy, backup.join(BACKUP_DATABASE_FILE)).unwrap();
+    assert_restore_fails_without_target(&target_config, &backup, "symlink").await;
+    std::fs::remove_file(backup.join(BACKUP_DATABASE_FILE)).unwrap();
+    std::fs::write(backup.join(BACKUP_DATABASE_FILE), &original_db).unwrap();
+
+    // 6. Missing CAS file.
+    std::fs::remove_file(&cas_one).unwrap();
+    assert_restore_fails_without_target(&target_config, &backup, "missing manifest file").await;
+    std::fs::write(&cas_one, &original_cas_one).unwrap();
+
+    // 7. Corrupted CAS file (same size, different bytes).
+    let mut corrupted = original_cas_one.clone();
+    corrupted[0] ^= 0xff;
+    std::fs::write(&cas_one, &corrupted).unwrap();
+    assert_restore_fails_without_target(&target_config, &backup, "does not match manifest").await;
+    std::fs::write(&cas_one, &original_cas_one).unwrap();
+
+    // 8. Extra unlisted CAS file.
+    let extra = backup.join(BACKUP_FILES_DIR).join("ee/ff/extra.bin");
+    std::fs::create_dir_all(extra.parent().unwrap()).unwrap();
+    std::fs::write(&extra, b"extra").unwrap();
+    assert_restore_fails_without_target(&target_config, &backup, "unlisted extra file").await;
+    std::fs::remove_file(&extra).unwrap();
+
+    // 9. Substituted CAS file + manifest size-only update (sha mismatch).
+    let mut tampered = manifest.clone();
+    std::fs::write(&cas_one, b"substituted-bytes").unwrap();
+    tampered.cas_files[0].size_bytes = b"substituted-bytes".len() as u64;
+    tampered.cas_bytes = tampered
+        .cas_files
+        .iter()
+        .map(|entry| entry.size_bytes)
+        .sum();
+    write_manifest(&backup, &tampered);
+    assert_restore_fails_without_target(&target_config, &backup, "does not match manifest").await;
+    std::fs::write(&cas_one, &original_cas_one).unwrap();
+    std::fs::write(backup.join(BACKUP_MANIFEST_FILE), &original_manifest).unwrap();
+
+    // 10. Manifest cas_bytes / DB digest inconsistency.
+    let mut tampered = manifest.clone();
+    tampered.cas_bytes += 1;
+    write_manifest(&backup, &tampered);
+    assert_restore_fails_without_target(&target_config, &backup, "byte total").await;
+    std::fs::write(backup.join(BACKUP_MANIFEST_FILE), &original_manifest).unwrap();
+    let mut bad_db = original_db.clone();
+    bad_db[0] ^= 0xff;
+    std::fs::write(backup.join(BACKUP_DATABASE_FILE), &bad_db).unwrap();
+    assert_restore_fails_without_target(&target_config, &backup, "database checksum mismatch")
+        .await;
+    std::fs::write(backup.join(BACKUP_DATABASE_FILE), &original_db).unwrap();
+
+    // 11. Valid backup still restores after all tampering was reverted.
+    let restored = run_restore(&target_config, &backup)
+        .await
+        .expect("valid restore");
+    assert_eq!(restored, manifest);
+    assert!(target_db.is_file());
+    assert!(target_files.join("aa/bb/data.bin").is_file());
+    assert_no_staging_leftovers(&target_dir);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn restore_is_staged_clean_only_and_retryable_after_cas_failure() {
+    let dir = temp_dir("backup-atomic");
+    let config =
+        live_backup_fixture(&dir.join("live"), &[("aa/bb/data.bin", b"atomic-cas-data")]).await;
+    let good_backup = dir.join("good-backup");
+    let manifest = run_backup(&config, &good_backup).await.expect("backup");
+
+    // CAS failure (missing file) must leave no target and must not block retry.
+    let bad_backup = dir.join("bad-backup");
+    copy_dir_recursive(&good_backup, &bad_backup);
+    std::fs::remove_file(bad_backup.join(BACKUP_FILES_DIR).join("aa/bb/data.bin")).unwrap();
+    let target_dir = dir.join("target");
+    let target_db = target_dir.join("chatsink.db");
+    let target_files = target_dir.join("files");
+    let target_config = {
+        let mut cfg = sqlite_config(&target_db);
+        cfg.files_dir = target_files.to_string_lossy().into_owned();
+        cfg
+    };
+    assert_restore_fails_without_target(&target_config, &bad_backup, "missing manifest file").await;
+    assert!(
+        !target_dir.exists(),
+        "failed validation must not create target dirs"
+    );
+    // Fixed/valid backup retries successfully into the same clean target.
+    let restored = run_restore(&target_config, &good_backup)
+        .await
+        .expect("retry restore");
+    assert_eq!(restored, manifest);
+    assert!(target_db.is_file());
+    assert_eq!(
+        std::fs::read(target_files.join("aa/bb/data.bin")).unwrap(),
+        b"atomic-cas-data"
+    );
+    assert_no_staging_leftovers(&target_dir);
+
+    // Non-empty files_dir is refused without modifying sentinel data.
+    let nonempty_target = dir.join("nonempty-target");
+    let sentinel_files = nonempty_target.join("files");
+    std::fs::create_dir_all(&sentinel_files).unwrap();
+    std::fs::write(sentinel_files.join("keep.txt"), b"do-not-touch").unwrap();
+    let nonempty_config = {
+        let mut cfg = sqlite_config(&nonempty_target.join("chatsink.db"));
+        cfg.files_dir = sentinel_files.to_string_lossy().into_owned();
+        cfg
+    };
+    let err = run_restore(&nonempty_config, &good_backup)
+        .await
+        .expect_err("non-empty files_dir must be refused");
+    assert!(err.to_string().contains("must be empty"), "{err}");
+    assert_eq!(
+        std::fs::read(sentinel_files.join("keep.txt")).unwrap(),
+        b"do-not-touch"
+    );
+    assert!(!nonempty_target.join("chatsink.db").exists());
+    assert_no_staging_leftovers(&nonempty_target);
+
+    // Existing DB is refused without clobbering its bytes; files_dir untouched.
+    let existing_target = dir.join("existing-target");
+    std::fs::create_dir_all(&existing_target).unwrap();
+    let existing_db = existing_target.join("chatsink.db");
+    std::fs::write(&existing_db, b"existing-db-bytes").unwrap();
+    let existing_config = {
+        let mut cfg = sqlite_config(&existing_db);
+        cfg.files_dir = existing_target.join("files").to_string_lossy().into_owned();
+        cfg
+    };
+    let err = run_restore(&existing_config, &good_backup)
+        .await
+        .expect_err("existing DB must be refused");
+    assert!(err.to_string().contains("already exists"), "{err}");
+    assert_eq!(std::fs::read(&existing_db).unwrap(), b"existing-db-bytes");
+    assert!(!existing_target.join("files").exists());
+
+    // restore_cas itself refuses a non-empty destination and accepts a clean one.
+    let cas_target = dir.join("cas-target");
+    std::fs::create_dir_all(&cas_target).unwrap();
+    std::fs::write(cas_target.join("sentinel"), b"keep").unwrap();
+    assert!(restore_cas(&good_backup.join(BACKUP_FILES_DIR), &cas_target).is_err());
+    assert_eq!(std::fs::read(cas_target.join("sentinel")).unwrap(), b"keep");
+    let cas_clean = dir.join("cas-clean");
+    let (count, bytes) = restore_cas(&good_backup.join(BACKUP_FILES_DIR), &cas_clean).unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(bytes, b"atomic-cas-data".len() as u64);
+    assert_eq!(
+        std::fs::read(cas_clean.join("aa/bb/data.bin")).unwrap(),
+        b"atomic-cas-data"
+    );
+
+    // An existing EMPTY files_dir is allowed and replaced atomically.
+    let empty_target = dir.join("empty-files-target");
+    let empty_files = empty_target.join("files");
+    std::fs::create_dir_all(&empty_files).unwrap();
+    let empty_config = {
+        let mut cfg = sqlite_config(&empty_target.join("chatsink.db"));
+        cfg.files_dir = empty_files.to_string_lossy().into_owned();
+        cfg
+    };
+    run_restore(&empty_config, &good_backup)
+        .await
+        .expect("empty target files_dir is allowed");
+    assert!(empty_target.join("chatsink.db").is_file());
+    assert!(empty_files.join("aa/bb/data.bin").is_file());
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn repeated_backup_requires_clean_out_dir_atomic_sqlite_replace_and_permissions() {
+    let dir = temp_dir("backup-repeat");
+    let config = live_backup_fixture(&dir.join("live"), &[("aa/bb/one.bin", b"backup-one")]).await;
+    let out_dir = dir.join("backup");
+    let first = run_backup(&config, &out_dir).await.expect("first backup");
+    let old_manifest = std::fs::read(out_dir.join(BACKUP_MANIFEST_FILE)).unwrap();
+    let old_cas = std::fs::read(out_dir.join(BACKUP_FILES_DIR).join("aa/bb/one.bin")).unwrap();
+
+    // Second backup into the same non-empty directory is rejected, leaving the
+    // previous backup byte-for-byte intact.
+    let second_cas = Path::new(&config.files_dir).join("cc/dd/two.bin");
+    std::fs::create_dir_all(second_cas.parent().unwrap()).unwrap();
+    std::fs::write(&second_cas, b"backup-two").unwrap();
+    let err = run_backup(&config, &out_dir)
+        .await
+        .expect_err("non-empty out_dir must be rejected");
+    assert!(err.to_string().contains("must be empty"), "{err}");
+    assert_eq!(
+        std::fs::read(out_dir.join(BACKUP_MANIFEST_FILE)).unwrap(),
+        old_manifest
+    );
+    assert_eq!(
+        std::fs::read(out_dir.join(BACKUP_FILES_DIR).join("aa/bb/one.bin")).unwrap(),
+        old_cas
+    );
+    assert!(
+        !out_dir
+            .join(BACKUP_FILES_DIR)
+            .join("cc/dd/two.bin")
+            .exists(),
+        "stale merge from a rejected backup must not happen"
+    );
+    assert_no_staging_leftovers(&dir);
+
+    // Existing EMPTY output directory is accepted and replaced atomically.
+    let empty_out = dir.join("backup-empty");
+    std::fs::create_dir_all(&empty_out).unwrap();
+    let empty_backup = run_backup(&config, &empty_out)
+        .await
+        .expect("empty out_dir is accepted");
+    assert_eq!(empty_backup.cas_files.len(), 2);
+    assert_eq!(read_manifest(&empty_out), empty_backup);
+
+    // Fresh directory gets a consistent new manifest with the new CAS file.
+    let fresh_out = dir.join("backup-fresh");
+    let fresh = run_backup(&config, &fresh_out).await.expect("fresh backup");
+    assert_eq!(fresh.cas_files.len(), 2);
+    assert!(
+        fresh_out
+            .join(BACKUP_FILES_DIR)
+            .join("aa/bb/one.bin")
+            .is_file()
+    );
+    assert!(
+        fresh_out
+            .join(BACKUP_FILES_DIR)
+            .join("cc/dd/two.bin")
+            .is_file()
+    );
+    assert_eq!(read_manifest(&fresh_out), fresh);
+    assert_eq!(first.cas_files.len(), 1);
+
+    // backup_sqlite replaces an existing destination atomically without temp leftovers.
+    let atomic_dest = dir.join("atomic.sqlite");
+    backup_sqlite(Path::new(&config.db.sqlite.path), &atomic_dest)
+        .await
+        .expect("first atomic backup");
+    backup_sqlite(Path::new(&config.db.sqlite.path), &atomic_dest)
+        .await
+        .expect("second atomic backup replaces dest");
+    assert_no_staging_leftovers(&dir);
+    let pool = fresh_pool(&sqlite_config(&atomic_dest)).await;
+    pool.close().await;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!(mode(&fresh_out), 0o700);
+        assert_eq!(mode(&fresh_out.join(BACKUP_FILES_DIR)), 0o700);
+        assert_eq!(mode(&fresh_out.join(BACKUP_FILES_DIR).join("aa/bb")), 0o700);
+        assert_eq!(
+            mode(&fresh_out.join(BACKUP_FILES_DIR).join("aa/bb/one.bin")),
+            0o600
+        );
+        assert_eq!(mode(&fresh_out.join(BACKUP_DATABASE_FILE)), 0o600);
+        assert_eq!(mode(&fresh_out.join(BACKUP_MANIFEST_FILE)), 0o600);
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn importers_report_and_logs_redact_secret_from_error_path() {
+    #[derive(Clone, Default)]
+    struct Buffer(Arc<Mutex<Vec<u8>>>);
+    struct Guard(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Guard {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buffer {
+        type Writer = Guard;
+        fn make_writer(&'a self) -> Self::Writer {
+            Guard(Arc::clone(&self.0))
+        }
+    }
+
+    let dir = temp_dir("importers-redaction");
+    let export_dir = dir.join("exports");
+    std::fs::create_dir_all(&export_dir).unwrap();
+    let secret = "import-secret-token-789";
+    // A valid export + a malformed Discord JSON whose name contains
+    // `token=<secret>`: the parse warning is non-fatal, includes the path, and
+    // sanitize_error_message must redact the secret in report/log.
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("fixtures/discord-export.json");
+    std::fs::copy(fixture, export_dir.join("ok.json")).unwrap();
+    std::fs::write(
+        export_dir.join(format!("broken?token={secret}.json")),
+        "{not-valid-json",
+    )
+    .unwrap();
+    let config = sqlite_config(&dir.join("db.sqlite"));
+    let pool = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(fresh_pool(&config));
+    let buffer = Buffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(buffer.clone())
+        .finish();
+    let report = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let _guard = tracing::subscriber::set_default(subscriber);
+            import_path(
+                &pool,
+                ImportKind::DiscordChatExporter,
+                ImportOptions::new("discord_main", &export_dir),
+            )
+            .await
+        })
+        .expect("broken record in directory is non-fatal");
+    assert!(report.errors >= 1, "errors={}", report.errors);
+    let last_error = report.last_error.clone().unwrap_or_default();
+    assert!(
+        !last_error.contains(secret),
+        "report.last_error leaked secret: {last_error}"
+    );
+    assert!(
+        last_error.contains("[REDACTED]"),
+        "last_error should show redaction marker: {last_error}"
+    );
+    let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+    assert!(!logs.contains(secret), "import log leaked secret: {logs}");
+    assert!(
+        logs.contains("[REDACTED]"),
+        "log should show redaction: {logs}"
+    );
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(pool.close());
     std::fs::remove_dir_all(&dir).ok();
 }
 

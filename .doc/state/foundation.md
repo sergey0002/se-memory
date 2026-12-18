@@ -270,17 +270,22 @@ api_port=8085 mcp_port=8090`), SIGINT → строка shutdown, код 0.
 Актуальный полный прогон после задачи 28 (2026-12-18, ветка `feat/28-hardening`,
 `--offline --locked`, CARGO_TARGET_DIR=`tmp/shared-target`):
 
-- `cargo test --offline --locked --quiet` (default `ai+mcp+jira`) — **463 passed, 5 ignored,
-  0 failed**; `cargo test --offline --locked --quiet --features media` — **483 passed,
-  5 ignored, 0 failed**; `cargo test --offline --locked --release --quiet` — **463 passed,
+- `cargo test --offline --locked --quiet` (default `ai+mcp+jira`) — **469 passed, 5 ignored,
+  0 failed**; `cargo test --offline --locked --quiet --features media` — **489 passed,
+  5 ignored, 0 failed**; `cargo test --offline --locked --release --quiet` — **469 passed,
   5 ignored, 0 failed**.
-- Учтены новые тесты задачи 28: `core/tests/release_hardening.rs` — 11 passed + 3 ignored
-  perf-бенча (loopback bind/non-loopback bearer, URL secrets, 0600 registration, DDL-guard
-  регрессии, backup/restore SQLite+CAS, tailer/importers/AI/Jira secret redaction, shipped
-  config/driver validation); +2 unit `importers::common::tests` (sanitize); +1 CLI
-  `backup_and_restore_cli_roundtrip_sqlite_and_cas`; +11 media-тестов/юнитов при `--features media`.
-  Ignored: 3 бенча `release_hardening` (synthetic batch ingest, SQLite scale 10k/100k,
-  multi-project JOIN vs materialized) + 2 bench-теста `session_mcp`.
+- Учтены новые тесты задачи 28 (с учётом ревью-исправлений): `core/tests/release_hardening.rs` —
+  15 passed + 3 ignored perf-бенча (loopback bind/non-loopback bearer, URL secrets,
+  registration 0600/0400/оба placeholder/mixed/missing hs_token/symlink, DDL-guard регрессии,
+  backup/restore SQLite+CAS manifest v2 + tampered paths/symlink/CAS mismatch/atomic staged
+  restore/clean target/repeated backup/0700-0600, tailer/importers/AI/Jira redaction, shipped
+  config/driver validation); +1 тест `ai_queue::thousand_messages_survive_restart_without_task_loss`
+  (1000 сообщений после рестарта); +1 unit `backup::tests` (manifest/path validation);
+  +2 unit `importers::common::tests` (sanitize); +1 CLI
+  `backup_and_restore_cli_roundtrip_sqlite_and_cas`; +20 media-тестов/юнитов при `--features media`
+  (483 → 489 после +6 новых default-тестов). Ignored: 3 бенча `release_hardening` (synthetic
+  batch ingest, SQLite scale 10k/100k, multi-project JOIN vs materialized) + 2 bench-теста
+  `session_mcp`.
 - `cargo fmt --all -- --check` и `cargo clippy --offline --locked --all-targets -- -D warnings`
   зелёные; `cargo check --offline --locked --no-default-features` зелёный. Полные
   PG/MySQL/Qdrant/Jira/LLM живые стенды не запускались (env-gated/mock), живой mautrix/TG —
@@ -351,15 +356,18 @@ tailer), config URL отклоняет userinfo/query/fragment без эха з�
 реальных коннекторов требует 0600 (`RegistryError::InsecurePermissions`, заглушка `REPLACE_ME_*`
 освобождена); DDL-guard регрессии (чужой префикс/DROP/multi-statement/инъекции); SQL-аудит
 исправил интерполяцию имени плагина (`knowledge.rs`) и LIMIT/OFFSET (`session_mcp.rs`), остальное
-— bound-параметры/валидированные идентификаторы; release-замеры: idle RSS **17.61 МБ** (median
-25 × ps, warm-up 2 с), пик на батче 2000 CS **23.31 МБ** (`VmHWM`/`ru_maxrss`, `/usr/bin/time`
+— bound-параметры/валидированные идентификаторы; release-замеры: idle RSS **16.82 МБ** (median
+25 × ps, warm-up 2 с), пик на батче 2000 CS **23.05 МБ** (`VmHWM`/`ru_maxrss`, `/usr/bin/time`
 нет), synthetic batch ingest 10k 7.9 с ≈1266 msg/s, scale 10k/100k ≈1.16k/1.05k msg/s, 100k БД
 ≈104 МБ; §21.4 JOIN vs materialized: страница 17.7 vs 18.9 мс (JOIN), COUNT 85.6 vs 15.7 мс,
 материализация 135 мс → **оставляем JOIN**; §21.5 партиционирование PG **для v1 не требуется**
 (решение отложено до live PG 10M+); бэкап/восстановление: CLI `backup`/`restore` SQLite
-`VACUUM INTO` + integrity_check + sha256 manifest + CAS (`files_dir`, логи не входят), скрипты
-`scripts/backup.sh`/`restore.sh`, PG/MySQL команды документированы; восстановление проверено на
-чистом каталоге (библиотечный и CLI-тесты + ручной `serve`/MCP stdio smoke); `LICENSE`
+`VACUUM INTO` + integrity_check + manifest v2 (sha256 БД + per-file CAS path/size/sha256) +
+CAS (`files_dir`, логи не входят), staging/атомарная публикация, чистый target (DB absent,
+files_dir absent/empty), 0700/0600 permissions, path/symlink/containment checks, `out_dir`
+absent/empty; скрипты `scripts/backup.sh`/`restore.sh` (+ `scripts/rss_smoke.sh`), PG/MySQL
+команды документированы; восстановление проверено на чистом каталоге (библиотечный/CLI-тесты
+с tampered manifest/CAS/atomic rollback/retry + ручной `serve`/MCP stdio smoke); `LICENSE`
 Apache-2.0 и `THIRD-PARTY-LICENSES.md` (393 пакета, GPL/AGPL-only нет, mautrix AGPL — отдельные
 процессы); README переписан (быстрый старт SQLite, конфиг/env, плагины, импорт, Telegram
 ограничения, бэкап, ограничения v1), `matrix_connectors/telegram/driver.yaml` актуализирован

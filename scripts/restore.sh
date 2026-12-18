@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Restore SQLite database + CAS files from a backup produced by scripts/backup.sh
-# into a CLEAN target configured by [config.yaml]. The restore refuses to
-# overwrite an existing database file; restore into a fresh directory/config,
+# into a CLEAN target configured by [config.yaml]: target DB must not exist and
+# target files_dir must be absent or empty. Restore validates manifest v2 (fixed
+# db/files names, safe relative paths, per-file size+sha256, DB digest), stages
+# and verifies DB+CAS before publishing both atomically (rollback on failure).
+# Existing data is never overwritten; restore into a fresh directory/config,
 # verify it, then switch your config/env over to it.
 #
 # Usage:

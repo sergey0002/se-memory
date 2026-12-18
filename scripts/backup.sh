@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Backup SQLite database + CAS files via the se-memory binary (`backup`
 # subcommand, SQLite `VACUUM INTO` + integrity/checksum verification).
+# Everything is built in a sibling staging directory and published atomically;
+# out_dir must be absent or empty (a non-empty directory is rejected so stale
+# CAS files never mix with a new manifest). Manifest format v2 lists every CAS
+# file with relative path, size and sha256; directories are 0700, files 0600.
 # Logs are never included; secrets live only in env and are not written to the
 # backup directory or manifest.
 #

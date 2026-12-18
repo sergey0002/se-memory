@@ -445,6 +445,79 @@ async fn restart_with_pending_tasks_drains_without_loss() {
 }
 
 #[tokio::test]
+async fn thousand_messages_survive_restart_without_task_loss() {
+    let mock = spawn_mock(|_, _| MockReply::ok(r#"{"summary":"thousand-ok"}"#)).await;
+    let root = temp_dir("thousand-restart");
+    let config = app_config(&root, &mock.base_url, test_queue_config(1, 0, 3));
+    let pool = database(&config).await;
+    let (_dir, descriptor) = create_plugin(&root, PLUGIN_NAME, hook_ok());
+    create_table(&pool, PLUGIN_NAME).await;
+
+    let queue1 = build_queue(&pool, &config, &descriptor, None);
+    for index in 0..1000usize {
+        let outcome = enqueue(
+            &queue1,
+            &descriptor,
+            json!({"event_id": format!("bulk-{index}"), "text_body": format!("message {index}")}),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!outcome.deduplicated, "distinct messages must not dedup");
+    }
+    assert_eq!(
+        scalar(&pool, "SELECT COUNT(*) FROM core_ai_tasks").await,
+        1000
+    );
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT COUNT(*) FROM core_ai_tasks WHERE status = 'pending'"
+        )
+        .await,
+        1000
+    );
+    drop(queue1);
+
+    // New queue instance on the same DB simulates a process restart.
+    let queue2 = build_queue(&pool, &config, &descriptor, None);
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT COUNT(*) FROM core_ai_tasks WHERE status = 'pending'"
+        )
+        .await,
+        1000,
+        "all 1000 pending tasks must survive restart"
+    );
+    let mut processed = 0usize;
+    while queue2.run_once().await.unwrap() {
+        processed += 1;
+        assert!(processed <= 1000, "queue processed more than 1000 tasks");
+    }
+    assert_eq!(processed, 1000);
+    assert_eq!(mock.count(), 1000);
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT COUNT(*) FROM core_ai_tasks WHERE status = 'done'"
+        )
+        .await,
+        1000
+    );
+    assert_eq!(
+        scalar(&pool, "SELECT COUNT(*) FROM ai_test_items").await,
+        1000
+    );
+    assert_eq!(
+        scalar(&pool, "SELECT COUNT(*) FROM core_ai_active_dedup").await,
+        0
+    );
+    pool.close().await;
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
 async fn duplicate_enqueue_dedups_active_and_cache_hit_skips_http() {
     let mock = spawn_mock(|_, _| MockReply::ok(r#"{"summary":"dedup-ok"}"#)).await;
     let root = temp_dir("dedup");

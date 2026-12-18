@@ -307,8 +307,10 @@ latency/RAM; детали замеров — [session-mcp.md](session-mcp.md).
 - `normalized_body`-выборка для сниппетов сессионных сообщений — задача 19
   (до неё используется `text_body`).
 - Наполнение `gaps` в `get_coverage` остаётся `[]` (задача 21 реализовала jobs/курсоры и cron gap-fill, но поле ответа не расширяла; см. [backfill.md](backfill.md)).
-- Материализация `message_projects` и замер JOIN на 10M+ — сознательно
-  отложены (решение §21.4; замер — задача 28).
+- Замер §21.4 выполнен задачей 28 (`.doc/state/release-hardening.md`): 20k
+  сообщений/20 чатов × 2 проекта — страница JOIN 17.7 мс vs materialized
+  18.9 мс, COUNT 85.6 vs 15.7 мс, материализация 135 мс; **оставляем JOIN
+  через `project_chats`**, `message_projects` не материализуем в v1.
 - Запись привязок к проектам через UI/CLI не входит в v1; доступны
   `ProjectRepository` и прямой SQL (+ хук `project.assigned`).
 

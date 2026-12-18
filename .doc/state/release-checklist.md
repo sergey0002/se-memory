@@ -10,10 +10,10 @@
 | Критерий ТЗ §20 | Статус | Доказательство / ссылка |
 |---|---|---|
 | sqlx 3 драйвера, миграции | ✅ | `core/src/db.rs`, `core/tests/db_integration.rs` (env-gated PG/MySQL), `core/tests/schema.rs`; драйверы всегда в бинаре; миграции common + per-backend в `core/migrations/`. Живые PG/MySQL локально не запускались — CI job `test-db`. |
-| appservice-приём + HS-shim | ✅ | `core/src/sink/matrix_cs.rs` (CS send/state/register/media/profile/sync, `as_token` + namespace, `?user_id`), `core/tests/cs_ingest.rs` (8), `core/tests/hs_shim.rs` (4); реальный `serve` smoke: `/ _matrix/client/versions` 200 на loopback. |
+| appservice-приём + HS-shim | ⚠️ (B проверено, A гейт открыт) | `core/src/sink/matrix_cs.rs` (CS send/state/register/media/profile/sync, `as_token` + namespace, `?user_id`, real-token `registration.yaml` 0600/без symlink), `core/tests/cs_ingest.rs` (8), `core/tests/hs_shim.rs` (4); реальный `serve` smoke: `/_matrix/client/versions` 200 на loopback. **Фаза A задачи 06 (спайк по логам живого моста, `cs_calls` в `driver.yaml`) не выполнена** — Known issue (стенд 07, `hs-shim.md`). |
 | TG-сообщение → `events` + `messages` за <50 мс | ⚠️ | Локальный CS HTTP путь: 2000 сообщений через реальный sink за 6.58 с (≈3.3 мс/сообщение в среднем при 8-way concurrency), `events=2000/messages=2000` (release-замер в state). **Живой mautrix-telegram/Telegram (задача 07) не проверялся — Known issue (нет стенда).** |
 | Повтор txn → без дублей | ✅ | `core/tests/cs_ingest.rs` (idempotent send txn, повторный txnId/event_id, state/reaction/mentions), ручной прогон: 10 повторных txnId не изменили `events=2000/messages=2000`. |
-| RAM ≤30 МБ (SQLite idle) | ✅ | Release `serve`: idle RSS median **17.61 МБ** (25 × `ps -o rss=`, warm-up 2 с, 18 032 КБ все отсчёты); пик на батче 2000 CS: **23.31 МБ** (`VmHWM`/`ru_maxrss`). Методика/конфиг — [release-hardening.md](release-hardening.md). |
+| RAM ≤30 МБ (SQLite idle) | ✅ | Release `serve`: idle RSS median **16.82 МБ** (контрольный запуск `scripts/rss_smoke.sh`: 25 × `ps -o rss=`, warm-up 2 с, 17 224 КБ; ручной прогон 17.61 МБ); пик на батче 2000 CS: **23.05 МБ** (`VmHWM`/`ru_maxrss`, ручной 23.31 МБ). Скрипт и методика — [release-hardening.md](release-hardening.md). |
 | Переключение sqlite↔pg↔mysql конфигом без правки кода | ✅ (конфиг/CI) | `db.driver` в `config.yaml`; все три sqlx-бэкенда компилируются всегда (`foundation.md`), `db_integration.rs`/`schema.rs` env-gated smoke; CI `.github/workflows/ci.yml` job `test-db` ×3. Локально живой PG/MySQL не поднимался. |
 | CI-матрица ×3 СУБД (audit M9) | ✅ (конфиг) | `.github/workflows/ci.yml` `test-db` с postgres:17/mysql:8.4; локальный прогон — SQLite. |
 
@@ -30,7 +30,7 @@
 | Критерий ТЗ §20 | Статус | Доказательство / ссылка |
 |---|---|---|
 | очередь + rate + cache + retry, prompt-render, JSON-валидация | ✅ (mock) | `core/src/ai.rs`, `core/src/ai_queue.rs`; `core/tests/ai_client.rs` (15), `core/tests/ai_queue.rs` (28), `core/tests/ai_summarizer.rs` (5); mock OpenAI-compatible endpoint. |
-| 1000 сообщений → без потерь задач после рестарта | ✅ (mock) | `ai_queue` тесты восстановления claim/pending после рестарта и persistent batch/cron; `ai_summarizer` рестарт посередине batch-окна; `session_mcp` AI-summary lifecycle. |
+| 1000 сообщений → без потерь задач после рестарта | ✅ (mock) | `core/tests/ai_queue.rs::thousand_messages_survive_restart_without_task_loss`: 1000 distinct сообщений → 1000 pending `core_ai_tasks` → новый экземпляр `AiQueue` на той же БД → все 1000 обработаны `done`, 1000 строк `ai_test_items`, mock=1000; плюс `restart_with_pending_tasks...`, `ai_summarizer` restart batch, `session_mcp` AI-summary lifecycle. |
 | Невалидный JSON модели → retry→failed+лог | ✅ (mock) | `core/tests/ai_summarizer.rs` (invalid/schema-invalid JSON → retry → failed, без строки в таблице, лог `plugin=ai_summarizer`), `core/tests/knowledge_extractor.rs` (invalid/out-of-range indices → failed без строк). |
 | Identifiers не из ответа модели | ✅ | `core/src/plugin_api.rs`, `core/src/knowledge.rs`, `core/src/ai_queue.rs`; тесты `ai_summarizer` (подмена chat_id/project_id игнорируется), `knowledge_extractor` (source_indices→event_id из контекста, подмена id). |
 | Живой LLM endpoint | ⚠️ Known issue | Локальный/мок endpoint; живые ключи/модель не проверялись. |
@@ -54,7 +54,7 @@
 | Выгрузка за период идемпотентна при повторе | ✅ | `importers.rs` (повторный импорт inserted=0/skipped=N для всех трёх), `backfill_jobs.rs` (повторный диапазон/checkpoint), `tests/cli.rs` повторный `import` на восстановленной БД `inserted=0 skipped=8`. |
 | Чекпоинт возобновляет | ✅ | `backfill_jobs.rs` (interrupt/resume, курсор `batch:n`, `chats.backfill_cursor`), `importers/driver.rs` `batch:<n>`. |
 | Provenance `live|backfill|import` различим | ✅ | `core/src/ingest.rs` `provenance`, тесты `ingest.rs`, `importers.rs`, `backfill_jobs.rs`; `get_provenance`/coverage/stats учитывают. |
-| Живой mautrix/Telegram и реальные экспорты | ⚠️ Known issue | Задача 07 стенд не поднимался; `driver.yaml` `mode: config_only` + FR-2.5 ограничение (backfill до первого логина); реальные архивы не проверялись. |
+| Живой mautrix/Telegram и реальные экспорты | ⚠️ Known issue | Задача 07 стенд не поднимался; `driver.yaml` `mode: config_only` + FR-2.5 ограничение (backfill до первого логина); **гейт фазы A задачи 06 (`cs_calls` лог не записан, см. `.doc/state/hs-shim.md`/`tasks/06-hs-shim-and-media-cas.md`) открыт**; реальные архивы не проверялись. |
 
 ## M6 — Отключаемые модули
 
@@ -78,7 +78,7 @@
 
 ## Сводка Known issues (не выдавать за выполненное)
 
-1. **M1 live:** живой mautrix-telegram/Telegram smoke и пин версии моста — задача 07 (блокер стенда); реальное время TG→события <50 мс не измерено (локальный CS-путь укладывается).
+1. **M1 live:** живой mautrix-telegram/Telegram smoke и пин версии моста — задача 07 (блокер стенда); **гейт спайка фазы A задачи 06 (`cs_calls` не записан)** тоже открыт до стенда; реальное время TG→события <50 мс не измерено (локальный CS-путь укладывается).
 2. **Живые внешние системы:** PostgreSQL/MySQL (только env-gated CI), Qdrant/pgvector, Jira/HTTPS, LLM/эмбеддинги — не проверялись локально; PG-партиционирование >10M отложено до живого PG-бенчмарка.
 3. **Функциональные границы v1:** нет federation/E2EE/UI; backfill mautrix до первого логина; multi-project knowledge — только первый проект; leases P2; cross-encoder; внешний граф Ladybug/Neo4j; media video duration/транскрипция/ffmpeg; CLI `backfill` — заглушка; PG/MySQL backup — документированные команды, не CLI; webhook Jira.
 4. **Инфраструктура/среда:** `/usr/bin/time` и `sqlite3` CLI отсутствуют — использованы эквивалентные `VmHWM`/`ru_maxrss` и Rust/sqlx `VACUUM INTO`; `cargo metadata --offline` неполон из-за Windows/Redox-only `bitflags 1.3.2` — лицензии собраны из crate-манифестов с явной пометкой пробела.
