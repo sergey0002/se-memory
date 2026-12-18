@@ -342,4 +342,7 @@ fallback. Сессионные MCP-tools (`session_brief`/`session_recall`/`sess
 - `get_project_stats` обогащает участников полями `facts/decisions/tasks`
   (см. таблицу инструментов и [knowledge-extractor.md](knowledge-extractor.md));
   `mcp_projects` проверяет нули без плагина, `knowledge_extractor` — реальный
-  вклад и disabled-политику.
+  вклад и disabled-политику. `knowledge_plugin_active` требует наличия всех
+  четырёх таблиц плагина и `enabled=TRUE`: partial install с отсутствующей
+  таблицей даёт нули stats без SQL-ошибки, а plugin-tool `get_facts`/
+  `graph_neighbors` возвращает MCP tool error (не паникует).

@@ -34,3 +34,40 @@
 ```bash
 cargo test --quiet --test knowledge_extractor
 ```
+
+## Исправления по ревью (2026-12-19)
+
+- **Домены:** `schemas/domains.yaml` использует mapper `preserve_columns:
+  [created_at]` и `coalesce_columns: [parent_id, description]`; повторный
+  батч без parent/description сохраняет существующие поля и `created_at`,
+  явные непустые значения обновляют. `normalize_document_with_existing`
+  учитывает загруженную из БД иерархию (`Tx::fetch_domain_hierarchy`):
+  циклы/глубина >8 через существующие домены отклоняют новый link с
+  сохранением прежнего parent/NULL; auto-parent не перетирает existing.
+- **Mode override:** `ai_queue::handle_hook_event`/`tick_cron` отдают
+  приоритет effective-config `mode` над дефолтом hook YAML; per-chat/project
+  overrides `mode`/`min_text_length`/`batch`/`priority` проверены тестом с
+  temp-конфигом. Hook yaml `mode: batch` остаётся fallback.
+- **Partial install:** `knowledge_plugin_active` проверяет все 4 таблицы
+  плагина (`facts`/`domains`/`fact_domains`/`relations`) и `enabled=TRUE`;
+  stats/brief при отсутствии любой таблицы возвращают базовые/пустые данные
+  без SQL-ошибки, declarative tools возвращают MCP tool error без паники.
+- **Cache-hit:** `serve_cache_hit` выполняет mapped/pipeline-запись и
+  переход `pending→done` в одной TX; ошибка откатывает задачу/строки, удаляет
+  повреждённый cache-entry и возвращает ошибку enqueue (следующая попытка
+  идёт через модель), валидный cache-hit переписывает строки и
+  переиспользует done-задачу без HTTP.
+- **Multi-project ограничение:** задача очереди несёт один `project_id`;
+  для чата с несколькими проектами knowledge_extractor обрабатывает только
+  первый `project_ids[0]` (фанаута по проектам нет) — зафиксировано в
+  README/state/коде.
+- **Метаданные `model`:** в facts пишется resolved модель AI-клиента
+  (`response.model`/кэша), не значение из JSON модели; `project_id`/
+  `chat_id`/`event_id` — из trusted task context/батча, `prompt_hash` —
+  вычисленный очередью.
+- **Тесты:** `core/tests/knowledge_extractor.rs` — 14 тестов по умолчанию
+  (+1 graph-only = 15 с `--features graph`), добавлены проверки hook
+  condition skip, overrides, сохранения полей/DB-циклов доменов, partial
+  install, cache-hit (valid/invalid), best-effort ошибки graph-проекции,
+  project/entity/clamp для `graph_neighbors`/`get_facts`, пустого/
+  out-of-range `evidence_indices`; unit-тест mapper preserve/coalesce.

@@ -7,9 +7,10 @@
 //! axum mock (no real model or network access).
 
 use std::collections::{BTreeSet, VecDeque};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::body::{Body, to_bytes};
 use axum::extract::State;
@@ -17,16 +18,18 @@ use axum::http::{Request, StatusCode};
 use axum::response::Response;
 use axum::routing::any;
 use axum::{Json, Router};
+use chrono::DateTime;
 use se_memory_core::ai::AiClient;
 use se_memory_core::ai_queue::{AiQueue, register_declarative_hooks};
 use se_memory_core::config::{
     AiBackoffConfig, AiBatchConfig, AiQueueConfig, AppConfig, HooksConfig, SessionToolsConfig,
 };
 use se_memory_core::db::{self, DbPool};
-use se_memory_core::hooks::HookEngine;
+use se_memory_core::hooks::{HookEngine, HookEvent};
 use se_memory_core::ingest::{Ingestor, NormalizedEvent};
 use se_memory_core::knowledge::{
-    KnowledgeLimits, KnowledgeMeta, normalize_document, normalize_domain_name,
+    ExistingDomainParents, KnowledgeLimits, KnowledgeMeta, normalize_document,
+    normalize_document_with_existing, normalize_domain_name,
 };
 use se_memory_core::mcp::http::router_with_registry;
 use se_memory_core::mcp::tools::{self, GetProjectStatsParams};
@@ -36,6 +39,7 @@ use se_memory_core::session_mcp::project_brief;
 use serde_json::{Value, json};
 use sqlx::Row as _;
 use tower::ServiceExt;
+use tracing_subscriber::fmt::MakeWriter;
 
 const PLUGIN_NAME: &str = "knowledge_extractor";
 const SOURCE_ID: &str = "ke-source";
@@ -45,6 +49,84 @@ const KEY_ENV: &str = "SE_MEMORY_TEST_KNOWLEDGE_AI_KEY";
 const SECRET_KEY: &str = "sk-knowledge-test-secret-key";
 const BASE_TS_MS: i64 = 1_765_900_000_000;
 const TOKEN: &str = "knowledge-mcp-test-token";
+
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+struct LogGuard(Arc<Mutex<Vec<u8>>>);
+
+impl Write for LogGuard {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for LogBuffer {
+    type Writer = LogGuard;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        LogGuard(Arc::clone(&self.0))
+    }
+}
+
+static LOG_BUFFER: OnceLock<LogBuffer> = OnceLock::new();
+
+fn logs() -> String {
+    let buffer = LOG_BUFFER.get_or_init(|| {
+        let buffer = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(buffer.clone())
+            .finish();
+        use tracing_subscriber::util::SubscriberInitExt as _;
+        let _ = subscriber.try_init();
+        buffer
+    });
+    String::from_utf8(
+        buffer
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone(),
+    )
+    .unwrap_or_default()
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_all(&path, &target)?;
+        } else {
+            std::fs::copy(&path, &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copy the real plugin into a temp plugins dir and replace config.yaml with a
+/// test-specific document (validated by the same plugin config schema).
+fn temp_plugins_with_config(label: &str, config_yaml: &str) -> PathBuf {
+    let root = temp_dir(label);
+    let plugins = root.join("plugins");
+    let plugin_dir = plugins.join(PLUGIN_NAME);
+    copy_dir_all(&repo_plugin_dir(), &plugin_dir).expect("copy knowledge plugin");
+    std::fs::write(plugin_dir.join("config.yaml"), config_yaml).expect("write temp config");
+    plugins
+}
 
 fn repo_plugins_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -159,6 +241,29 @@ impl TestEnv {
         backoff_s: u64,
         graph_enabled: bool,
     ) -> Self {
+        Self::create_with(
+            label,
+            base_url,
+            max_attempts,
+            backoff_s,
+            graph_enabled,
+            false,
+            repo_plugins_dir(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_with(
+        label: &str,
+        base_url: &str,
+        max_attempts: u32,
+        backoff_s: u64,
+        graph_enabled: bool,
+        cache_enabled: bool,
+        plugins_dir: PathBuf,
+    ) -> Self {
+        let _ = logs();
         let dir = temp_dir(label);
         let mut config = AppConfig::default();
         config.db.driver = "sqlite".into();
@@ -183,14 +288,14 @@ impl TestEnv {
                 max_window_seconds: 30,
             },
         };
-        config.ai.cache.enabled = false;
+        config.ai.cache.enabled = cache_enabled;
         config.modules.graph = graph_enabled;
         config.graph.enabled = true;
         config.hooks = HooksConfig {
             pre_commit_timeout_ms: 5_000,
             default_on_error: "rollback".to_string(),
         };
-        config.plugins_dir = repo_plugins_dir().display().to_string();
+        config.plugins_dir = plugins_dir.display().to_string();
         let migrations = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
         let pool = db::init(&config, &migrations)
             .await
@@ -265,8 +370,8 @@ impl TestEnv {
     }
 
     async fn install_and_wire(&self, hooks: &HookEngine) -> (PluginLoader, Arc<AiQueue>) {
-        let descriptor =
-            load_manifest(&repo_plugin_dir()).expect("load knowledge_extractor manifest");
+        let plugin_dir = Path::new(&self.config.plugins_dir).join(PLUGIN_NAME);
+        let descriptor = load_manifest(&plugin_dir).expect("load knowledge_extractor manifest");
         assert_eq!(descriptor.manifest.kind, PluginKind::Declarative);
         assert_eq!(descriptor.manifest.requires_modules, vec!["ai".to_string()]);
         let loader = PluginLoader::new(self.pool.clone(), Some(hooks.clone()));
@@ -280,6 +385,48 @@ impl TestEnv {
         let queue = self.build_queue(hooks);
         register_declarative_hooks(hooks, queue.clone(), Path::new(&self.config.plugins_dir));
         (loader, queue)
+    }
+
+    async fn add_chat(&self, chat_id: &str, project: Option<&str>) {
+        let DbPool::Sqlite(sqlite) = &self.pool else {
+            unreachable!("tests use SQLite")
+        };
+        sqlx::query("INSERT INTO chats (chat_id, source_id, external_id, chat_type, title, is_archived, created_at, updated_at) VALUES (?, ?, ?, 'group', ?, FALSE, ?, ?)")
+            .bind(chat_id)
+            .bind(SOURCE_ID)
+            .bind(format!("ext-{chat_id}"))
+            .bind(format!("Chat {chat_id}"))
+            .bind("2026-12-17T00:00:00Z")
+            .bind("2026-12-17T00:00:00Z")
+            .execute(sqlite)
+            .await
+            .expect("insert custom chat");
+        if let Some(project_id) = project {
+            sqlx::query("INSERT INTO project_chats (project_id, chat_id, role, assigned_at) VALUES (?, ?, 'primary', ?)")
+                .bind(project_id)
+                .bind(chat_id)
+                .bind("2026-12-17T00:00:00Z")
+                .execute(sqlite)
+                .await
+                .expect("link custom chat");
+        }
+    }
+
+    async fn add_project(&self, project_id: &str) {
+        let DbPool::Sqlite(sqlite) = &self.pool else {
+            unreachable!("tests use SQLite")
+        };
+        sqlx::query(
+            "INSERT INTO projects (project_id, name, description, status, created_at, updated_at) VALUES (?, ?, ?, 'active', ?, ?)",
+        )
+        .bind(project_id)
+        .bind(format!("Project {project_id}"))
+        .bind("Goal")
+        .bind("2026-12-17T00:00:00Z")
+        .bind("2026-12-17T00:00:00Z")
+        .execute(sqlite)
+        .await
+        .expect("insert custom project");
     }
 
     async fn close(self) {
@@ -477,6 +624,80 @@ fn valid_document() -> String {
         ]
     })
     .to_string()
+}
+
+fn minimal_document(text: &str, domain: &str) -> String {
+    json!({
+        "facts": [{
+            "text": text,
+            "kind": "fact",
+            "source_indices": [0],
+            "domains": [{"name": domain, "parent": null, "description": null}]
+        }],
+        "relations": []
+    })
+    .to_string()
+}
+
+fn knowledge_hook_event(event_id: &str, text: &str) -> HookEvent {
+    HookEvent::new(
+        "message.created",
+        json!({
+            "event_id": event_id,
+            "chat_id": CHAT_ID,
+            "sender_id": "alice",
+            "project_ids": [PROJECT_ID],
+            "msg_type": "text",
+            "text_body": text,
+            "origin_server_ts": BASE_TS_MS,
+            "reply_to_event_id": null,
+            "json": {}
+        }),
+    )
+    .with_event_id(event_id)
+}
+
+fn chat_events(chat_id: &str, prefix: &str, count: usize, text: &str) -> Vec<NormalizedEvent> {
+    (0..count)
+        .map(|index| {
+            let sender = if index.is_multiple_of(2) {
+                "alice"
+            } else {
+                "bob"
+            };
+            normalized(
+                &format!("${prefix}-{index}"),
+                chat_id,
+                sender,
+                text,
+                BASE_TS_MS + (index as i64) * 1_000,
+            )
+        })
+        .collect()
+}
+
+async fn fetch_domain(
+    pool: &DbPool,
+    domain_key: &str,
+) -> (String, Option<String>, Option<String>, String, String) {
+    let DbPool::Sqlite(sqlite) = pool else {
+        unreachable!("tests use SQLite")
+    };
+    let row = sqlx::query(
+        "SELECT domain_id, parent_id, description, created_at, updated_at FROM knowledge_extractor_domains WHERE project_id = ? AND domain_key = ?",
+    )
+    .bind(PROJECT_ID)
+    .bind(domain_key)
+    .fetch_one(sqlite)
+    .await
+    .unwrap();
+    (
+        row.get("domain_id"),
+        row.get("parent_id"),
+        row.get("description"),
+        row.get("created_at"),
+        row.get("updated_at"),
+    )
 }
 
 #[tokio::test]
@@ -765,6 +986,26 @@ async fn batch_flow_extracts_facts_domains_relations_tools_stats_and_brief() {
             .unwrap(),
         json!([])
     );
+    // Explicit over-limit is safely clamped to max=100; below-min is rejected.
+    let clamped_facts = get_facts
+        .execute(&env.pool, &json!({"project_id": PROJECT_ID, "limit": 1000}))
+        .await
+        .unwrap();
+    assert!(
+        clamped_facts.as_array().unwrap().len() <= 100,
+        "clamped get_facts: {clamped_facts}"
+    );
+    assert_eq!(
+        clamped_facts.as_array().unwrap().len(),
+        4,
+        "one row per fact-domain pair after clamp: {clamped_facts}"
+    );
+    assert!(
+        get_facts
+            .execute(&env.pool, &json!({"project_id": PROJECT_ID, "limit": 0}))
+            .await
+            .is_err()
+    );
 
     // graph_neighbors works from the SQL plugin relations without graph module.
     let graph_neighbors = registry
@@ -814,6 +1055,85 @@ async fn batch_flow_extracts_facts_domains_relations_tools_stats_and_brief() {
             .await
             .unwrap(),
         json!([])
+    );
+    // Project isolation filter: an existing entity in another project is empty.
+    assert_eq!(
+        graph_neighbors
+            .execute(
+                &env.pool,
+                &json!({"entity": storage_fact_id, "project_id": "other-project", "depth": 2, "limit": 10}),
+            )
+            .await
+            .unwrap(),
+        json!([])
+    );
+    // Entity kinds: participant, message and domain endpoints are traversable.
+    let participant_edges = graph_neighbors
+        .execute(
+            &env.pool,
+            &json!({"entity": "alice", "project_id": PROJECT_ID, "depth": 1, "limit": 50}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        participant_edges
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["relation_type"] == "authored" && row["target_id"] == storage_fact_id)
+    );
+    let message_edges = graph_neighbors
+        .execute(
+            &env.pool,
+            &json!({"entity": "$ke-0", "project_id": PROJECT_ID, "depth": 1, "limit": 50}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        message_edges.as_array().unwrap().iter().any(
+            |row| row["relation_type"] == "derived_from" && row["source_id"] == storage_fact_id
+        )
+    );
+    let domain_edges = graph_neighbors
+        .execute(
+            &env.pool,
+            &json!({"entity": domain_releases, "project_id": PROJECT_ID, "depth": 1, "limit": 50}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        domain_edges
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["relation_type"] == "mentions" && row["target_id"] == *domain_releases)
+    );
+    // limit above max is clamped; below-min and depth <1 are rejected.
+    let clamped_neighbors = graph_neighbors
+        .execute(
+            &env.pool,
+            &json!({"entity": storage_fact_id, "project_id": PROJECT_ID, "depth": 2, "limit": 1000}),
+        )
+        .await
+        .unwrap();
+    assert!(clamped_neighbors.as_array().unwrap().len() <= 100);
+    assert!(
+        graph_neighbors
+            .execute(
+                &env.pool,
+                &json!({"entity": storage_fact_id, "project_id": PROJECT_ID, "depth": 1, "limit": 0}),
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        graph_neighbors
+            .execute(
+                &env.pool,
+                &json!({"entity": storage_fact_id, "project_id": PROJECT_ID, "depth": 0, "limit": 10}),
+            )
+            .await
+            .is_err()
     );
 
     // Stats additively counts authored facts/decisions/tasks per participant.
@@ -1104,6 +1424,48 @@ async fn out_of_range_index_and_model_identifier_injection_fail_without_rows() {
         "model-root-ids",
         &injected_root,
         "JSON Schema validation failed",
+    )
+    .await;
+
+    let empty_evidence = json!({
+        "facts": [{
+            "text": "Факт без evidence для связи.",
+            "source_indices": [0],
+            "domains": [{"name": "Домен"}]
+        }],
+        "relations": [{
+            "type": "mentions",
+            "source_fact": 0,
+            "target_domain": "Домен",
+            "evidence_indices": []
+        }]
+    })
+    .to_string();
+    run_failure_case(
+        "empty-evidence",
+        &empty_evidence,
+        "JSON Schema validation failed",
+    )
+    .await;
+
+    let out_of_range_evidence = json!({
+        "facts": [{
+            "text": "Факт с плохим индексом evidence.",
+            "source_indices": [0],
+            "domains": [{"name": "Домен"}]
+        }],
+        "relations": [{
+            "type": "mentions",
+            "source_fact": 0,
+            "target_domain": "Домен",
+            "evidence_indices": [99]
+        }]
+    })
+    .to_string();
+    run_failure_case(
+        "bad-evidence-index",
+        &out_of_range_evidence,
+        "outside the batch",
     )
     .await;
 }
@@ -1489,6 +1851,897 @@ fn config_merge_and_domain_normalization_cycles() {
     for (a, b) in plan.domains.iter().zip(plan_again.domains.iter()) {
         assert_eq!(a.domain_id, b.domain_id);
     }
+}
+
+#[tokio::test]
+async fn domain_upsert_preserves_fields_and_rejects_db_aware_cycles() {
+    let response1 = json!({
+        "facts": [{
+            "text": "Первый факт про хранилище.",
+            "source_indices": [0],
+            "domains": [
+                {"name": "Хранилище", "parent": "Инженерия", "description": "desc1"},
+                {"name": "Инженерия", "parent": "Команда", "description": "eng"}
+            ]
+        }],
+        "relations": []
+    })
+    .to_string();
+    let response2 = json!({
+        "facts": [{
+            "text": "Второй факт без parent и description.",
+            "source_indices": [0],
+            "domains": [{"name": "Хранилище"}, {"name": "Инженерия"}]
+        }],
+        "relations": []
+    })
+    .to_string();
+    let response3 = json!({
+        "facts": [{
+            "text": "Третий факт меняет parent и description.",
+            "source_indices": [0],
+            "domains": [
+                {"name": "Хранилище", "parent": "Релизы", "description": "desc2"},
+                {"name": "Релизы", "parent": "Архив", "description": "rel"}
+            ]
+        }],
+        "relations": []
+    })
+    .to_string();
+    let response4 = json!({
+        "facts": [{
+            "text": "Четвертый факт пытается создать циклы.",
+            "source_indices": [0],
+            "domains": [
+                {"name": "Релизы", "parent": "Хранилище"},
+                {"name": "Архив", "parent": "Хранилище"},
+                {"name": "Новое", "parent": "Инженерия"}
+            ]
+        }],
+        "relations": []
+    })
+    .to_string();
+    let mock = spawn_mock(vec![response1, response2, response3, response4]).await;
+    let env = TestEnv::create("domain-preserve", &mock.base_url, 2, 0, false).await;
+    let hooks = HookEngine::new(env.pool.clone(), env.config.hooks.clone());
+    let (_loader, queue) = env.install_and_wire(&hooks).await;
+
+    // Batch 1: create hierarchy Хранилище -> Инженерия -> Команда with descriptions.
+    Ingestor::with_hooks(&env.pool, hooks.clone())
+        .ingest(SOURCE_ID, "live", &batch_events(0, 20))
+        .await
+        .expect("ingest batch 1");
+    assert!(queue.run_once().await.unwrap());
+    assert_eq!(
+        scalar(
+            &env.pool,
+            "SELECT COUNT(*) FROM knowledge_extractor_domains"
+        )
+        .await,
+        3
+    );
+    let storage1 = fetch_domain(&env.pool, "хранилище").await;
+    let eng1 = fetch_domain(&env.pool, "инженерия").await;
+    let cmd1 = fetch_domain(&env.pool, "команда").await;
+    assert_eq!(storage1.1.as_deref(), Some(eng1.0.as_str()));
+    assert_eq!(storage1.2.as_deref(), Some("desc1"));
+    assert_eq!(eng1.1.as_deref(), Some(cmd1.0.as_str()));
+    assert_eq!(eng1.2.as_deref(), Some("eng"));
+    assert!(cmd1.1.is_none());
+
+    // Batch 2: same domains without parent/description -> all stored fields
+    // (including created_at) must be preserved, no duplicates.
+    Ingestor::with_hooks(&env.pool, hooks.clone())
+        .ingest(SOURCE_ID, "live", &batch_events(20, 20))
+        .await
+        .expect("ingest batch 2");
+    assert!(queue.run_once().await.unwrap());
+    assert_eq!(
+        scalar(
+            &env.pool,
+            "SELECT COUNT(*) FROM knowledge_extractor_domains"
+        )
+        .await,
+        3
+    );
+    let storage2 = fetch_domain(&env.pool, "хранилище").await;
+    let eng2 = fetch_domain(&env.pool, "инженерия").await;
+    let cmd2 = fetch_domain(&env.pool, "команда").await;
+    assert_eq!(storage2.0, storage1.0);
+    assert_eq!(storage2.1, storage1.1);
+    assert_eq!(storage2.2, storage1.2);
+    assert_eq!(
+        storage2.3, storage1.3,
+        "created_at must not change on upsert"
+    );
+    assert_eq!(eng2.0, eng1.0);
+    assert_eq!(eng2.1, eng1.1);
+    assert_eq!(eng2.2, eng1.2);
+    assert_eq!(eng2.3, eng1.3, "auto/root row created_at preserved");
+    assert_eq!(cmd2.1, cmd1.1);
+    assert_eq!(cmd2.2, cmd1.2);
+    assert_eq!(cmd2.3, cmd1.3, "auto-added parent row preserved");
+
+    // Batch 3: explicit new parent/description updates them; created_at stays.
+    Ingestor::with_hooks(&env.pool, hooks.clone())
+        .ingest(SOURCE_ID, "live", &batch_events(40, 20))
+        .await
+        .expect("ingest batch 3");
+    assert!(queue.run_once().await.unwrap());
+    assert_eq!(
+        scalar(
+            &env.pool,
+            "SELECT COUNT(*) FROM knowledge_extractor_domains"
+        )
+        .await,
+        5
+    );
+    let storage3 = fetch_domain(&env.pool, "хранилище").await;
+    let releases3 = fetch_domain(&env.pool, "релизы").await;
+    let archive3 = fetch_domain(&env.pool, "архив").await;
+    let eng3 = fetch_domain(&env.pool, "инженерия").await;
+    let cmd3 = fetch_domain(&env.pool, "команда").await;
+    assert_eq!(storage3.1.as_deref(), Some(releases3.0.as_str()));
+    assert_eq!(storage3.2.as_deref(), Some("desc2"));
+    assert_eq!(
+        storage3.3, storage1.3,
+        "created_at preserved after explicit update"
+    );
+    assert_eq!(releases3.1.as_deref(), Some(archive3.0.as_str()));
+    assert_eq!(releases3.2.as_deref(), Some("rel"));
+    assert!(archive3.1.is_none());
+    assert_eq!(eng3.1, eng1.1);
+    assert_eq!(eng3.2, eng1.2);
+    assert_eq!(eng3.3, eng1.3);
+    assert_eq!(cmd3.3, cmd1.3);
+
+    // Batch 4: attempts to introduce cycles through stored ancestors and to
+    // re-parent an auto-added existing parent; existing hierarchy is preserved,
+    // a new child of an existing domain gets the valid link.
+    Ingestor::with_hooks(&env.pool, hooks.clone())
+        .ingest(SOURCE_ID, "live", &batch_events(60, 20))
+        .await
+        .expect("ingest batch 4");
+    assert!(queue.run_once().await.unwrap());
+    assert_eq!(
+        scalar(
+            &env.pool,
+            "SELECT COUNT(*) FROM knowledge_extractor_domains"
+        )
+        .await,
+        6
+    );
+    let storage4 = fetch_domain(&env.pool, "хранилище").await;
+    let releases4 = fetch_domain(&env.pool, "релизы").await;
+    let archive4 = fetch_domain(&env.pool, "архив").await;
+    let eng4 = fetch_domain(&env.pool, "инженерия").await;
+    let new4 = fetch_domain(&env.pool, "новое").await;
+    assert_eq!(storage4.1.as_deref(), Some(releases4.0.as_str()));
+    assert_eq!(storage4.2.as_deref(), Some("desc2"));
+    assert_eq!(storage4.3, storage1.3);
+    assert_eq!(
+        releases4.1.as_deref(),
+        Some(archive4.0.as_str()),
+        "cycle attempt for Релизы must preserve existing parent Архив"
+    );
+    assert!(
+        archive4.1.is_none(),
+        "cycle attempt for Архив must keep NULL parent"
+    );
+    assert_eq!(
+        eng4.1.as_deref(),
+        Some(cmd3.0.as_str()),
+        "existing auto-parent must not be overwritten"
+    );
+    assert_eq!(eng4.2.as_deref(), Some("eng"));
+    assert_eq!(eng4.3, eng1.3);
+    assert_eq!(new4.1.as_deref(), Some(eng4.0.as_str()));
+
+    // Verify no cycle remains in the whole persisted project hierarchy.
+    let pool_rows: Vec<(String, Option<String>)> = {
+        let DbPool::Sqlite(sqlite) = &env.pool else {
+            unreachable!()
+        };
+        sqlx::query_as(
+            "SELECT domain_id, parent_id FROM knowledge_extractor_domains WHERE project_id = ?",
+        )
+        .bind(PROJECT_ID)
+        .fetch_all(sqlite)
+        .await
+        .unwrap()
+    };
+    let parents: std::collections::HashMap<String, Option<String>> =
+        pool_rows.into_iter().collect();
+    for start in parents.keys() {
+        let mut current = start.clone();
+        let mut seen = BTreeSet::new();
+        while let Some(Some(parent)) = parents.get(&current) {
+            assert!(seen.insert(current.clone()), "cycle involving {start}");
+            current = parent.clone();
+        }
+    }
+    assert_eq!(
+        scalar(
+            &env.pool,
+            "SELECT COUNT(*) FROM core_ai_tasks WHERE status = 'done'"
+        )
+        .await,
+        4
+    );
+    assert_eq!(mock.count(), 4);
+    env.close().await;
+}
+
+#[test]
+fn db_aware_parent_validation_rejects_cycles_and_depth_over_existing_chain() {
+    let payload = json!([
+        {"event_id": "$e0", "sender_id": "alice", "chat_id": CHAT_ID, "origin_server_ts": 1000}
+    ]);
+    let meta = KnowledgeMeta {
+        project_id: Some(PROJECT_ID.into()),
+        chat_id: Some(CHAT_ID.into()),
+        model: "m".into(),
+        prompt_hash: "h".into(),
+    };
+    let limits = KnowledgeLimits {
+        max_facts_per_batch: 50,
+        max_domains_per_fact: 20,
+        max_domains_per_batch: 100,
+        max_relations_per_batch: 100,
+    };
+    let mut existing = ExistingDomainParents::new();
+    existing.insert("a".into(), Some("b".into()));
+    existing.insert("b".into(), Some("c".into()));
+    existing.insert("c".into(), None);
+    let doc = json!({
+        "facts": [{
+            "text": "Факт про цикл в БД.",
+            "source_indices": [0],
+            "domains": [
+                {"name": "C", "parent": "A"},
+                {"name": "D", "parent": "A"}
+            ]
+        }],
+        "relations": []
+    });
+    let plan = normalize_document_with_existing(&doc, &payload, &meta, limits, &existing).unwrap();
+    let c = plan
+        .domains
+        .iter()
+        .find(|row| row.domain_key == "c")
+        .unwrap();
+    assert!(
+        c.parent_id.is_none(),
+        "new link C->A must be rejected (existing A->B->C), keeping old parent"
+    );
+    let d = plan
+        .domains
+        .iter()
+        .find(|row| row.domain_key == "d")
+        .unwrap();
+    let a = plan
+        .domains
+        .iter()
+        .find(|row| row.domain_key == "a")
+        .unwrap();
+    assert_eq!(d.parent_id.as_deref(), Some(a.domain_id.as_str()));
+
+    // Existing chain d1..d9 (d9 is at depth 8): adding a child d10 would be
+    // depth 9, so it is rejected; d9 itself at depth 8 would be allowed.
+    let mut deep = ExistingDomainParents::new();
+    deep.insert("d1".into(), None);
+    for level in 2..=9 {
+        deep.insert(format!("d{level}"), Some(format!("d{}", level - 1)));
+    }
+    let deep_doc = json!({
+        "facts": [{
+            "text": "Факт про глубину в БД.",
+            "source_indices": [0],
+            "domains": [{"name": "D10", "parent": "D9"}]
+        }],
+        "relations": []
+    });
+    let plan = normalize_document_with_existing(&deep_doc, &payload, &meta, limits, &deep).unwrap();
+    let d10 = plan
+        .domains
+        .iter()
+        .find(|row| row.domain_key == "d10")
+        .unwrap();
+    assert!(d10.parent_id.is_none(), "depth > 8 must be rejected safely");
+}
+
+const OVERRIDE_CONFIG: &str = r#"defaults:
+  enabled: true
+  model: null
+  json_mode: null
+  mode: batch
+  batch: {max_messages: 20, max_window_seconds: 1800}
+  min_text_length: 20
+  priority: 50
+  limits:
+    max_facts_per_batch: 50
+    max_domains_per_fact: 8
+    max_domains_per_batch: 100
+    max_relations_per_batch: 100
+sources:
+  ke-source:
+    enabled: true
+    chats:
+      "!ke-pm:test":
+        mode: per_message
+        min_text_length: 5
+      "!ke-batch:test":
+        batch:
+          max_messages: 5
+          max_window_seconds: 1800
+projects:
+  project_ke:
+    enabled: true
+    priority: 10
+  project_proj:
+    enabled: true
+    priority: 20
+    min_text_length: 5
+"#;
+
+#[tokio::test]
+async fn hook_condition_skips_unlinked_short_and_overrides_apply() {
+    // Part A: default config skips chats without project_ids and short text.
+    let mock = spawn_mock(vec![]).await;
+    let env = TestEnv::create("hook-conditions", &mock.base_url, 2, 0, false).await;
+    let hooks = HookEngine::new(env.pool.clone(), env.config.hooks.clone());
+    let (_loader, queue) = env.install_and_wire(&hooks).await;
+    env.add_chat("!ke-unlinked:test", None).await;
+    Ingestor::with_hooks(&env.pool, hooks.clone())
+        .ingest(
+            SOURCE_ID,
+            "live",
+            &chat_events(
+                "!ke-unlinked:test",
+                "unlinked",
+                1,
+                "unlinked long message without any project binding",
+            ),
+        )
+        .await
+        .expect("ingest unlinked");
+    assert_eq!(
+        scalar(&env.pool, "SELECT COUNT(*) FROM core_ai_tasks").await,
+        0,
+        "unlinked chat (empty project_ids) must not enqueue"
+    );
+    Ingestor::with_hooks(&env.pool, hooks.clone())
+        .ingest(
+            SOURCE_ID,
+            "live",
+            &chat_events(CHAT_ID, "short", 1, "short text"),
+        )
+        .await
+        .expect("ingest short");
+    assert_eq!(
+        scalar(&env.pool, "SELECT COUNT(*) FROM core_ai_tasks").await,
+        0,
+        "short text below min_text_length must not enqueue"
+    );
+    Ingestor::with_hooks(&env.pool, hooks.clone())
+        .ingest(
+            SOURCE_ID,
+            "live",
+            &chat_events(
+                CHAT_ID,
+                "long",
+                1,
+                "long linked message with enough characters for condition",
+            ),
+        )
+        .await
+        .expect("ingest long");
+    assert_eq!(
+        scalar(&env.pool, "SELECT COUNT(*) FROM core_ai_tasks").await,
+        1,
+        "long linked message must enqueue"
+    );
+    assert!(!queue.run_once().await.unwrap(), "batch window not due yet");
+    env.close().await;
+
+    // Part B: per-source/chat/project overrides for mode/min_text_length/batch/priority.
+    let plugins_dir = temp_plugins_with_config("overrides-plugin", OVERRIDE_CONFIG);
+    let response = minimal_document("Факт для override теста.", "Домен");
+    let mock2 = spawn_mock(vec![response.clone(), response.clone(), response.clone()]).await;
+    let env2 = TestEnv::create_with(
+        "overrides-env",
+        &mock2.base_url,
+        2,
+        0,
+        false,
+        false,
+        plugins_dir,
+    )
+    .await;
+    env2.add_project("project_proj").await;
+    env2.add_chat("!ke-pm:test", Some(PROJECT_ID)).await;
+    env2.add_chat("!ke-batch:test", Some(PROJECT_ID)).await;
+    env2.add_chat("!ke-proj:test", Some("project_proj")).await;
+    let hooks2 = HookEngine::new(env2.pool.clone(), env2.config.hooks.clone());
+    let (_loader2, queue2) = env2.install_and_wire(&hooks2).await;
+
+    // Chat override mode=per_message + min_text_length=5 (default 20), project
+    // override priority=10: two short messages become two tasks immediately.
+    let pm_events = vec![
+        normalized("$pm-0", "!ke-pm:test", "alice", "pm one", BASE_TS_MS),
+        normalized("$pm-1", "!ke-pm:test", "bob", "pm two", BASE_TS_MS + 1_000),
+    ];
+    Ingestor::with_hooks(&env2.pool, hooks2.clone())
+        .ingest(SOURCE_ID, "live", &pm_events)
+        .await
+        .expect("ingest pm");
+    let DbPool::Sqlite(sqlite2) = &env2.pool else {
+        unreachable!()
+    };
+    let pm_rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT COALESCE(mode, ''), priority FROM core_ai_tasks WHERE chat_id = '!ke-pm:test'",
+    )
+    .fetch_all(sqlite2)
+    .await
+    .unwrap();
+    assert_eq!(
+        pm_rows.len(),
+        2,
+        "mode=per_message override must make 2 tasks"
+    );
+    assert!(
+        pm_rows
+            .iter()
+            .all(|(mode, priority)| mode == "per_message" && *priority == 10)
+    );
+
+    // Chat override batch.max_messages=5: five long messages flush immediately
+    // (next_attempt_at is now, not created_at+1800s).
+    let batch_custom = chat_events(
+        "!ke-batch:test",
+        "ke-batch",
+        5,
+        "batch override message with enough characters for min length",
+    );
+    Ingestor::with_hooks(&env2.pool, hooks2.clone())
+        .ingest(SOURCE_ID, "live", &batch_custom)
+        .await
+        .expect("ingest batch override");
+    let batch_row = sqlx::query(
+        "SELECT payload, created_at, next_attempt_at, priority FROM core_ai_tasks WHERE chat_id = '!ke-batch:test'",
+    )
+    .fetch_one(sqlite2)
+    .await
+    .unwrap();
+    let payload: Value = serde_json::from_str(&batch_row.get::<String, _>("payload")).unwrap();
+    assert_eq!(payload.as_array().map(Vec::len), Some(5));
+    assert_eq!(batch_row.get::<i64, _>("priority"), 10);
+    let created = DateTime::parse_from_rfc3339(&batch_row.get::<String, _>("created_at"))
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let next = DateTime::parse_from_rfc3339(&batch_row.get::<String, _>("next_attempt_at"))
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    assert!(
+        next.signed_duration_since(created) < chrono::Duration::seconds(60),
+        "batch.max_messages=5 override must flush immediately: created={created} next={next}"
+    );
+
+    // Project override min_text_length=5 + priority=20: one short message in
+    // project_proj passes the hook condition.
+    Ingestor::with_hooks(&env2.pool, hooks2.clone())
+        .ingest(
+            SOURCE_ID,
+            "live",
+            &chat_events("!ke-proj:test", "ke-proj", 1, "proj short"),
+        )
+        .await
+        .expect("ingest project override");
+    let proj_row = sqlx::query(
+        "SELECT priority, COALESCE(mode, '') AS mode FROM core_ai_tasks WHERE chat_id = '!ke-proj:test'",
+    )
+    .fetch_one(sqlite2)
+    .await
+    .unwrap();
+    assert_eq!(proj_row.get::<i64, _>("priority"), 20);
+    assert_eq!(proj_row.get::<String, _>("mode"), "batch");
+    assert_eq!(
+        scalar(&env2.pool, "SELECT COUNT(*) FROM core_ai_tasks").await,
+        4
+    );
+
+    // Drain the 2 per-message tasks and the flushed batch task (3 HTTP calls);
+    // the single-message project batch remains pending until its window.
+    for _ in 0..10 {
+        if !queue2.run_once().await.unwrap() {
+            break;
+        }
+    }
+    assert_eq!(mock2.count(), 3);
+    assert_eq!(
+        scalar(
+            &env2.pool,
+            "SELECT COUNT(*) FROM core_ai_tasks WHERE status = 'done'"
+        )
+        .await,
+        3
+    );
+    assert_eq!(
+        scalar(
+            &env2.pool,
+            "SELECT COUNT(*) FROM core_ai_tasks WHERE status = 'pending' AND chat_id = '!ke-proj:test'"
+        )
+        .await,
+        1
+    );
+    env2.close().await;
+}
+
+#[tokio::test]
+async fn partial_install_missing_tables_is_safe_for_stats_brief_and_tools() {
+    let mock = spawn_mock(vec![valid_document()]).await;
+    let env = TestEnv::create("partial-tables", &mock.base_url, 2, 0, false).await;
+    let hooks = HookEngine::new(env.pool.clone(), env.config.hooks.clone());
+    let (loader, queue) = env.install_and_wire(&hooks).await;
+    Ingestor::with_hooks(&env.pool, hooks.clone())
+        .ingest(SOURCE_ID, "live", &batch_events(0, 20))
+        .await
+        .expect("ingest");
+    assert!(queue.run_once().await.unwrap());
+    let registry = loader.tool_registry();
+    let get_facts = registry.find("get_facts").expect("get_facts");
+    let graph_neighbors = registry.find("graph_neighbors").expect("graph_neighbors");
+    let brief_cfg = SessionToolsConfig::default();
+
+    // Drop relations: plugin metadata still enabled, but active check must see
+    // the incomplete schema and avoid stats SQL errors / fact brief claims.
+    execute(&env.pool, "DROP TABLE knowledge_extractor_relations").await;
+    let stats = tools::get_project_stats(
+        &env.pool,
+        GetProjectStatsParams {
+            project_id: PROJECT_ID.into(),
+            from: None,
+            to: None,
+        },
+    )
+    .await
+    .expect("stats must not fail on partial plugin schema");
+    assert_eq!(stats["totals"]["messages"], 20);
+    let alice = stats["participants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "alice")
+        .unwrap();
+    assert_eq!(alice["facts"], 0);
+    assert_eq!(alice["decisions"], 0);
+    assert_eq!(alice["tasks"], 0);
+    let brief = project_brief(&env.pool, None, Some(PROJECT_ID), Some(2000), &brief_cfg)
+        .await
+        .expect("brief must not fail on partial plugin schema");
+    assert!(
+        !brief["brief_md"]
+            .as_str()
+            .unwrap()
+            .contains("Диск заполнен")
+    );
+    assert!(
+        get_facts
+            .execute(&env.pool, &json!({"project_id": PROJECT_ID, "limit": 5}))
+            .await
+            .is_ok(),
+        "get_facts still works when its facts/domains tables exist"
+    );
+    assert!(
+        graph_neighbors
+            .execute(
+                &env.pool,
+                &json!({"entity": "fact_missing", "project_id": PROJECT_ID, "depth": 1, "limit": 5}),
+            )
+            .await
+            .is_err(),
+        "graph_neighbors reports a tool error (no panic) when relations table is missing"
+    );
+
+    // Drop fact_domains + domains too: get_facts reports a tool error, while
+    // stats/brief keep returning the base response without panicking.
+    execute(&env.pool, "DROP TABLE knowledge_extractor_fact_domains").await;
+    execute(&env.pool, "DROP TABLE knowledge_extractor_domains").await;
+    assert!(
+        get_facts
+            .execute(&env.pool, &json!({"project_id": PROJECT_ID, "limit": 5}))
+            .await
+            .is_err()
+    );
+    let stats2 = tools::get_project_stats(
+        &env.pool,
+        GetProjectStatsParams {
+            project_id: PROJECT_ID.into(),
+            from: None,
+            to: None,
+        },
+    )
+    .await
+    .expect("stats still safe with only facts table left");
+    assert_eq!(stats2["totals"]["messages"], 20);
+    let alice2 = stats2["participants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "alice")
+        .unwrap();
+    assert_eq!(alice2["facts"], 0);
+    let brief2 = project_brief(&env.pool, None, Some(PROJECT_ID), Some(2000), &brief_cfg)
+        .await
+        .expect("brief still safe with only facts table left");
+    assert!(
+        !brief2["brief_md"]
+            .as_str()
+            .unwrap()
+            .contains("Диск заполнен")
+    );
+    env.close().await;
+}
+
+#[tokio::test]
+async fn cache_hit_is_transactional_and_invalid_cache_retries_without_done_task() {
+    let config = r#"defaults:
+  enabled: true
+  model: null
+  json_mode: null
+  mode: batch
+  batch: {max_messages: 1, max_window_seconds: 1800}
+  min_text_length: 5
+  priority: 50
+  limits:
+    max_facts_per_batch: 50
+    max_domains_per_fact: 8
+    max_domains_per_batch: 100
+    max_relations_per_batch: 100
+"#;
+    let plugins_dir = temp_plugins_with_config("cache-plugin", config);
+    let response = minimal_document("Кэшируемый факт про кэш.", "Кэш");
+    let mock = spawn_mock(vec![response.clone(), response]).await;
+    let env =
+        TestEnv::create_with("cache-hit", &mock.base_url, 2, 0, false, true, plugins_dir).await;
+    let hooks = HookEngine::new(env.pool.clone(), env.config.hooks.clone());
+    let (_loader, queue) = env.install_and_wire(&hooks).await;
+    let event = knowledge_hook_event("$ke-cache-0", "cacheable message text");
+
+    // First execution stores the model response in core_ai_cache and rows.
+    let outcomes = queue
+        .handle_hook_event(
+            PLUGIN_NAME,
+            "preprocessors/hook/message.created.yaml",
+            &event,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert!(queue.run_once().await.unwrap());
+    assert_eq!(mock.count(), 1);
+    assert_eq!(
+        scalar(&env.pool, "SELECT COUNT(*) FROM core_ai_cache").await,
+        1
+    );
+    assert_eq!(
+        scalar(&env.pool, "SELECT COUNT(*) FROM knowledge_extractor_facts").await,
+        1
+    );
+    assert_eq!(
+        scalar(
+            &env.pool,
+            "SELECT COUNT(*) FROM knowledge_extractor_domains"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        scalar(
+            &env.pool,
+            "SELECT COUNT(*) FROM knowledge_extractor_relations"
+        )
+        .await,
+        2
+    );
+
+    // Valid cache hit: delete rows (keep cache + done task) and re-enqueue the
+    // identical payload. Pipeline must rewrite rows from cache in the same TX
+    // as task completion, without HTTP and without creating a new task row.
+    for statement in [
+        "DELETE FROM knowledge_extractor_fact_domains",
+        "DELETE FROM knowledge_extractor_relations",
+        "DELETE FROM knowledge_extractor_facts",
+        "DELETE FROM knowledge_extractor_domains",
+    ] {
+        execute(&env.pool, statement).await;
+    }
+    let cached_outcomes = queue
+        .handle_hook_event(
+            PLUGIN_NAME,
+            "preprocessors/hook/message.created.yaml",
+            &event,
+        )
+        .await
+        .unwrap();
+    assert_eq!(cached_outcomes.len(), 1);
+    assert!(cached_outcomes[0].cached);
+    assert_eq!(mock.count(), 1, "valid cache hit must not call HTTP");
+    assert_eq!(
+        scalar(&env.pool, "SELECT COUNT(*) FROM core_ai_tasks").await,
+        1
+    );
+    assert_eq!(
+        scalar(
+            &env.pool,
+            "SELECT COUNT(*) FROM core_ai_tasks WHERE status = 'done'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        scalar(&env.pool, "SELECT COUNT(*) FROM knowledge_extractor_facts").await,
+        1
+    );
+    assert_eq!(
+        scalar(
+            &env.pool,
+            "SELECT COUNT(*) FROM knowledge_extractor_relations"
+        )
+        .await,
+        2
+    );
+
+    // Invalid cached response: remove rows and the done task so this is a
+    // cache-only hit. Mapping failure must not leave a done task/partial rows;
+    // the poisoned cache entry is invalidated so the next attempt calls HTTP.
+    for statement in [
+        "DELETE FROM knowledge_extractor_fact_domains",
+        "DELETE FROM knowledge_extractor_relations",
+        "DELETE FROM knowledge_extractor_facts",
+        "DELETE FROM knowledge_extractor_domains",
+        "DELETE FROM core_ai_tasks",
+    ] {
+        execute(&env.pool, statement).await;
+    }
+    let bad_response = json!({
+        "facts": [{
+            "text": "Кэшируемый факт про кэш.",
+            "source_indices": [99]
+        }],
+        "relations": []
+    })
+    .to_string();
+    let DbPool::Sqlite(sqlite) = &env.pool else {
+        unreachable!()
+    };
+    sqlx::query("UPDATE core_ai_cache SET response = ?")
+        .bind(bad_response)
+        .execute(sqlite)
+        .await
+        .unwrap();
+    let failed = queue
+        .handle_hook_event(
+            PLUGIN_NAME,
+            "preprocessors/hook/message.created.yaml",
+            &event,
+        )
+        .await;
+    assert!(
+        failed.is_err(),
+        "invalid cached mapping must fail: {failed:?}"
+    );
+    assert_eq!(
+        scalar(&env.pool, "SELECT COUNT(*) FROM core_ai_tasks").await,
+        0,
+        "failed cache hit must not leave a done (or partial) task"
+    );
+    assert_eq!(
+        scalar(&env.pool, "SELECT COUNT(*) FROM core_ai_cache").await,
+        0,
+        "poisoned cache entry must be invalidated"
+    );
+    for table in [
+        "knowledge_extractor_facts",
+        "knowledge_extractor_domains",
+        "knowledge_extractor_fact_domains",
+        "knowledge_extractor_relations",
+    ] {
+        assert_eq!(
+            scalar(&env.pool, &format!("SELECT COUNT(*) FROM {table}")).await,
+            0,
+            "{table} must stay empty after failed cache hit"
+        );
+    }
+
+    // Next attempt misses cache, calls the model and creates rows + done task.
+    let retry = queue
+        .handle_hook_event(
+            PLUGIN_NAME,
+            "preprocessors/hook/message.created.yaml",
+            &event,
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry.len(), 1);
+    assert!(!retry[0].cached);
+    assert!(queue.run_once().await.unwrap());
+    assert_eq!(mock.count(), 2);
+    assert_eq!(
+        scalar(
+            &env.pool,
+            "SELECT COUNT(*) FROM core_ai_tasks WHERE status = 'done'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        scalar(&env.pool, "SELECT COUNT(*) FROM knowledge_extractor_facts").await,
+        1
+    );
+    assert_eq!(
+        scalar(
+            &env.pool,
+            "SELECT COUNT(*) FROM knowledge_extractor_fact_domains"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        scalar(
+            &env.pool,
+            "SELECT COUNT(*) FROM knowledge_extractor_relations"
+        )
+        .await,
+        2
+    );
+    env.close().await;
+}
+
+#[cfg(feature = "graph")]
+#[tokio::test]
+async fn graph_projection_failure_is_best_effort_and_keeps_sql_relations() {
+    let mock = spawn_mock(vec![minimal_document("Факт для ошибки проекции.", "Граф")]).await;
+    let env = TestEnv::create("graph-fail", &mock.base_url, 2, 0, true).await;
+    let hooks = HookEngine::new(env.pool.clone(), env.config.hooks.clone());
+    let (_loader, queue) = env.install_and_wire(&hooks).await;
+    // Force the core graph projection to fail after the main SQL commit.
+    execute(&env.pool, "DROP TABLE relations").await;
+    Ingestor::with_hooks(&env.pool, hooks.clone())
+        .ingest(SOURCE_ID, "live", &batch_events(0, 20))
+        .await
+        .expect("ingest");
+    assert!(queue.run_once().await.unwrap());
+    assert_eq!(
+        scalar(
+            &env.pool,
+            "SELECT COUNT(*) FROM core_ai_tasks WHERE status = 'done'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        scalar(&env.pool, "SELECT COUNT(*) FROM knowledge_extractor_facts").await,
+        1
+    );
+    assert_eq!(
+        scalar(
+            &env.pool,
+            "SELECT COUNT(*) FROM knowledge_extractor_relations"
+        )
+        .await,
+        2
+    );
+    let output = logs();
+    assert!(
+        output.lines().any(|line| {
+            line.contains("plugin=knowledge_extractor")
+                && (line.contains("module=graph") || line.contains("module=\"graph\""))
+                && line.contains("graph projection failed")
+        }),
+        "missing best-effort graph projection warning:\n{output}"
+    );
+    env.close().await;
 }
 
 async fn external_backend_knowledge_smoke(dialect: db::Dialect, env_name: &str) {

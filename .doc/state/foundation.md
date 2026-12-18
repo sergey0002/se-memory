@@ -1,6 +1,6 @@
 # Foundation: workspace, конфиг, лог, CLI, bootstrap (задача 01, M0)
 
-**Обновлено:** задача 01 (M0, скелет репозитория); сведения о SQL-слое актуализированы после задачи 02, см. [storage.md](storage.md); задачи 09–11, 13–16 (плагины, AI-очередь/ai_summarizer, MCP core/plugin tools), 18 (сессионный слой/bindings), 19 (JSONL-tailer/протокол сжатия), 21, 23 (модули kv/vectorizer), 24 (semantic/graph + SQL relations, спайк Ladybug) и 26 (Jira-плагин + polling driver) отражены ниже.
+**Обновлено:** 2026-12-19, ветка `feat/27-knowledge`: задача 01 (M0, скелет репозитория); сведения о SQL-слое актуализированы после задачи 02, см. [storage.md](storage.md); задачи 09–11, 13–16 (плагины, AI-очередь/ai_summarizer, MCP core/plugin tools), 18 (сессионный слой/bindings), 19 (JSONL-tailer/протокол сжатия), 21, 23 (модули kv/vectorizer), 24 (semantic/graph + SQL relations, спайк Ladybug), 26 (Jira-плагин + polling driver) и 27 (knowledge_extractor pipeline/tools/stats/brief, mapper preserve/coalesce, cache-hit TX) отражены ниже.
 Фактическое состояние кода; планы — в `.doc/plan/`, здесь только реализованное
 и явно помеченное нереализованное.
 

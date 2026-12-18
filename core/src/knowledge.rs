@@ -97,12 +97,19 @@ pub struct DomainRow {
 }
 
 impl DomainRow {
+    /// Row payload for the domains mapper schema. Missing parent/description
+    /// are omitted (resolved to NULL by the mapper) so the domain upsert's
+    /// COALESCE policy preserves already stored hierarchy/description.
     pub fn row_json(&self) -> Value {
-        json!({
-            "name": self.name,
-            "parent_id": self.parent_id,
-            "description": self.description,
-        })
+        let mut map = Map::new();
+        map.insert("name".into(), Value::String(self.name.clone()));
+        if let Some(parent_id) = &self.parent_id {
+            map.insert("parent_id".into(), Value::String(parent_id.clone()));
+        }
+        if let Some(description) = &self.description {
+            map.insert("description".into(), Value::String(description.clone()));
+        }
+        Value::Object(map)
     }
 }
 
@@ -365,13 +372,38 @@ fn parse_string_list(value: Option<&Value>, field: &str) -> Result<Vec<i64>, Api
         .collect()
 }
 
+/// Existing domain hierarchy of a project as `normalized domain_key ->
+/// normalized parent_key`. Loaded from the plugin table by the AI queue so
+/// new parent links cannot create cycles or exceed depth 8 through ancestors
+/// that are not mentioned in the current batch.
+pub type ExistingDomainParents = BTreeMap<String, Option<String>>;
+
 /// Validate and normalize a model document (already checked against
-/// `schemas/extraction.yaml`) into deterministic mapper rows.
+/// `schemas/extraction.yaml`) into deterministic mapper rows. Pure variant
+/// without database context (existing hierarchy is treated as empty).
 pub fn normalize_document(
     document: &Value,
     payload: &Value,
     meta: &KnowledgeMeta,
     limits: KnowledgeLimits,
+) -> Result<KnowledgePlan, ApiError> {
+    normalize_document_with_existing(
+        document,
+        payload,
+        meta,
+        limits,
+        &ExistingDomainParents::new(),
+    )
+}
+
+/// Variant of [`normalize_document`] that takes the project's already stored
+/// domain hierarchy into account when validating explicit parent links.
+pub fn normalize_document_with_existing(
+    document: &Value,
+    payload: &Value,
+    meta: &KnowledgeMeta,
+    limits: KnowledgeLimits,
+    existing_parents: &ExistingDomainParents,
 ) -> Result<KnowledgePlan, ApiError> {
     let Some(project_id) = meta
         .project_id
@@ -452,12 +484,23 @@ pub fn normalize_document(
                     parent_key: None,
                 });
         }
-        domain_proposals
+        let entry = domain_proposals
             .entry(key.clone())
             .or_insert(DomainProposal {
-                description,
-                parent_key,
+                description: None,
+                parent_key: None,
             });
+        // Merge later explicit occurrences into a placeholder created as an
+        // auto-parent earlier in the same document: a child mentioned before
+        // its parent must not discard the parent's explicit parent/description.
+        if entry.parent_key.is_none()
+            && let Some(parent_key) = parent_key
+        {
+            entry.parent_key = Some(parent_key);
+        }
+        if entry.description.is_none() && description.is_some() {
+            entry.description = description;
+        }
         Ok(key)
     };
 
@@ -653,37 +696,129 @@ pub fn normalize_document(
         )));
     }
 
-    // Sanitize parent links: break cycles/self-links and cap depth at 8.
-    let mut parent_of: BTreeMap<String, Option<String>> = domain_proposals
-        .iter()
-        .map(|(key, proposal)| (key.clone(), proposal.parent_key.clone()))
-        .collect();
+    // Sanitize parent links against both the current batch and the existing
+    // database hierarchy: cycles/self-links and depth > 8 are resolved by
+    // rejecting the new link and keeping the previously stored parent (or
+    // NULL for a new domain), never by mutating unrelated existing rows.
     let max_depth = 8usize;
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for key in parent_of.keys().cloned().collect::<Vec<_>>() {
-            let mut current = key.clone();
-            let mut seen = BTreeSet::new();
-            seen.insert(current.clone());
-            let mut depth = 0usize;
-            while let Some(Some(parent)) = parent_of.get(&current).cloned() {
-                depth += 1;
-                if depth > max_depth || !seen.insert(parent.clone()) {
-                    if let Some(entry) = parent_of.get_mut(&key) {
-                        *entry = None;
-                        changed = true;
-                    }
-                    break;
-                }
-                current = parent;
-            }
+    let existing_parent_of: BTreeMap<String, Option<String>> = existing_parents
+        .iter()
+        .map(|(key, parent)| {
+            (
+                normalize_domain_name(key),
+                parent
+                    .as_deref()
+                    .map(normalize_domain_name)
+                    .filter(|value| !value.is_empty()),
+            )
+        })
+        .collect();
+    let mut effective_parent_of = existing_parent_of.clone();
+    for (key, proposal) in &domain_proposals {
+        if let Some(parent) = &proposal.parent_key {
+            effective_parent_of.insert(key.clone(), Some(parent.clone()));
+        } else {
+            effective_parent_of.entry(key.clone()).or_insert(None);
         }
     }
-    let depth_of = |key: &str, parent_of: &BTreeMap<String, Option<String>>| -> usize {
+    // Include ancestors of explicit parents even if they are not proposals.
+    let parent_keys: Vec<String> = domain_proposals
+        .values()
+        .filter_map(|proposal| proposal.parent_key.clone())
+        .collect();
+    for parent_key in parent_keys {
+        let existing = existing_parent_of.get(&parent_key).cloned().flatten();
+        effective_parent_of.entry(parent_key).or_insert(existing);
+    }
+    let parent_chain_valid =
+        |start: &str, parent: Option<&str>, map: &BTreeMap<String, Option<String>>| -> bool {
+            let Some(mut current) = parent.map(str::to_owned) else {
+                return true;
+            };
+            let mut seen = BTreeSet::new();
+            seen.insert(start.to_string());
+            let mut depth = 1usize;
+            loop {
+                if !seen.insert(current.clone()) || depth > max_depth {
+                    return false;
+                }
+                match map.get(&current).and_then(|parent| parent.clone()) {
+                    Some(next) => {
+                        current = next;
+                        depth += 1;
+                    }
+                    None => return true,
+                }
+            }
+        };
+    let explicit_parents: BTreeMap<String, String> = domain_proposals
+        .iter()
+        .filter_map(|(key, proposal)| {
+            proposal
+                .parent_key
+                .as_ref()
+                .filter(|parent| *parent != key)
+                .map(|parent| (key.clone(), parent.clone()))
+        })
+        .collect();
+    let mut accepted_parents: BTreeMap<String, String> = explicit_parents.clone();
+    loop {
+        let mut changed = false;
+        for (key, parent) in &explicit_parents {
+            if !accepted_parents.contains_key(key) {
+                continue;
+            }
+            if !parent_chain_valid(key, Some(parent), &effective_parent_of) {
+                accepted_parents.remove(key);
+                let fallback = existing_parent_of.get(key).cloned().flatten();
+                let fallback = fallback.filter(|fb| {
+                    if fb == key {
+                        return false;
+                    }
+                    let mut seen = BTreeSet::new();
+                    seen.insert(key.clone());
+                    let mut current = fb.clone();
+                    let mut depth = 1usize;
+                    loop {
+                        if !seen.insert(current.clone()) || depth > max_depth {
+                            return false;
+                        }
+                        match existing_parent_of.get(&current).and_then(|p| p.clone()) {
+                            Some(next) => {
+                                current = next;
+                                depth += 1;
+                            }
+                            None => return true,
+                        }
+                    }
+                });
+                effective_parent_of.insert(key.clone(), fallback);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // Defensive final pass: ensure even pre-existing/edge links used by
+    // proposals are acyclic and bounded.
+    for key in domain_proposals.keys() {
+        let explicit = explicit_parents
+            .get(key)
+            .filter(|_| accepted_parents.contains_key(key))
+            .cloned();
+        if explicit.is_some() {
+            continue;
+        }
+        let effective = effective_parent_of.get(key).cloned().flatten();
+        if !parent_chain_valid(key, effective.as_deref(), &effective_parent_of) {
+            effective_parent_of.insert(key.clone(), None);
+        }
+    }
+    let depth_of = |key: &str| -> usize {
         let mut depth = 0usize;
         let mut current = key.to_string();
-        while let Some(Some(parent)) = parent_of.get(&current) {
+        while let Some(Some(parent)) = effective_parent_of.get(&current) {
             depth += 1;
             current = parent.clone();
             if depth > max_depth {
@@ -692,17 +827,16 @@ pub fn normalize_document(
         }
         depth
     };
-    let mut domain_keys: Vec<(usize, String)> = parent_of
+    let mut domain_keys: Vec<(usize, String)> = domain_proposals
         .keys()
-        .map(|key| (depth_of(key, &parent_of), key.clone()))
+        .map(|key| (depth_of(key), key.clone()))
         .collect();
     domain_keys.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let domain_rows: Vec<DomainRow> = domain_keys
         .into_iter()
         .map(|(depth, key)| {
-            let parent_id = parent_of
+            let parent_id = accepted_parents
                 .get(&key)
-                .and_then(|parent| parent.as_ref())
                 .map(|parent_key| domain_id(project_id, parent_key));
             DomainRow {
                 domain_id: domain_id(project_id, &key),
@@ -894,12 +1028,23 @@ pub async fn table_exists(pool: &DbPool, table: &str) -> bool {
     matches!(result, Ok(count) if count > 0)
 }
 
-/// Plugin installed AND enabled (in `core_plugins`) AND its facts table exists.
-/// Disabled plugins keep their tables; the tools/stats/brief projections treat
-/// a disabled plugin as inactive, consistent with hooks being unsubscribed.
+/// Plugin installed AND enabled (in `core_plugins`) AND all four plugin tables
+/// exist. Partial installs (for example a dropped `relations`/`domains` table
+/// after a non-transactional backend failure) are treated as inactive: stats
+/// return zero contributions and `project_brief` skips the fact section
+/// instead of issuing SQL against a missing table. Disabled plugins keep their
+/// tables but are also treated as inactive, consistent with hooks being
+/// unsubscribed.
 pub async fn knowledge_plugin_active(pool: &DbPool) -> bool {
-    if !table_exists(pool, TABLE_FACTS).await {
-        return false;
+    for table in [
+        TABLE_FACTS,
+        TABLE_DOMAINS,
+        TABLE_FACT_DOMAINS,
+        TABLE_RELATIONS,
+    ] {
+        if !table_exists(pool, table).await {
+            return false;
+        }
     }
     let sql = format!(
         "SELECT COUNT(*) FROM core_plugins WHERE name = '{}' AND enabled = TRUE",

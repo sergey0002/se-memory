@@ -5,6 +5,11 @@
 table: knowledge_extractor_domains
 on_conflict: upsert
 conflict_key: [domain_id]
+# Repeated batches must not erase existing hierarchy/description or creation
+# time: created_at is never rewritten; parent_id/description update only when
+# a non-NULL value is supplied (missing/null preserves the stored value).
+preserve_columns: [created_at]
+coalesce_columns: [parent_id, description]
 validation:
   type: object
   required: [name]

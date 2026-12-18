@@ -23,7 +23,12 @@
   (§10.5): пример `sources.telegram_main.chats."!devchat:local"` и
   `projects.project_alpha`. Merged effective-config валидируется loader'ом
   через `jsonschema` исходного документа; `limits` применяются core pipeline
-  дополнительно к JSON Schema (`maxItems`).
+  дополнительно к JSON Schema (`maxItems`). `handle_hook_event`/`tick_cron`
+  отдают приоритет effective-config `mode` над дефолтом hook YAML (`mode:
+  batch` в `message.created.yaml` — только fallback для плагинов без config
+  `mode`), поэтому per-source/chat/project override `mode` (например
+  `per_message`) реально применяется; `batch`/`min_text_length`/`priority`/
+  `enabled`/`model` также берутся из effective-config.
 - `preprocessors/hook/message.created.yaml` — condition
   `len(project_ids) > 0 and len(text_body) >= min_text_length` (сообщения без
   проекта и короткие не ставят задачи), `mode: batch`, schema
@@ -44,7 +49,15 @@
   `type ∈ supports|contradicts|depends_on|mentions`, лимиты maxItems);
   `facts.yaml`, `domains.yaml`, `fact_domains.yaml`, `relations.yaml` —
   обычные mapper-схемы строк (upsert/ignore/upsert), используемые ядром для
-  каждой записи через `insert_mapped_in_tx`.
+  каждой записи через `insert_mapped_in_tx`. `domains.yaml` объявляет
+  `preserve_columns: [created_at]` и `coalesce_columns: [parent_id,
+  description]` (обратно совместимое расширение mapper задачи 10:
+  `preserve_columns` исключает колонку из UPSERT-update, `coalesce_columns`
+  генерирует `COALESCE(new, existing)` для SQLite/PG/MySQL; схемы без этих
+  полей дают прежний SQL; unit-тест
+  `upsert_preserve_and_coalesce_columns_generation`). `DomainRow::row_json`
+  опускает отсутствующие `parent_id`/`description`, поэтому повторный батч без
+  parent/description не затирает сохранённые значения и `created_at`.
 - Миграции `migrations/install.sql`/`uninstall.sql` — портативный DDL
   (SQLite/PG/MySQL), только свои таблицы и индексы с префиксом
   `knowledge_extractor_`:
@@ -83,24 +96,35 @@
   без feature-гейтов) — `normalize_document`, `normalize_domain_name`,
   `domain_id`/`fact_id`/`relation_id`, `KnowledgeLimits`, `KnowledgeMeta`,
   `KnowledgePlan`, `GraphEdgeSpec`, а также `table_exists` и
-  `knowledge_plugin_active(pool)` (проверка наличия таблицы фактов и
-  `core_plugins.enabled=TRUE`; disabled plugin считается неактивным для
-  stats/brief).
+  `normalize_document_with_existing`, `ExistingDomainParents`,
+  `knowledge_plugin_active(pool)` (проверка наличия **всех четырёх** таблиц
+  плагина и `core_plugins.enabled=TRUE`; disabled plugin или partial install
+  с отсутствующей любой таблицей считается неактивным для stats/brief —
+  базовые ответы/нули без SQL-ошибки; declarative tools при частичной схеме
+  возвращают типизированную ошибку/MCP tool error, не паникуя).
 - `core/src/plugin_api.rs` расширен минимально: `RawSchema`/`CompiledSchema`
   получили optional `pipeline` (`knowledge_graph` — единственное известное
-  значение; unknown отклоняется при compile), `CompiledSchema::pipeline()`,
+  значение; unknown отклоняется при compile), `preserve_columns`/
+  `coalesce_columns` (только для `on_conflict: upsert`, валидируются как
+  колонки mapping вне conflict_key, не пересекаются), `CompiledSchema::pipeline()`,
   `validate_document`, `PluginApi::validate_document`. Обычные схемы/маппер
   (10/13/14/11) не изменили поведение.
 - `core/src/ai_queue.rs`: в `TaskContext` маппера добавлен `prompt_hash`;
   `Tx::apply_knowledge_document` валидирует модель по
-  `schemas/extraction.yaml` (до любых записей), строит `KnowledgeMeta` из
-  доверенного контекста задачи (`project_id`, `chat_id`, `model`,
-  `prompt_hash`) и эффективных лимитов плагина, затем `normalize_document`
-  и пишет **каждую строку** через `insert_mapped_in_tx` (`domains` → `facts` →
+  `schemas/extraction.yaml` (до любых записей), строит `KnowledgeMeta`
+  (`project_id`/`chat_id` — из trusted task context; `model` — resolved
+  `response.model` AI-клиента/кэша, не из JSON модели; `prompt_hash` —
+  вычисленный очередью), загружает существующую иерархию доменов проекта
+  (`Tx::fetch_domain_hierarchy`), затем `normalize_document_with_existing` и
+  пишет **каждую строку** через `insert_mapped_in_tx` (`domains` → `facts` →
   `fact_domains` → `relations`) в той же TX `apply_and_finish` (ошибка/валидация
-  → rollback, retry→failed по политике очереди; cache-hit путь
-  `apply_mapped_result` тоже поддерживает pipeline). Плагин по-прежнему
-  data-only; ручного SQL в коде плагина нет.
+  → rollback, retry→failed по политике очереди). **Cache-hit путь**
+  `serve_cache_hit` выполняет mapped/pipeline-запись и переход `pending→done`
+  в одной TX; при ошибке TX откатывается (нет `done` без строк/частичных
+  строк), повреждённый `core_ai_cache` entry удаляется, enqueue возвращает
+  ошибку и следующая попытка идёт через модель; валидный cache-hit
+  переписывает строки из кэша и переиспользует существующую done-задачу без
+  HTTP. Плагин по-прежнему data-only; ручного SQL в коде плагина нет.
 - **Индекс→event_id (аудит C5):** `batch_messages(payload)` берёт массив
   сообщений батча (`event_id`, `sender_id`, `chat_id`, `origin_server_ts`).
   `source_indices`/`evidence_indices` — целые индексы 0..N-1; выход за границы,
@@ -116,10 +140,18 @@
   уникальность в БД `UNIQUE(project_id, domain_key)` + upsert по `domain_id`
   (повторный батч/регистр/`ё`/лишние пробелы не плодят дублей). Родитель из
   `parent` имени создаётся при отсутствии; если parent совпадает с доменом —
-  ссылка снимается. Циклы (A→B→A) и глубина > 8 разрываются безопасно
-  обнулением проблемного `parent_id` (детерминированный pass в
-  `normalize_document`); строки доменов сортируются parent-before-child для
-  self-FK. `mentions target_domain` также создаёт/находит домен.
+  ссылка снимается; более позднее явное упоминание домена обогащает
+  auto-parent placeholder (`parent`/`description`). При повторном батче без
+  parent/description существующие `parent_id`/`description` и `created_at`
+  сохраняются (mapper `coalesce_columns`/`preserve_columns`); явные непустые
+  parent/description обновляют значения. Циклы и глубина > 8 проверяются с
+  учётом **уже записанной в БД иерархии**: `normalize_document_with_existing`
+  принимает `ExistingDomainParents` из `fetch_domain_hierarchy`, при конфликте
+  новый parent-link отклоняется с возвратом к прежнему parent (или NULL для
+  нового домена), существующая иерархия не портится; внутри одного батча
+  цикл/глубина также разрываются отвержением ссылки. Строки доменов
+  сортируются parent-before-child для self-FK. `mentions target_domain` также
+  создаёт/находит домен.
 - **Факты:** `fact_id = fact_<sha256(project_id \x1f sorted_event_ids \x1f
   normalized_fact_text)[..32]>`, upsert по `fact_id` (повторный ingest/батч
   идемпотентен); поля `kind` (`fact|decision|task`), `summary`, `confidence
@@ -159,16 +191,16 @@
   §13.2 не изменён; к каждому участнику аддитивно добавлены поля `facts`
   (все authored-факты), `decisions` (`kind=decision`), `tasks`
   (`kind=task`). Запрос обогащения идёт только если
-  `knowledge_plugin_active(pool)` (таблица фактов есть и плагин enabled в
-  `core_plugins`): `knowledge_extractor_relations` (`participant`→`fact`,
+  `knowledge_plugin_active(pool)` (все 4 таблицы плагина присутствуют и
+  плагин enabled в `core_plugins`): `knowledge_extractor_relations` (`participant`→`fact`,
   `authored`) JOIN `knowledge_extractor_facts` по `fact_id/project_id`, с
   учётом date-фильтра по `event_ts`; без плагина/таблиц или при disabled
   плагине поля равны 0, базовые totals/сообщения/chars/топ-чаты прежние.
   `core/tests/mcp_projects.rs` обновлён (нули в базовом фикстуре);
   `knowledge_extractor` проверяет фактический вклад участников (alice 2/1/1,
   bob 1/0/0), базу и политику disabled.
-- **`project_brief`** (`core/src/session_mcp.rs`): при активном плагине и
-  наличии таблицы секция «Важные факты» обогащается до 5 фактами проекта из
+- **`project_brief`** (`core/src/session_mcp.rs`): при активном плагине (все
+  4 таблицы присутствуют, enabled) секция «Важные факты» обогащается до 5 фактами проекта из
   `knowledge_extractor_facts` (`ORDER BY created_at DESC, fact_id`, текст
   summary/fact_text, truncate 400) со строками вида
   `- [kind] text [fact:<fact_id>] [event:<event_id>]` и ссылками
@@ -180,14 +212,16 @@
 ## Тесты и проверки
 
 - `core/tests/knowledge_extractor.rs` (target `knowledge_extractor`,
-  `#![cfg(all(feature = "ai", feature = "mcp"))]`, **9 тестов**, SQLite +
-  локальный axum mock, без реальной модели):
+  `#![cfg(all(feature = "ai", feature = "mcp"))]`, **14 тестов по умолчанию**
+  (+1 graph-only = **15 с `--features graph`**), SQLite + локальный axum mock,
+  без реальной модели):
   1. `batch_flow_extracts_facts_domains_relations_tools_stats_and_brief` —
      install/таблицы, ingest 20 сообщений через `Ingestor`+`HookEngine`,
      pending batch-задача (`plugin/preprocessor/hook/chat/project/mode/
      result_schema/payload`), mock-ответ → `done`, prompt с батчем/индексами,
      3 факта с реальными `event_id` из индексов и trusted
-     project/chat/model/prompt_hash, нормализованная иерархия доменов
+     project/chat/event (model — resolved `response.model`, prompt_hash —
+     очереди), нормализованная иерархия доменов
      (`Инженерия`→`команда`, `ХРАНИЛИЩЕ`→`инженерия`, `Ёмкость   Дисков`→
      `емкость дисков`, без дублей), 4 fact_domains, 11 relations
      (authored 3, derived_from 4, supports/contradicts/depends_on/mentions
@@ -220,16 +254,46 @@
      source/chat wildcard/project overrides, нормализация `ё→е`/пробелов,
      разрыв цикла A↔B и глубины >8, parent-before-child порядок,
      детерминированность id.
-  8–9. env-gated `postgres_knowledge_extractor_smoke_env_gated` /
-     `mysql_knowledge_extractor_smoke_env_gated` — без
+  8. `domain_upsert_preserves_fields_and_rejects_db_cycles` — 4 батча:
+     батч1 domain parent+description; батч2 без parent/description сохраняет
+     `parent_id`/`description`/`created_at`; батч3 явно меняет parent+
+     description (`created_at` сохраняется); батч4 циклы через БД-иерархию
+     отклоняются с сохранением прежних parent, новый child существующего
+     auto-parent валиден без перезаписи auto-parent, проверка отсутствия
+     циклов по всем доменам.
+  9. `db_aware_parent_validation_rejects_cycles_and_depth_over_existing_chain` —
+     unit: цикл через существующие A→B→C отклоняет новый C→A; цепочка глубины
+     9 в `ExistingDomainParents` отклоняет depth>8.
+  10. `hook_condition_skips_unlinked_short_and_overrides_apply` — skip для
+      чата без project_ids и короткого текста; temp-config overrides:
+      per-chat `mode=per_message`+`min_text_length=5` (2 задачи), per-chat
+      `batch.max_messages=5` (немедленный flush), per-project
+      `min_text_length=5`+`priority=20` (короткое сообщение создаёт задачу),
+      дренаж очереди.
+  11. `partial_install_missing_tables_is_safe_for_stats_brief_and_tools` —
+      drop `relations`: stats → базовые totals/факты 0 без SQL-ошибки, brief
+      без фактов, get_facts работает, graph_neighbors → ошибка; затем drop
+      `fact_domains`+`domains`: get_facts → ошибка, stats/brief безопасны.
+  12. `cache_hit_is_transactional_and_invalid_cache_retries_without_done_task` —
+      cache включён, batch=1: первый прогон пишет строки+кэш; валидный
+      cache-hit после удаления строк переписывает их из кэша в той же TX без
+      HTTP/новой задачи; битый кэш (`source_indices:[99]`) без done-задачи →
+      ошибка, 0 задач/строк, cache-entry инвалидирован; повтор идёт через HTTP
+      (mock count 2) и создаёт done+строки без дублей.
+  13. `graph_projection_failure_is_best_effort_and_keeps_sql_relations`
+      (`cfg(feature="graph")`) — `DROP TABLE relations` перед прогоном:
+      plugin `relations` записаны (2), задача `done`, в логе `plugin=
+      knowledge_extractor ... module="graph" ... graph projection failed`.
+  14–15. env-gated `postgres_knowledge_extractor_smoke_env_gated` /
+      `mysql_knowledge_extractor_smoke_env_gated` — без
      `SEMEMORY_TEST_PG_URL`/`SEMEMORY_TEST_MYSQL_URL` пропускаются; при URL
      ставят плагин, проверяют `get_facts` и рекурсивный `graph_neighbors` на
      живом бэкенде, удаляют плагин.
 - Прогоны (общий `CARGO_TARGET_DIR=se-memory/tmp/shared-target`,
   `--offline --locked`, dev/test профиль `debug=0/incremental=false`, SQLite):
-  - `cargo test --offline --locked --test knowledge_extractor` — **9 passed**;
+  - `cargo test --offline --locked --test knowledge_extractor` — **14 passed**;
   - `cargo test --offline --locked --features graph --test knowledge_extractor`
-    — **9 passed** (включая graph-on проекцию);
+    — **15 passed** (включая graph-on проекцию и best-effort ошибку);
   - релевантные `--test ai_summarizer` 5, `ai_queue` 28, `plugin_mapper` 15,
     `plugins_lifecycle` 24, `mcp_projects` 6, `mcp_plugin_tools` 7,
     `session_mcp` 21 passed + 2 ignored, `schema` 3, `cli` 12 — все зелёные;
@@ -238,8 +302,8 @@
   - `cargo check --offline --locked` для `--no-default-features`, `--features
     media`, `--features graph`, `--features semantic,graph` — ок;
   - финальные полные прогоны: `cargo test --offline --locked --quiet` —
-    **442 passed, 2 ignored, 0 failed**; `cargo test --offline --locked
-    --quiet --features media` — **462 passed, 2 ignored, 0 failed**;
+    **448 passed, 2 ignored, 0 failed**; `cargo test --offline --locked --quiet --features media`
+    — **468 passed, 2 ignored, 0 failed**;
   - `cargo clippy --offline --locked --all-targets -- -D warnings` — ок
     (default, `--features graph`, `--features semantic,graph`).
 
@@ -255,12 +319,28 @@
   ошибке `upsert_edge` пишется warn, задача остаётся `done`, SQL plugin
   relations — источник истины; транзакционной атомарности между plugin SQL и
   core `relations` нет (осознанный выбор, чтобы не блокировать SQLite TX).
-- Домен при повторном батче с другим `parent` обновляет `parent_id` (upsert
-  по детерминированному `domain_id`); циклы/глубина >8 разрываются обнулением
-  ссылки, а не отклонением всего батча. Модель не может задать
+- Домен при повторном батче с явным новым `parent`/`description` обновляет их
+  (upsert по детерминированному `domain_id`), при отсутствии — сохраняет
+  прежние значения и `created_at`; циклы/глубина >8 (включая существующую
+  БД-иерархию) отклоняют только новый link с возвратом к прежнему parent/NULL,
+  не портя иерархию и не отклоняя весь батч. Модель не может задать
   `event_id`/`chat_id`/`project_id` (строгая схема отклоняет их как
-  дополнительные поля); неизвестные/выходящие за батч индексы отклоняют весь
-  ответ.
+  дополнительные поля); неизвестные/выходящие за батч индексы, пустой или
+  out-of-range `evidence_indices` отклоняют весь ответ. `model` в facts —
+  resolved модель AI-клиента (`response.model`/кэша), не значение из JSON
+  модели.
+- **Multi-project чаты:** задача очереди несёт один `project_id`; при чате,
+  привязанном к нескольким проектам, knowledge_extractor обрабатывает только
+  первый гидрированный `project_ids[0]` (фанаута по остальным проектам нет;
+  зафиксировано в `handle_hook_event`/README/плане).
+- **Partial install:** активность плагина для stats/brief требует наличия всех
+  четырёх таблиц и `enabled=TRUE`; при отсутствии любой таблицы stats/brief
+  возвращают базовые значения без SQL-ошибки, а declarative tools
+  (`get_facts`/`graph_neighbors`) возвращают ошибку выполнения, не паникуя.
+- **Cache-hit:** mapped/pipeline-запись и переход в `done` выполняются в одной
+  TX; ошибка откатывает задачу и строки, удаляет повреждённый cache-entry и
+  возвращает ошибку enqueue (следующая попытка идёт через модель), т.е.
+  `done` без данных не остаётся.
 - `get_facts` возвращает по строке на пару факт–домен (LEFT JOIN), поэтому
   `limit` ограничивает строки выдачи, а не число уникальных фактов; при
   `domain_id` остаются только строки выбранного домена. Это соответствует

@@ -47,15 +47,28 @@ declarative mapper (task 10). Core code does not live in this directory.
 
 On a model response the core validates `schemas/extraction.yaml`, maps each
 `source_indices` element to the real `event_id`/sender/timestamp of the batched
-message payload (out-of-range or invalid indices reject the whole response as
-a schema validation error; retries follow the queue policy, then `failed`
-without partial rows). Identifiers (`project_id`, `chat_id`, `event_id`,
-`model`, `prompt_hash`) come only from the trusted task context.
+message payload (out-of-range/invalid indices or empty `evidence_indices` reject
+the whole response as a schema validation error; retries follow the queue
+policy, then `failed` without partial rows). `project_id`, `chat_id` and
+`event_id` come only from the trusted task context / batch payload; `model` is
+the queue's resolved model (`response.model`, never taken from model JSON) and
+`prompt_hash` is computed by the queue.
+
+The effective plugin config overrides the hook YAML default `mode`
+(config `mode`/`batch`/`min_text_length`/`priority`/`enabled`/`model`
+per-source/chat/project), so per-chat `mode: per_message` and batch limits
+really apply; the hook YAML supplies only the default (`batch`) and condition.
 
 Domain names are normalized (trim, lowercase, `ё -> е`, collapse whitespace)
-and turned into deterministic ids per `(project_id, normalized name)`;
-unknown parents are created, cycles/depth overflow are broken safely by
-dropping the offending parent link (documented limitation). Facts and
+and turned into deterministic ids per `(project_id, normalized name)`.
+`schemas/domains.yaml` uses `preserve_columns: [created_at]` and
+`coalesce_columns: [parent_id, description]`: a repeated batch without
+`parent`/`description` preserves the already stored hierarchy/description and
+never rewrites `created_at`; explicit non-NULL values update them. The core
+loads the project's persisted domain hierarchy before normalization and
+validates new parent links against it, rejecting (keeping the old parent/NULL)
+any link that would create a cycle or exceed depth 8. Unknown parents are
+created; auto-added parents do not overwrite existing domain rows. Facts and
 relations use deterministic ids so repeated batches/ingest are idempotent.
 
 For each fact the core writes `authored` (participant -> fact) and
@@ -75,6 +88,11 @@ the plugin/tables the base stats response is unchanged with zero fact counts.
 plugin is installed and enabled, with `fact:<id>` and `event:<id>` provenance;
 it falls back to summary nodes/empty section otherwise.
 
-Limitations: live model quality and PostgreSQL/MySQL live runs are not
-verified by this repository's default test suite (SQLite + local mock endpoint;
-env-gated PG/MySQL smoke skips without URLs).
+Limitations: a queue task carries one `project_id`: for a chat linked to
+multiple projects only the first hydrated id is processed (no per-project
+fan-out yet; documented in `.doc/state/knowledge-extractor.md`). Live model
+quality and PostgreSQL/MySQL live runs are not verified by this repository's
+default test suite (SQLite + local mock endpoint; env-gated PG/MySQL smoke
+skips without URLs). Partial installs (missing any of the four plugin tables)
+are treated as inactive by stats/brief; declarative tools return an MCP tool
+error instead of panicking.

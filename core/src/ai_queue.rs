@@ -28,7 +28,10 @@ use crate::config::{AiBatchConfig, AiConfig, AiQueueConfig, AppConfig};
 use crate::db::{DbPool, Dialect};
 use crate::hooks::{HookEngine, HookEvent, HookPhase};
 use crate::ingest::HookError;
-use crate::knowledge::{GraphEdgeSpec, KnowledgeLimits, KnowledgeMeta, normalize_document};
+use crate::knowledge::{
+    ExistingDomainParents, GraphEdgeSpec, KnowledgeLimits, KnowledgeMeta,
+    normalize_document_with_existing,
+};
 use crate::plugin_api::{ApiError, EnqueueOpts, PluginApi, TaskContext, TaskId};
 use crate::plugins::{self, PluginDescriptor, load_manifest};
 
@@ -1069,83 +1072,122 @@ impl AiQueue {
         let task_id = crate::new_ulid();
         let now = format_ts(Utc::now());
         let mut tx = begin_tx(&self.pool).await?;
-        let existing = tx
-            .fetch_optional_string(
-                "SELECT task_id FROM core_ai_tasks WHERE prompt_hash = ? AND status = 'done' ORDER BY finished_at DESC, created_at DESC LIMIT 1",
-                &[Bind::Text(prompt_hash.to_string())],
-            )
-            .await;
-        let existing = match existing {
-            Ok(value) => value,
-            Err(error) => {
-                rollback_tx(tx).await;
-                return Err(error.into());
-            }
-        };
-        let returned_id = if let Some(existing) = existing {
-            rollback_tx(tx).await;
-            existing
-        } else {
-            let new_task = NewTask {
-                task_id: task_id.clone(),
-                plugin: plugin.to_string(),
-                preprocessor: preprocessor.to_string(),
-                hook: hook.map(str::to_owned),
-                chat_id: chat_id.map(str::to_owned),
-                project_id: project_id.map(str::to_owned),
-                payload: serde_json::to_string(&request.payload)
-                    .unwrap_or_else(|_| "null".to_string()),
-                prompt_hash: prompt_hash.to_string(),
-                priority,
-                created_at: now.clone(),
-                next_attempt_at: now.clone(),
-                batch_key: None,
-                active_batch_key: None,
-                cron_key: None,
-                model: Some(cached.model.clone()),
-                result_schema: schema.map(str::to_owned),
-                mode: Some("per_message".to_string()),
-                window_start: Some(Utc::now().timestamp()),
-            };
-            if let Err(error) = insert_task_tx(&mut tx, &new_task).await {
-                rollback_tx(tx).await;
-                return Err(error);
-            }
-            if let Err(error) = tx
-                .execute(
-                    "UPDATE core_ai_tasks SET status = 'done', finished_at = ?, updated_at = ? WHERE task_id = ?",
-                    &[
-                        Bind::Text(now.clone()),
-                        Bind::Text(now.clone()),
-                        Bind::Text(task_id.clone()),
-                    ],
+        let result: Result<(String, Vec<GraphEdgeSpec>), AiQueueError> = async {
+            let existing = tx
+                .fetch_optional_string(
+                    "SELECT task_id FROM core_ai_tasks WHERE prompt_hash = ? AND status = 'done' ORDER BY finished_at DESC, created_at DESC LIMIT 1",
+                    &[Bind::Text(prompt_hash.to_string())],
                 )
-                .await
-            {
-                rollback_tx(tx).await;
-                return Err(error.into());
-            }
-            commit_tx(tx).await?;
-            task_id
-        };
-        let knowledge_edges = self
-            .apply_mapped_result(
-                descriptor,
-                &plugin_api,
-                plugin,
-                preprocessor,
-                schema,
-                &cached.response,
+                .await?;
+            let (returned_id, created_task) = match existing {
+                Some(existing) => (existing, false),
+                None => {
+                    let new_task = NewTask {
+                        task_id: task_id.clone(),
+                        plugin: plugin.to_string(),
+                        preprocessor: preprocessor.to_string(),
+                        hook: hook.map(str::to_owned),
+                        chat_id: chat_id.map(str::to_owned),
+                        project_id: project_id.map(str::to_owned),
+                        payload: serde_json::to_string(&request.payload)
+                            .unwrap_or_else(|_| "null".to_string()),
+                        prompt_hash: prompt_hash.to_string(),
+                        priority,
+                        created_at: now.clone(),
+                        next_attempt_at: now.clone(),
+                        batch_key: None,
+                        active_batch_key: None,
+                        cron_key: None,
+                        model: Some(cached.model.clone()),
+                        result_schema: schema.map(str::to_owned),
+                        mode: Some("per_message".to_string()),
+                        window_start: Some(Utc::now().timestamp()),
+                    };
+                    insert_task_tx(&mut tx, &new_task).await?;
+                    (task_id.clone(), true)
+                }
+            };
+            let context = mapper_context(
                 chat_id,
                 project_id,
                 &cached.model,
                 Utc::now().timestamp(),
+                Some(&returned_id),
+                plugin,
+                preprocessor,
                 hook,
-                &returned_id,
                 prompt_hash,
                 &request.payload,
-            )
-            .await?;
+            );
+            let api = plugin_api.with_context(context);
+            // Mapping/pipeline write and the done transition share one TX:
+            // a cache-hit failure never leaves a done task without rows or
+            // partial mapper rows behind.
+            let mut knowledge_edges = Vec::new();
+            if let Some((schema_name, table)) = resolve_mapper_target(&plugin_api, schema)? {
+                if api
+                    .schema(&schema_name)
+                    .and_then(|compiled| compiled.pipeline())
+                    == Some("knowledge_graph")
+                {
+                    knowledge_edges = tx
+                        .apply_knowledge_document(
+                            &api,
+                            descriptor,
+                            &schema_name,
+                            &cached.response,
+                            &request.payload,
+                            chat_id,
+                            project_id,
+                            &cached.model,
+                            prompt_hash,
+                        )
+                        .await?;
+                } else {
+                    tx.insert_mapped_in_tx(&api, &schema_name, &table, &cached.response)
+                        .await?;
+                }
+            }
+            if created_task {
+                let affected = tx
+                    .execute(
+                        "UPDATE core_ai_tasks SET status = 'done', error = NULL, finished_at = ?, updated_at = ? WHERE task_id = ? AND status = 'pending'",
+                        &[
+                            Bind::Text(now.clone()),
+                            Bind::Text(now.clone()),
+                            Bind::Text(returned_id.clone()),
+                        ],
+                    )
+                    .await?;
+                if affected == 0 {
+                    return Err(AiQueueError::InvalidParams(
+                        "cache-hit task was not pending before done transition".into(),
+                    ));
+                }
+            }
+            Ok((returned_id, knowledge_edges))
+        }
+        .await;
+        let (returned_id, knowledge_edges) = match result {
+            Ok(value) => {
+                commit_tx(tx).await?;
+                value
+            }
+            Err(error) => {
+                rollback_tx(tx).await;
+                // Drop the poisoned cache entry so the next attempt retries
+                // through the model instead of repeating the same failure.
+                self.invalidate_cached_response(prompt_hash).await;
+                tracing::warn!(
+                    plugin = %plugin,
+                    module = "ai_queue",
+                    prompt_hash = %prompt_hash,
+                    error = %error,
+                    "AI cache-hit mapping failed; task/rows rolled back and cache entry invalidated"
+                );
+                return Err(error);
+            }
+        };
         if !knowledge_edges.is_empty() {
             self.project_knowledge_edges(descriptor, &knowledge_edges)
                 .await;
@@ -1170,77 +1212,27 @@ impl AiQueue {
         })
     }
 
+    async fn invalidate_cached_response(&self, prompt_hash: &str) {
+        let Ok(mut tx) = begin_tx(&self.pool).await else {
+            return;
+        };
+        if tx
+            .execute(
+                "DELETE FROM core_ai_cache WHERE prompt_hash = ?",
+                &[Bind::Text(prompt_hash.to_string())],
+            )
+            .await
+            .is_ok()
+        {
+            let _ = commit_tx(tx).await;
+        } else {
+            rollback_tx(tx).await;
+        }
+    }
+
     fn plugin_api(&self, descriptor: &PluginDescriptor) -> Result<PluginApi, AiQueueError> {
         let api = PluginApi::from_descriptor(descriptor, self.pool.clone(), self.hooks.clone())?;
         Ok(api)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn apply_mapped_result(
-        &self,
-        descriptor: &PluginDescriptor,
-        plugin_api: &PluginApi,
-        plugin: &str,
-        preprocessor: &str,
-        schema: Option<&str>,
-        response: &Value,
-        chat_id: Option<&str>,
-        project_id: Option<&str>,
-        model: &str,
-        window_start: i64,
-        hook: Option<&str>,
-        task_id: &str,
-        prompt_hash: &str,
-        payload: &Value,
-    ) -> Result<Vec<GraphEdgeSpec>, AiQueueError> {
-        let Some((schema_name, table)) = resolve_mapper_target(plugin_api, schema)? else {
-            return Ok(Vec::new());
-        };
-        let context = mapper_context(
-            chat_id,
-            project_id,
-            model,
-            window_start,
-            Some(task_id),
-            plugin,
-            preprocessor,
-            hook,
-            prompt_hash,
-            payload,
-        );
-        let api = plugin_api.with_context(context);
-        if api
-            .schema(&schema_name)
-            .and_then(|compiled| compiled.pipeline())
-            == Some("knowledge_graph")
-        {
-            let mut tx = begin_tx(&self.pool).await?;
-            let result = tx
-                .apply_knowledge_document(
-                    &api,
-                    descriptor,
-                    &schema_name,
-                    response,
-                    payload,
-                    chat_id,
-                    project_id,
-                    model,
-                    prompt_hash,
-                )
-                .await;
-            return match result {
-                Ok(edges) => {
-                    commit_tx(tx).await?;
-                    Ok(edges)
-                }
-                Err(error) => {
-                    rollback_tx(tx).await;
-                    Err(AiQueueError::Api(error))
-                }
-            };
-        }
-        api.insert_mapped(&schema_name, &table, response).await?;
-        Ok(Vec::new())
     }
 
     /// Project plugin relations into the core SQL graph table when the graph
@@ -2054,15 +2046,11 @@ impl AiQueue {
                         continue;
                     };
                     let config = effective_plugin_config(&descriptor, None, None, None);
-                    let mode = handler
-                        .mode
-                        .clone()
-                        .or_else(|| {
-                            config
-                                .get("mode")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
-                        })
+                    let mode = config
+                        .get("mode")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| handler.mode.clone())
                         .unwrap_or_default()
                         .to_ascii_lowercase();
                     if mode != "cron" {
@@ -2173,6 +2161,9 @@ impl AiQueue {
             .get("chat_id")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        // A queue task carries one project id. For a chat linked to multiple
+        // projects only the first hydrated project_id is used for this task
+        // (documented task-27 limitation; no per-project fan-out yet).
         let project_id = payload
             .get("project_id")
             .and_then(Value::as_str)
@@ -2229,15 +2220,14 @@ impl AiQueue {
                     }
                 }
             }
-            let mode = handler
-                .mode
-                .clone()
-                .or_else(|| {
-                    config
-                        .get("mode")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
+            // Effective plugin config overrides the hook YAML default, so
+            // per-source/chat/project `mode` overrides are honored; plugins
+            // without a config `mode` keep the hook handler's declared mode.
+            let mode = config
+                .get("mode")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| handler.mode.clone())
                 .unwrap_or_else(|| "per_message".to_string());
             let batch = handler
                 .batch
@@ -3341,6 +3331,37 @@ impl Tx {
         }
     }
 
+    async fn fetch_domain_hierarchy(
+        &mut self,
+        project_id: &str,
+    ) -> Result<Vec<(String, String, Option<String>)>, sqlx::Error> {
+        let sql = fix_placeholders(
+            self.dialect(),
+            "SELECT domain_id, domain_key, parent_id FROM knowledge_extractor_domains WHERE project_id = ?",
+        );
+        let binds = [Bind::Text(project_id.to_string())];
+        macro_rules! collect_rows {
+            ($conn:expr) => {{
+                let query = apply_binds!(sqlx::query(&sql), &binds);
+                let rows = query.fetch_all(&mut **$conn).await?;
+                let mut out = Vec::with_capacity(rows.len());
+                for row in rows {
+                    out.push((
+                        row.try_get("domain_id")?,
+                        row.try_get("domain_key")?,
+                        row.try_get("parent_id")?,
+                    ));
+                }
+                Ok(out)
+            }};
+        }
+        match self {
+            Tx::Sqlite(conn) => collect_rows!(conn),
+            Tx::Postgres(conn) => collect_rows!(conn),
+            Tx::MySql(conn) => collect_rows!(conn),
+        }
+    }
+
     async fn fetch_optional_task(
         &mut self,
         sql: &str,
@@ -3552,7 +3573,23 @@ impl Tx {
             model: model.to_string(),
             prompt_hash: prompt_hash.to_string(),
         };
-        let plan = normalize_document(&document, payload, &meta, limits)?;
+        let existing_rows = match project_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(project_id) => self.fetch_domain_hierarchy(project_id).await?,
+            None => Vec::new(),
+        };
+        let id_to_key: std::collections::HashMap<String, String> = existing_rows
+            .iter()
+            .map(|(domain_id, domain_key, _)| (domain_id.clone(), domain_key.clone()))
+            .collect();
+        let mut existing_parents = ExistingDomainParents::new();
+        for (_, domain_key, parent_id) in &existing_rows {
+            let parent_key = parent_id
+                .as_ref()
+                .and_then(|parent_id| id_to_key.get(parent_id).cloned());
+            existing_parents.insert(domain_key.clone(), parent_key);
+        }
+        let plan =
+            normalize_document_with_existing(&document, payload, &meta, limits, &existing_parents)?;
         let table_for = |schema: &str| -> Result<String, ApiError> {
             api.schema(schema)
                 .map(|compiled| compiled.table().to_string())

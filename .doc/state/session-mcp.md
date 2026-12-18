@@ -376,6 +376,8 @@ SQLite-транзакции ingest/repo используют `BEGIN IMMEDIATE` (
   `fact:<id>`/`event:<id>`; строки и references участвуют в существующем
   бюджете/упаковке response (`used_tokens <= budget`). До установки, при
   disabled или uninstall плагина запрос не выполняется — секция остаётся из
-  `summary_nodes`/`- (нет)` как в задаче 20, без ошибок. Тесты — в
+  `summary_nodes`/`- (нет)` как в задаче 20, без ошибок. Активность также
+  требует наличия всех четырёх таблиц плагина (`partial install` пропускает
+  секцию фактов без SQL-ошибки). Тесты — в
   `core/tests/knowledge_extractor.rs` (до/после установки, disabled,
   uninstall, бюджет), плюс прежние 21+2 `session_mcp` зелёные.

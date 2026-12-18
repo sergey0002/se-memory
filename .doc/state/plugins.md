@@ -261,7 +261,9 @@ resolver features); схема должна описывать и структу
   `message.created` post_commit/continue → `preprocessors/hook/message.created.yaml`,
   `mcp_tools: get_facts/graph_neighbors`, `config_schema`), `config.yaml` +
   `config.schema.json` с per-source/chat/project overrides и лимитами
-  (`limits.max_*`), prompt `preprocessors/extract/prompt.md` (строгий JSON,
+  (`limits.max_*`; effective config overrides `mode`/`batch`/
+  `min_text_length`/`priority`/`enabled`/`model` применяются, hook yaml
+  `mode: batch` — только fallback), prompt `preprocessors/extract/prompt.md` (строгий JSON,
   `source_indices`/`evidence_indices` — индексы батча, не event_id), строгие
   mapper-схемы `schemas/{extraction,facts,domains,fact_domains,relations}.yaml`
   (`extraction.yaml` помечен `pipeline: knowledge_graph`), портативные
@@ -272,7 +274,9 @@ resolver features); схема должна описывать и структу
   валидирует документ по `extraction.yaml` до записей, мапит индексы
   батча на реальные `event_id`/sender/timestamp из payload задачи (аудит C5),
   нормализует имена доменов (`trim/lowercase/ё→е/collapse spaces`) с
-  детерминированными id/upsert и безопасным разрывом циклов/глубины >8,
+  детерминированными id/upsert, сохранением `parent_id`/`description`/
+  `created_at` при повторном батче без явных значений и DB-aware проверкой
+  циклов/глубины >8 (отклонение нового link без порчи иерархии),
   пишет каждую строку через `insert_mapped_in_tx` в TX задачи; при
   `cfg(feature="graph")` и включённом `modules.graph`/`graph.enabled`
   дублирует рёбра в core `relations` через `GraphStore::upsert_edge`

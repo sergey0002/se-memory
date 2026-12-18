@@ -250,8 +250,14 @@ scope/locks.
   `{facts, relations}` до записи и маршрутизирует запись через
   `core/src/knowledge.rs`/`ai_queue::Tx::apply_knowledge_document` (каждая
   строка — через обычный `insert_mapped_in_tx` по схемам facts/domains/
-  fact_domains/relations). Подробности — [knowledge-extractor.md](
-  knowledge-extractor.md).
+  fact_domains/relations). Дополнительно mapper получил обратно совместимые
+  опциональные поля схемы `preserve_columns` (колонки, не обновляемые при
+  upsert, например `created_at`) и `coalesce_columns` (колонки, обновляемые
+  как `COALESCE(new, existing)` на SQLite/PG/MySQL, чтобы NULL не затирал
+  сохранённые значения); валидируются только для `on_conflict: upsert`, без
+  пересечений/конфликтных ключей; старые схемы генерируют прежний SQL
+  (unit-тест `upsert_preserve_and_coalesce_columns_generation`). Подробности —
+  [knowledge-extractor.md](knowledge-extractor.md).
 - Реестр/исполнение declarative plugin MCP-tools реализован задачей 16 в
   отдельном модуле `core/src/plugin_tools.rs` поверх этого движка (свой SQL-
   синтаксис не вводился): формат `mcp/<tool>.yaml`, валидация на load,
