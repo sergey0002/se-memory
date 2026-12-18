@@ -10,7 +10,7 @@ backend-фазы, с checksum-контролем в `_sememory_migrations`:
 
 - `core/migrations/common/0005_common_session_memory.sql` — сессионный слой (задача 18, подробно [sessions.md](sessions.md)): 9 таблиц `agent_sessions`, `session_bindings`, `compaction_events`, `session_state`, `session_notes`, `session_checkpoints`, `summary_nodes`, `session_leases`, `core_file_cursors` (`UNIQUE (harness, external_session_id)`/`UNIQUE (chat_id)`/уникальный индекс `idx_session_bindings_token(token_hash)`, FK на `chats`/`projects`/`agent_sessions`), плюс `messages.token_count` (default 0), `messages.salience`, `messages.normalized_body`. Таблица курсоров tailer’а живёт в ядре (аудит A5), без зависимости от `kv`. Как и `cursor`→`job_cursor` в задаче 03, `trigger` из DDL сессий назван `trigger_kind` в `compaction_events`/`session_checkpoints` (`TRIGGER` зарезервирован в MySQL), а `core_file_cursors.offset` — `byte_offset` (`OFFSET` reserved в PostgreSQL).
 - `core/migrations/common/0006_common_embeddings.sql` — векторный модуль (задача 23, [kv-vectorizer.md](kv-vectorizer.md)): `core_embedding_cache(content_hash, embedding_model, dim, vector, created_at)` PK `(content_hash, embedding_model)` для кэша/дедупа hash(text+model); `core_embeddings(id PK, entity_type, entity_id, embedding_model, dim, content_hash, metadata, status, error, created_at, updated_at)` — метаданные/модель/статус индекса (`indexed|failed|skipped`, failed/skipped строки исключаются из pending до reindex); `core_vector_index_meta(index_name PK, embedding_model, dim, updated_at)` — активная модель индекса (запрет микса, явный reindex). Портативно SQLite/PG/MySQL, безвредно без фичи; backend-таблица `core_vec_embeddings` (vec0/pgvector) создаётся лениво кодом vectorizer.
-- `core/migrations/common/0007_common_relations.sql` — SQL-граф (задача 24, [semantic-graph.md](semantic-graph.md)): таблица `relations` с полиморфными концами (§13.1) `relation_id VARCHAR(255) PK`, `project_id VARCHAR(191) NOT NULL`, `source_type VARCHAR(32)`, `source_id VARCHAR(191)`, `target_type VARCHAR(32)`, `target_id VARCHAR(191)`, `relation_type VARCHAR(64)`, `weight REAL NOT NULL DEFAULT 1.0`, `evidence_event_id VARCHAR(255)`, `metadata TEXT`, `created_at/updated_at VARCHAR(64)`; `UNIQUE (project_id, source_type, source_id, target_type, target_id, relation_type)` (701 символ / 2804 байта utf8mb4) и индексы `idx_relations_src`/`idx_relations_tgt`/`idx_relations_evidence`. Полиморфные концы без FK; `GraphStore`/`SqlGraphStore` (`core/src/graph.rs`, feature `graph`) работает поверх этой таблицы, upsert идемпотентен по natural key, traverse — BFS с лимитами `graph.max_depth/max_width/max_nodes/max_edges`. Внешние графовые бэкенды в v1 не подключены (спайк Ladybug/Kùzu — «не берём»).
+- `core/migrations/common/0007_common_relations.sql` — SQL-граф (задача 24, [semantic-graph.md](semantic-graph.md)): таблица `relations` с полиморфными концами (§13.1) `relation_id VARCHAR(255) PK`, `project_id VARCHAR(191) NOT NULL`, `source_type VARCHAR(32)`, `source_id VARCHAR(191)`, `target_type VARCHAR(32)`, `target_id VARCHAR(191)`, `relation_type VARCHAR(64)`, `weight DOUBLE PRECISION NOT NULL DEFAULT 1.0` (PG FLOAT8 под sqlx `f64`, MySQL DOUBLE, SQLite REAL affinity; `REAL` в PG был FLOAT4 и ломал decode), `evidence_event_id VARCHAR(255)`, `metadata TEXT`, `created_at/updated_at VARCHAR(64)`; `UNIQUE (project_id, source_type, source_id, target_type, target_id, relation_type)` (701 символ / 2804 байта utf8mb4) и индексы `idx_relations_src`/`idx_relations_tgt`/`idx_relations_evidence`. Полиморфные концы без FK; `GraphStore`/`SqlGraphStore` (`core/src/graph.rs`, feature `graph`) работает поверх этой таблицы, upsert идемпотентен по natural key, traverse — BFS с лимитами `graph.max_depth/max_width/max_nodes/max_edges`. Внешние графовые бэкенды в v1 не подключены (спайк Ladybug/Kùzu — «не берём»).
 - `core/migrations/common/0001_common_core_schema.sql` — 25 таблиц: доменные
   `projects`, `sources`, `chats`, `participants`, `chat_participants`,
   `project_chats`, `project_sources`, `project_participants`, `events`,
@@ -25,6 +25,13 @@ backend-фазы, с checksum-контролем в `_sememory_migrations`:
 - `postgres/00000001_postgres_messages_fts.sql` — generated `tsvector`
   (`russian` + `english`) и GIN.
 - `mysql/00000001_mysql_messages_fts.sql` — FULLTEXT индекс по `text_body`.
+- `postgres/00000003_postgres_messages_salience_double.sql` и
+  `mysql/00000003_mysql_messages_salience_double.sql` (ревью задачи 24) —
+  `messages.salience` из common 0005 (`REAL` = FLOAT4 в PG) конвертируется в
+  `DOUBLE PRECISION`/`DOUBLE` (float8) для декодирования `Option<f64>` через
+  sqlx на уже применённых и новых БД; SQLite `REAL` — float8 по affinity, без
+  backend-миграции. На SQLite по-прежнему 9 применений, на PG/MySQL — 10
+  (7 common + 3 backend).
 - `sqlite/postgres/mysql/00000002_*_messages_fts_normalized.sql` (задача 19) —
   FTS/tsvector/FULLTEXT переведены на `COALESCE(NULLIF(normalized_body,''), text_body)`
   (SQLite FTS5 пересоздан с колонкой `normalized_body` и триггерами; Postgres
@@ -49,9 +56,11 @@ backend-фазы, с checksum-контролем в `_sememory_migrations`:
 Первый интеграционный тест применяет миграции на новой SQLite-БД из временного
 каталога (9 применений: `0001`–`0007` common + backend-FTS
 `00000001_sqlite_*` + `00000002_sqlite_messages_fts_normalized.sql`) и
-проверяет повторный no-op, 39 таблиц и FK. Env-gated тесты используют
-`SEMEMORY_TEST_PG_URL` и `SEMEMORY_TEST_MYSQL_URL` для миграций, репозиториев и
-поиска; без URL пропускаются.
+проверяет повторный no-op, 39 таблиц, `relations.weight DOUBLE PRECISION`, FK и
+`Option<f64>` decode для `salience` (UPDATE/UPDATE/SELECT на всех диалектах).
+Env-gated тесты используют `SEMEMORY_TEST_PG_URL` и `SEMEMORY_TEST_MYSQL_URL`
+для миграций (10 применений: common 0001–0007 + backend 00000001–00000003),
+репозиториев и поиска; без URL пропускаются.
 
 ### Портабельность ключей
 

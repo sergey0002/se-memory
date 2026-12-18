@@ -209,9 +209,10 @@
 - Хранилище: миграция `core/migrations/common/0006_common_embeddings.sql`
   создаёт `core_embedding_cache`, `core_embeddings` (со столбцами
   `status`/`error`), `core_vector_index_meta`; сосуществует с backend-FTS
-  `00000002_*` задачи 19. После задачи 24 (миграция `0007_common_relations.sql`)
-  ожидания `core/tests/schema.rs`: 9 применений (common 0001–0007 + sqlite
-  00000001/00000002), 39 таблиц.
+  `00000002_*` задачи 19. После задачи 24 (миграция `0007_common_relations.sql`
+  + backend `00000003_*` для `messages.salience` PG/MySQL) ожидания
+  `core/tests/schema.rs`: 9 применений на SQLite (common 0001–0007 + sqlite
+  00000001/00000002), 39 таблиц; на PG/MySQL — 10 (7 common + 3 backend).
 
 ## Тесты
 

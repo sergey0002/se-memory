@@ -259,11 +259,16 @@ pub fn normalize_query_text(text: &str) -> String {
     normalize_query(text).join(" ")
 }
 
-/// Optional vector filter passed to a [`SemanticRetriever`]. Scope filters are
-/// re-checked authoritatively in SQL after candidate retrieval.
+/// Optional vector filter passed to a [`SemanticRetriever`]. `chat_id` is a
+/// single-chat pushdown; `chat_ids` is a bounded scope allow-list (project /
+/// subtree) applied before result truncation so foreign vectors cannot crowd
+/// out in-scope candidates. `project_id` is only a store-level hint when no
+/// chat list is available (messages.project_id can be NULL for multi-project
+/// chats; SQL scope filtering remains authoritative).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SemanticVectorFilter {
     pub chat_id: Option<String>,
+    pub chat_ids: Option<Vec<String>>,
     pub project_id: Option<String>,
 }
 
@@ -286,6 +291,13 @@ pub trait SemanticRetriever: Send + Sync {
         k: usize,
         filter: SemanticVectorFilter,
     ) -> Result<Vec<SemanticVectorHit>, String>;
+
+    /// True when the active vector index has no rows at all (e.g. indexing has
+    /// not run yet). Callers use this to mark `fts_fallback` with
+    /// `empty_index` instead of claiming a zero-contribution hybrid result.
+    async fn index_is_empty(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(feature = "semantic")]
@@ -295,12 +307,23 @@ impl SemanticRetriever for crate::vectorizer::Vectorizer {
         crate::vectorizer::Vectorizer::model(self)
     }
 
+    async fn index_is_empty(&self) -> bool {
+        self.store()
+            .count()
+            .await
+            .map(|count| count == 0)
+            .unwrap_or(false)
+    }
+
     async fn retrieve(
         &self,
         normalized_query: &str,
         k: usize,
         filter: SemanticVectorFilter,
     ) -> Result<Vec<SemanticVectorHit>, String> {
+        if filter.chat_ids.as_ref().is_some_and(|ids| ids.is_empty()) {
+            return Ok(Vec::new());
+        }
         let embedding = self
             .embed_query(normalized_query)
             .await
@@ -308,25 +331,73 @@ impl SemanticRetriever for crate::vectorizer::Vectorizer {
         let mut vector_filter =
             crate::vectorizer::VectorFilter::new().with_embedding_model(self.model());
         vector_filter.entity_type = Some("message".to_string());
-        if let Some(chat_id) = filter.chat_id {
-            vector_filter = vector_filter.with_chat_id(chat_id);
-        }
-        if let Some(project_id) = filter.project_id {
-            vector_filter = vector_filter.with_project_id(project_id);
-        }
-        let mut hits = self
-            .search(&embedding, k, vector_filter)
-            .await
-            .map_err(|error| error.to_string())?;
-        // Deterministic tie-break for equal cosine scores.
-        hits.sort_by(|left, right| {
-            right
-                .score
-                .partial_cmp(&left.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| left.id.cmp(&right.id))
+        let single_chat = filter.chat_id.clone().or_else(|| {
+            filter
+                .chat_ids
+                .as_ref()
+                .filter(|ids| ids.len() == 1)
+                .map(|ids| ids[0].clone())
         });
-        Ok(hits
+        if let Some(chat_id) = single_chat {
+            vector_filter = vector_filter.with_chat_id(chat_id);
+        } else if filter.chat_ids.is_none()
+            && let Some(project_id) = &filter.project_id
+        {
+            vector_filter = vector_filter.with_project_id(project_id.clone());
+        }
+        let has_chat_scope = filter.chat_id.is_some() || filter.chat_ids.is_some();
+        let allowed = |hit: &crate::vectorizer::VectorHit| -> bool {
+            let meta_chat = hit.meta.get("chat_id").and_then(Value::as_str);
+            if let Some(chat_id) = &filter.chat_id {
+                return meta_chat == Some(chat_id.as_str());
+            }
+            if let Some(chat_ids) = &filter.chat_ids {
+                let Some(meta_chat) = meta_chat else {
+                    return false;
+                };
+                return chat_ids.iter().any(|id| id == meta_chat);
+            }
+            true
+        };
+        let k = k.max(1);
+        let total = self.store().count().await.ok().map(|count| count as usize);
+        let mut window = k;
+        let mut matched: Vec<crate::vectorizer::VectorHit>;
+        loop {
+            let mut hits = self
+                .search(&embedding, window, vector_filter.clone())
+                .await
+                .map_err(|error| error.to_string())?;
+            if has_chat_scope {
+                hits.retain(&allowed);
+            }
+            // Deterministic tie-break for equal cosine scores.
+            hits.sort_by(|left, right| {
+                right
+                    .score
+                    .partial_cmp(&left.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| left.id.cmp(&right.id))
+            });
+            if hits.len() >= k {
+                matched = hits;
+                break;
+            }
+            matched = hits;
+            let Some(total) = total else {
+                break;
+            };
+            if total == 0 || window >= total {
+                break;
+            }
+            let next = window.saturating_mul(4).max(window + 1);
+            if next == window {
+                break;
+            }
+            window = next.min(total);
+        }
+        matched.truncate(k);
+        Ok(matched
             .into_iter()
             .map(|hit| SemanticVectorHit {
                 event_id: hit.id,
@@ -503,6 +574,76 @@ async fn fts_candidates(
     Ok((ids, fallback))
 }
 
+/// Generate bounded `е↔ё` query variants (cartesian over normalized tokens,
+/// capped at 32). Used only as an FTS fallback when the primary normalized and
+/// original queries returned no results, so stored `normalized_body` with the
+/// other yo/e spelling (e.g. stored `ёлка`, query `елка`) is still found.
+fn yo_query_variants(text: &str) -> Vec<String> {
+    let tokens = normalize_query(text);
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let mut variants = vec![String::new()];
+    for token in &tokens {
+        let mut token_variants = vec![token.clone()];
+        if token.contains('е') {
+            let alternate = token.replace('е', "ё");
+            if !token_variants.contains(&alternate) {
+                token_variants.push(alternate);
+            }
+        }
+        if token.contains('ё') {
+            let alternate = token.replace('ё', "е");
+            if !token_variants.contains(&alternate) {
+                token_variants.push(alternate);
+            }
+        }
+        let mut next: Vec<String> = Vec::new();
+        'outer: for prefix in &variants {
+            for alternate in &token_variants {
+                let candidate = if prefix.is_empty() {
+                    alternate.clone()
+                } else {
+                    format!("{prefix} {alternate}")
+                };
+                if !next.contains(&candidate) {
+                    next.push(candidate);
+                }
+                if next.len() >= 32 {
+                    break 'outer;
+                }
+            }
+        }
+        variants = next;
+    }
+    variants
+}
+
+async fn project_chat_ids(pool: &DbPool, project_id: &str) -> Result<Vec<String>, SemanticError> {
+    let dialect = pool.dialect();
+    let sql = format!(
+        "SELECT chat_id FROM project_chats WHERE project_id = {} ORDER BY chat_id",
+        dialect.placeholder(1)
+    );
+    type Row = (String,);
+    let rows: Vec<Row> = match pool {
+        DbPool::Sqlite(sqlite) => {
+            sqlx::query_as(&sql)
+                .bind(project_id)
+                .fetch_all(sqlite)
+                .await?
+        }
+        DbPool::Postgres(pg) => sqlx::query_as(&sql).bind(project_id).fetch_all(pg).await?,
+        DbPool::MySql(mysql) => {
+            sqlx::query_as(&sql)
+                .bind(project_id)
+                .fetch_all(mysql)
+                .await?
+        }
+    };
+    Ok(rows.into_iter().map(|row| row.0).collect())
+}
+
 #[derive(Debug, Clone)]
 struct SemanticRow {
     event_id: String,
@@ -661,25 +802,43 @@ pub async fn semantic_search(
     if vectors_requested {
         match retriever {
             Some(retriever) => {
-                let filter = SemanticVectorFilter {
-                    chat_id: chat_id.map(str::to_string),
-                    // messages.project_id can be NULL for multi-project chats;
-                    // project scope is enforced authoritatively in SQL below.
-                    project_id: None,
-                };
-                match retriever
-                    .retrieve(&normalized, candidate_limit, filter)
-                    .await
-                {
-                    Ok(hits) => {
-                        vector_hits = hits;
-                        mode = "hybrid";
-                    }
-                    Err(error) => {
-                        fallback_reason = Some(format!(
-                            "provider_error: {}",
-                            truncate_chars(&clean_line(&error), 160)
-                        ));
+                if retriever.index_is_empty().await {
+                    fallback_reason = Some("empty_index".to_string());
+                } else {
+                    // Prefer chat-scope pushdown; for project scope resolve
+                    // the chat allow-list so foreign nearest vectors cannot
+                    // crowd out in-scope candidates (messages.project_id may
+                    // be NULL for multi-project chats; SQL remains authoritative).
+                    let chat_ids = if chat_id.is_none() {
+                        match project_id {
+                            Some(project_id) => Some(project_chat_ids(pool, project_id).await?),
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let filter = SemanticVectorFilter {
+                        chat_id: chat_id.map(str::to_string),
+                        chat_ids,
+                        project_id: None,
+                    };
+                    match retriever
+                        .retrieve(&normalized, candidate_limit, filter)
+                        .await
+                    {
+                        Ok(hits) if hits.is_empty() => {
+                            fallback_reason = Some("no_vector_hits".to_string());
+                        }
+                        Ok(hits) => {
+                            vector_hits = hits;
+                            mode = "hybrid";
+                        }
+                        Err(error) => {
+                            fallback_reason = Some(format!(
+                                "provider_error: {}",
+                                truncate_chars(&clean_line(&error), 160)
+                            ));
+                        }
                     }
                 }
             }
@@ -698,6 +857,20 @@ pub async fn semantic_search(
             fts_candidates(pool, original_query, project_id, chat_id, candidate_limit).await?;
         fts_ids = fallback_ids;
         fts_fallback |= fallback_flag;
+    }
+    if fts_ids.is_empty() {
+        for variant in yo_query_variants(&normalized) {
+            if variant == normalized || variant == original_query {
+                continue;
+            }
+            let (variant_ids, variant_flag) =
+                fts_candidates(pool, &variant, project_id, chat_id, candidate_limit).await?;
+            fts_fallback |= variant_flag;
+            if !variant_ids.is_empty() {
+                fts_ids = variant_ids;
+                break;
+            }
+        }
     }
 
     let mut all_ids: Vec<String> = Vec::new();
@@ -817,11 +990,43 @@ mod tests {
         assert_eq!(fused[1].source, "fts");
         assert_eq!(fused[2].event_id, "c");
         assert_eq!(fused[2].source, "vector");
-        // Equal scores and ranks tie-break by event_id deterministically.
-        let tied_a = rrf_fuse(&["z".to_string(), "a".to_string()], &[], DEFAULT_RRF_K);
-        let tied_b = rrf_fuse(&["a".to_string(), "z".to_string()], &[], DEFAULT_RRF_K);
-        assert_eq!(tied_a[0].event_id, "z");
+        // Real tie at equal score AND best rank: both events are rank 1/2 in
+        // opposite lists, so score and min-rank are equal and the final
+        // tie-break is event_id ascending regardless of input order.
+        let tied_a = rrf_fuse(
+            &["z".to_string(), "a".to_string()],
+            &[
+                SemanticVectorHit {
+                    event_id: "a".into(),
+                    score: 1.0,
+                },
+                SemanticVectorHit {
+                    event_id: "z".into(),
+                    score: 1.0,
+                },
+            ],
+            DEFAULT_RRF_K,
+        );
+        let tied_b = rrf_fuse(
+            &["a".to_string(), "z".to_string()],
+            &[
+                SemanticVectorHit {
+                    event_id: "z".into(),
+                    score: 1.0,
+                },
+                SemanticVectorHit {
+                    event_id: "a".into(),
+                    score: 1.0,
+                },
+            ],
+            DEFAULT_RRF_K,
+        );
+        assert_eq!(tied_a[0].score, tied_a[1].score);
+        assert_eq!(tied_b[0].score, tied_b[1].score);
+        assert_eq!(tied_a[0].event_id, "a");
+        assert_eq!(tied_a[1].event_id, "z");
         assert_eq!(tied_b[0].event_id, "a");
+        assert_eq!(tied_b[1].event_id, "z");
         // Invalid rrf_k falls back to the default.
         let fallback = rrf_fuse(&["a".to_string()], &[], 0.0);
         assert!((fallback[0].score - 1.0 / 61.0).abs() < 1e-12);

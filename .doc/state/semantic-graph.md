@@ -41,16 +41,25 @@
     LIKE-fallback `repo::search_raw` и флаг `fts_fallback` в ответе). Поиск
     идёт по нормализованному запросу; если он пуст/не дал совпадений и
     отличается от исходного (например, ё/регистр), выполняется повторный
-    запрос по исходной строке.
+    запрос по исходной строке. Если оба не дали результатов — FTS-fallback
+    по ограниченным (≤32) вариантам `е↔ё`-замен в токенах
+    (`yo_query_variants`), поэтому запрос `елка`/`елка растет` находит stored
+    `ёлка растёт` без векторов.
   - Векторные кандидаты: `SemanticRetriever` (`model()`, `retrieve(normalized_query,
-    k, SemanticVectorFilter)`); impl для `Vectorizer` под `feature="semantic"`
-    вызывает `Vectorizer::embed_query` (embeddings endpoint `ai.base_url`,
-    модель `vectorizer.embedding_model`, кэш запроса) и `Vectorizer::search`
-    (kNN через `VectorStore` 23: sqlite-vec/pgvector/Qdrant; фильтр
-    `embedding_model`, `entity_type=message`, опционально `chat_id`;
-    сортировка score desc + id asc для детерминизма). `project_id` в
-    векторный фильтр не передаётся (у multi-project чатов `messages.project_id`
-    может быть NULL), а применяется авторитетно в SQL после кандидатов.
+    k, SemanticVectorFilter)`, `index_is_empty()`); impl для `Vectorizer` под
+    `feature="semantic"` вызывает `Vectorizer::embed_query` (embeddings
+    endpoint `ai.base_url`, модель `vectorizer.embedding_model`, кэш запроса)
+    и `Vectorizer::search` (kNN через `VectorStore` 23: sqlite-vec/pgvector/Qdrant;
+    фильтр `embedding_model`, `entity_type=message`, опционально `chat_id`;
+    сортировка score desc + id asc для детерминизма). `SemanticVectorFilter`
+    несёт `chat_id` (single pushdown), `chat_ids` (allow-list для project/
+    subtree scope) и `project_id` (hint только без chat_ids): при multi-chat
+    scope impl итеративно расширяет окно kNN (×4 до `count()`), фильтруя hits
+    по `meta.chat_id` до truncate(k), чтобы чужие ближайшие векторы не
+    вытесняли in-scope кандидатов. `project_id` в векторный фильтр не
+    передаётся (у multi-project чатов `messages.project_id` может быть NULL),
+    а заменяется списком чатов проекта из `project_chats` + авторитетным SQL
+    после кандидатов.
   - Scope-фильтры (`project_id` через `project_chats`, `chat_id`,
     `NOT is_deleted`) применяются в SQL-загрузке строк и к FTS, и к vector
     кандидатам до RRF-рангов/обрезки; полный текст не отдаётся — только
@@ -77,8 +86,10 @@
   `mode=fts_fallback`, `fallback_reason="provider_error: <санитизированный
   текст ≤160>"`, FTS-выдача возвращается без ошибки; секрет API-ключа не
   утекает (провайдер 23 редактирует excerpt, `fallback_reason` дополнительно
-  обрезается). При успешном вызове векторов `mode="hybrid"` даже если kNN
-  вернул 0 кандидатов.
+  обрезается). Пустой индекс (`VectorStore::count()==0`, `index_is_empty`)
+  — `mode=fts_fallback`, `fallback_reason="empty_index"` без вызова
+  embeddings; непустой индекс без кандидатов в scope — `"no_vector_hits"`.
+  `mode="hybrid"` только при непустом vector-списке (`vector_fallback=false`).
 - **MCP-интеграция**: `ChatSinkMcp::with_semantic_retriever`; HTTP
   `router_with_registry_session_tools_ai_and_semantic` (старые конструкторы
   делегируют с `None`), stdio
@@ -110,8 +121,12 @@
   `self.semantic_retriever`.
 - В `rank_scope` при `use_vectors == Some(true)` и непустом запросе:
   - запрос нормализуется общим `semantic::normalize_query_text`, вызывается
-    `retriever.retrieve(normalized, recall_candidate_limit, default filter)`
-    (ошибка/отсутствие ретривера → warn/тихий FTS-fallback);
+    `retriever.retrieve(normalized, recall_candidate_limit, scope_filter)`,
+    где `scope_filter` содержит `chat_ids` целевого scope (и `chat_id` для
+    одно-чатового scope), поэтому чужие/вне-scope ближайшие векторы не
+    вытесняют in-scope кандидатов; ошибка/отсутствие ретривера/пустой индекс
+    → FTS-fallback с `vector_fallback_reason` (`provider_error`/
+    `vector_unavailable`/`empty_index`/`no_vector_hits`);
   - векторные id добавляются в общий пул кандидатов (с `fts_rank`,
     `recent`, `decision`, `pinned` evidence), проходят те же scope/date/kind
     фильтры и `fetch_messages_by_ids` (чужие события не попадают);
@@ -121,15 +136,19 @@
     `1/1200` pinned/decision; pure vector hit даёт `0`); далее те же
     множители `recency_decay × salience_weight × pinned_boost × scope_priority`
     и тот же diversity collapse/бюджетная упаковка.
-  - В ответ добавляются `vector_mode: "hybrid"|"fts_fallback"` (и
-    `vector_fallback: true` при fallback) только когда `use_vectors=true`;
-    при `None/false` контракт ответа 20 прежний.
-- Тест `session_recall_vector_enabled_preserves_scope_budget_and_falls_back`:
+  - В ответ добавляются `vector_mode: "hybrid"|"fts_fallback"`,
+    `vector_fallback: true` и `vector_fallback_reason` при fallback только
+    когда `use_vectors=true`; при `None/false` контракт ответа 20 прежний.
+- Тесты `session_recall_vector_enabled_preserves_scope_budget_and_falls_back`
+  и `session_and_project_recall_vector_scope_not_crowded_by_foreign_neighbors`:
   mock embeddings, hybrid находит synonym-событие, FTS-only его не находит;
   `vector_mode=hybrid`; pinned evidence сохранён; diversity collapse
   сохранён; бюджет ≤ 1200; сессия B/чужой проект не протекают; ошибка
-  provider → `fts_fallback` без ошибки; отсутствие retriever → fallback;
-  `use_vectors` отсутствует → старый ответ; малый бюджет → ошибка.
+  provider → `fts_fallback`/`provider_error`; отсутствие retriever → fallback;
+  `use_vectors` отсутствует → старый ответ; малый бюджет → ошибка;
+  `project_recall_with_retriever`/MCP `project_recall(use_vectors=true)`
+  работают в своём проекте; 210 чужих ближайших векторов не вытесняют
+  in-scope сообщение (session и multi-chat project scope).
   Все 21 обычный тест `session_mcp` (+2 ignored бенча) зелёные.
 
 ## Graph (`core/src/graph.rs`, feature `graph`)
@@ -143,7 +162,9 @@
     по §13.1, без FK (цели могут быть `message|fact|domain|participant|issue|file`)
   - `relation_type VARCHAR(64) NOT NULL` (имя по §13.1; не `relation`, чтобы
     не конфликтовать с зарезервированными/семантическими именами)
-  - `weight REAL NOT NULL DEFAULT 1.0`, `evidence_event_id VARCHAR(255)`,
+  - `weight DOUBLE PRECISION NOT NULL DEFAULT 1.0` (PG FLOAT8 под sqlx `f64`,
+    MySQL DOUBLE, SQLite REAL affinity; `REAL` в PG был FLOAT4 и ломал
+    `Option<f64>`/`f64` decode), `evidence_event_id VARCHAR(255)`,
     `metadata TEXT` (JSON), `created_at VARCHAR(64) NOT NULL`,
     `updated_at VARCHAR(64) NOT NULL`
   - `UNIQUE (project_id, source_type, source_id, target_type, target_id,
@@ -188,19 +209,26 @@
   проверяет `modules.graph && graph.enabled`; валидация
   `ConfigError::InvalidGraph`: backend только `sql` (ladybug/neo4j не
   подключены в v1), все лимиты >0. `config.yaml` дополнен секцией `graph`.
-  `SqlGraphStore::from_config` для не-`sql` возвращает
-  `GraphError::UnsupportedBackend` (программная заглушка; конфиг раньше
-  отклоняется валидацией). В `plugin_api.rs` остаётся отдельный placeholder
+  `SqlGraphStore::from_config`/`store_from_config` проверяют
+  `GraphConfig::is_enabled(&modules)` (`modules.graph && graph.enabled`) и для
+  выключенного модуля возвращают `GraphError::Disabled` (до 27 knowledge-
+  плагина контракт явный), для не-`sql` — `GraphError::UnsupportedBackend`
+  (программная заглушка; конфиг раньше отклоняется валидацией).
+  В `plugin_api.rs` остаётся отдельный placeholder
   трейт `GraphStore { neighbors }` (интеграция knowledge-плагина — задача 27).
 - **SQLite-тесты** (`graph_upsert_traverse_limits_filters_cycles_and_config`):
-  конфиг/валидация, upsert overwrite/идемпотентность/created_at/multi-edge,
+  конфиг/валидация, `from_config` (`Disabled` при `modules.graph=false`/
+  `graph.enabled=false`, `UnsupportedBackend` для ladybug), upsert
+  overwrite/идемпотентность/created_at/multi-edge, f64 `weight` round-trip,
   фикстурный граф с циклом/self-loop/входящими, expected BFS-пути,
   `max_depth` (в т.ч. clamp `GraphConfig.max_depth=2`), `max_width`
   (clamp `GraphConfig.max_width=2`; отдельный store с width=50), `max_nodes`,
   `max_edges`, `in/out/both`, `relation_types`/`target_types`, проектная
   изоляция, SQL-injection-shaped значения как литералы, ошибки валидации.
   Env-gated smoke `postgres_graph_smoke_env_gated`/`mysql_graph_smoke_env_gated`
-  (upsert/overwrite/traverse/cleanup) пропускаются без
+  (upsert/overwrite/traverse + decode f64 weight/cleanup; `schema.rs`
+  дополнительно проверяет `Option<f64>` decode `salience` после
+  PG/MySQL-миграции `00000003`) пропускаются без
   `SEMEMORY_TEST_PG_URL`/`SEMEMORY_TEST_MYSQL_URL`.
 
 ## Спайк Ladybug/Kùzu (решение 2026-12-18)
@@ -220,10 +248,13 @@
   статически собирает C++ библиотеку из исходников (нужен C++ toolchain);
   есть Python/Node/Go/Java/.NET/Wasm bindings, ADBC/Bolt/pg_ladybug.
 - Почему не берём сейчас: размер/сборка C++/линковка в single-binary,
-  нестабильный storage format/мажорные релизы (0.15→0.23 за ~7 мес.),
-  отдельная схема/Cypher, а наш граф — полиномиальные рёбра с BFS глубины
-  ≤4 и фильтрами, что покрывает индексированный SQL без зависимостей (и
-  сохраняет транзакционность с core-таблицами для плагина 27).
+  высокая частота мажорных релизов (0.15.0/0.15.4 → 0.23.1, ≈7–9 мес.;
+  в R-виньетке описан workflow чтения старого storage через compatibility
+  fixture 0.15.x и рекомендация backup перед новой версией, в блоге заявлен
+  стабильный формат — совместимость требует отдельной проверки), отдельная
+  схема/Cypher, а наш граф — полиномиальные рёбра с BFS глубины ≤4 и
+  фильтрами, что покрывает индексированный SQL без зависимостей (и сохраняет
+  транзакционность с core-таблицами для плагина 27).
 - Условия пересмотра: >~10^6 рёбер/глубокие аналитические обходы с
   доказанной деградацией SQL BFS, стабильный формат и приемлемая сборка
   `lbug`/dynamic binary. Ссылки: `https://github.com/kuzudb/kuzu`,
@@ -234,27 +265,36 @@
 
 ## Тесты и проверки (2026-12-18)
 
-- `core/tests/modules_semantic.rs` — **7 тестов** (cfg `semantic,graph,mcp`):
+- `core/tests/modules_semantic.rs` — **9 тестов** (cfg `semantic,graph,mcp`):
   `semantic_fts_fallback_filters_compaction_validation_and_mcp_tool`,
   `semantic_hybrid_corpus_manual_annotation_and_rrf_metrics`,
+  `semantic_empty_index_user_is_not_reported_as_hybrid`,
   `session_recall_vector_enabled_preserves_scope_budget_and_falls_back`,
+  `session_and_project_recall_vector_scope_not_crowded_by_foreign_neighbors`,
   `graph_upsert_traverse_limits_filters_cycles_and_config`,
   `schema_relation_migration_and_repeat_migrate_is_noop`,
   `postgres_graph_smoke_env_gated`, `mysql_graph_smoke_env_gated` (skip без URL).
   Команда: `cargo test --offline --locked --features semantic,graph --test
-  modules_semantic` — 7 passed.
+  modules_semantic` — 9 passed.
 - Unit в `semantic::tests` (нормализация/стоп-слова/unicode, RRF дедуп/
-  источники/детерминизм) и `graph::tests` (валидация Edge/relation_id/
-  direction).
-- Обновлены ожидания существующих тестов: `schema` (9 миграций/39 таблиц),
-  `mcp_core` (список tools с `semantic_search`), `mcp_plugin_tools` (24 tool),
-  `tests/cli.rs` (23 core tool). Фактически зелёные:
+  источники/детерминизм, реальный tie-break по event_id при равных score/rank)
+  и `graph::tests` (валидация Edge/relation_id/direction, `from_config`
+  Disabled/UnsupportedBackend). `semantic::tests` (2) компилируются всегда —
+  default unit 183; `graph::tests` (2) только при `--features graph`.
+- Обновлены ожидания существующих тестов: `schema` (9 миграций/39 таблиц на
+  SQLite + `relations.weight DOUBLE PRECISION` + decode `salience: Option<f64>`
+  на всех диалектах), `mcp_core` (список tools с `semantic_search`),
+  `mcp_plugin_tools` (24 tool), `tests/cli.rs` (23 core tool). Фактически
+  зелёные: full default **433** (183 unit + 12 root CLI + 238 интеграционных;
+  `modules_semantic` 0), `--features media` **453** (192 unit + 12 + 249);
   `--test session_mcp` 21 passed + 2 ignored; `--test mcp_core` 7,
   `--test mcp_projects` 6, `--test mcp_plugin_tools` 7, `--test schema` 3,
   `--test cli` 12, `--test modules_kv_vector --features kv,vectorizer` 13.
 - `cargo fmt --all -- --check` — ок; `cargo clippy --offline --locked
   --all-targets -- -D warnings` и с `--features semantic,graph` — ок;
   feature-combination `cargo check` см. выше; `cargo tree` см. выше.
+- Latency/RAM ignored-бенчи `session_mcp` запускались без vector rerank;
+  отдельный vector-enabled ignored-бенч не добавлен (в контракт 24 не входит).
 
 ## Не реализовано / ограничения
 
@@ -270,11 +310,13 @@
   проверена на SQLite + локальном axum mock embeddings endpoint.
 - `semantic_search` не поддерживает `from_ts`/`to_ts`/kinds (только
   `query`, `project_id?`, `chat_id?`, `k?`, `use_vectors?`); FTS-нормализация
-  `ё→е` применяется к запросу/эмбеддингам, а не к уже stored `normalized_body`
-  (при промахе нормализованного FTS есть fallback на исходную строку, поэтому
-  запрос `Ёлка` находит `ёлка`, но запрос `елка` против stored `ёлка` без
-  нормализованного корпуса может не найти FTS-совпадение — векторный путь его
-  находит при включённом индексе).
+  `ё→е` применяется к запросу, а stored `normalized_body` не переписывается —
+  при промахе нормализованного/исходного FTS срабатывает fallback по
+  ограниченным (≤32) вариантам `е↔ё` в токенах, поэтому `елка`/`елка растет`
+  находят stored `ёлка`/`ёлка растёт` и без векторов (тесты в
+  `modules_semantic`). Комбинаторный взрыв для очень длинных запросов ограничен
+  cap 32 вариантов; запросы с более редкими морфологическими формами по-прежнему
+  полагаются на векторный путь.
 - `GraphQuery` `target_types` фильтрует соседа в Rust после SQL-выборки
   инцидентных рёбер (ширина применяется после фильтра); при очень больших
   степенях узла выборка может вернуть много инцидентных рёбер до лимита —

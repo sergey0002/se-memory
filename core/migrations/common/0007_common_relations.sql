@@ -12,7 +12,9 @@ CREATE TABLE relations (
     target_type VARCHAR(32) NOT NULL,
     target_id VARCHAR(191) NOT NULL,
     relation_type VARCHAR(64) NOT NULL,
-    weight REAL NOT NULL DEFAULT 1.0,
+    -- DOUBLE PRECISION maps to PostgreSQL FLOAT8 (sqlx f64), MySQL DOUBLE and
+    -- SQLite REAL affinity; plain REAL is FLOAT4 in PostgreSQL and fails f64 decode.
+    weight DOUBLE PRECISION NOT NULL DEFAULT 1.0,
     evidence_event_id VARCHAR(255),
     metadata TEXT,
     created_at VARCHAR(64) NOT NULL,

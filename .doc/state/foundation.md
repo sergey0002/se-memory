@@ -261,17 +261,18 @@ api_port=8085 mcp_port=8090`), SIGINT → строка shutdown, код 0.
 
 ## Тесты
 
-Всего **431** при дефолтных фичах (`ai`+`mcp`+`jira`) после merge main 22/23:
-181 unit в `core` (включая `ai_queue::tests`, `backfill::cron`, `jira::tests`,
-tool_noise/tailer unit и `cli::tests` fail-closed stdio-env) + 12 `tests/cli.rs`
+Всего **433** при дефолтных фичах (`ai`+`mcp`+`jira`) на ветке задачи 24:
+183 unit в `core` (включая 2 новые `semantic::tests`, которые компилируются
+всегда; `graph::tests` — только при `--features graph`, 2 unit) + 12 `tests/cli.rs`
 + 238 интеграционных в `core/tests` (15 `importers`, 15 `ai_client`,
 28 `ai_queue`, 5 `ai_summarizer`, 16 `backfill_jobs`, 8 `cs_ingest`,
 2 env-gated DB smoke, 6 `demo_plugin`, 17 `hooks`, 4 `hs_shim`, 4 `ingest`,
 15 `jira_connector`, 10 `jsonl_tailer`, 1 `logging_init`, 7 `mcp_core`,
 7 `mcp_plugin_tools`, 6 `mcp_projects`, 15 `plugin_mapper`, 24 `plugins_lifecycle`,
 3 `schema`, 9 `sessions_registry`, 21 `session_mcp` (+2 ignored бенча);
-`modules_kv_vector` — 0 без фич kv/vectorizer). Doc-тестов нет.
-`cargo test --features media` — **451** (190 unit + 12 root CLI + 249
+`modules_kv_vector` — 0 без фич kv/vectorizer; `modules_semantic` — 0 без
+фич semantic/graph/mcp, **9** при `--features semantic,graph,mcp`). Doc-тестов нет.
+`cargo test --features media` — **453** (192 unit + 12 root CLI + 249
 интеграционных в `core`, включая 11 `media_module`). `--no-default-features`
 отключает `mcp`-unit/`mcp_core`/`mcp_*`, CLI-тест stdio и cfg-тесты `ai`/`mcp`;
 `--all-features` проверяется CI. cfg-тесты `compiled_modules` проверяют

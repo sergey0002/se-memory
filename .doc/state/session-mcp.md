@@ -127,10 +127,14 @@ MySQL); фактически тесты и бенчи прогонялись н�
   `session_recall`/`project_recall`, необязательный; по умолчанию поведение
   20 прежнее) добавляются кандидаты `SemanticRetriever` по нормализованному
   запросу (`semantic::normalize_query_text`, embeddings endpoint/VectorStore
-  23) в том же scope-пуле; ошибка/отсутствие ретривера не ломает вызов —
-  `vector_mode="fts_fallback"` (+`vector_fallback=true`), успешный вызов —
-  `vector_mode="hybrid"`. Оба флага добавляются в ответ только при
-  `use_vectors=true`. `score = RRF(BM25, vector) × recency_decay × salience_weight ×
+  23) в том же scope-пуле; ошибка/отсутствие ретривера/пустой индекс или
+  нулевые кандидаты не ломают вызов — `vector_mode="fts_fallback"`,
+  `vector_fallback=true` и `vector_fallback_reason`
+  (`provider_error`/`vector_unavailable`/`empty_index`/`no_vector_hits`);
+  scope передаётся в ретривер как `chat_ids` allow-list (итеративное
+  расширение kNN), чтобы чужие ближайшие векторы не вытесняли in-scope;
+  успешный непустой vector-пул — `vector_mode="hybrid"`. Флаги добавляются
+  в ответ только при `use_vectors=true`. `score = RRF(BM25, vector) × recency_decay × salience_weight ×
   pinned_boost × scope_priority`, где `RRF = fts_component + vector_component`,
   `fts_component = 1/(60+fts_rank)` (не-FTS лексический fallback — `1/360`,
   pinned/decision — `1/1200`, без запроса — `1/60`), `vector_component =
@@ -339,7 +343,8 @@ latency smoke + budget 100% на 400 сообщениях; config unit-тест�
   провайдера — FTS+recency fallback с `vector_mode="fts_fallback"`.
   Cross-encoder rerank и vector-default для recall не включены (см.
   [semantic-graph.md](semantic-graph.md)); 21 обычный тест `session_mcp`
-  сохранён, vector-enabled сценарий проверяется в `modules_semantic`.
+  сохранён, vector-enabled сценарии (session/project, scope pool, empty index)
+  проверяются в `modules_semantic`.
 - **Токены — `heuristic_v1`** (оценка с запасом), не точный токенизатор;
   `budget_tokens`/`used_tokens` основаны на этой оценке.
 - **PostgreSQL/MySQL** ветки новых SQL-запросов (recall/summary/notes/

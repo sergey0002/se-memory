@@ -583,6 +583,18 @@ async fn semantic_fts_fallback_filters_compaction_validation_and_mcp_tool() {
         false,
     )
     .await;
+    // Multi-project chat message with NULL denormalized messages.project_id:
+    // scope must be resolved through project_chats.
+    insert_message(
+        &pool,
+        "ev-null-project",
+        "chat-1",
+        base + 5,
+        "Ошибка в сообщении без project_id",
+        None,
+        false,
+    )
+    .await;
     let long_text = format!("Ошибка {} end-marker", "оченьдлинныйтекст ".repeat(300));
     insert_message(
         &pool,
@@ -669,6 +681,73 @@ async fn semantic_fts_fallback_filters_compaction_validation_and_mcp_tool() {
         .filter_map(|hit| hit["event_id"].as_str())
         .collect();
     assert_eq!(ids, vec!["ev-other"]);
+    // Message with messages.project_id=NULL in a project chat is still found
+    // by the authoritative project_chats filter.
+    let proj1_nulls = semantic::semantic_search(
+        &pool,
+        &SemanticSearchRequest {
+            query: "ошибка".into(),
+            project_id: Some("proj-1".into()),
+            k: Some(10),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let proj1_ids: Vec<&str> = proj1_nulls["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|hit| hit["event_id"].as_str())
+        .collect();
+    assert!(proj1_ids.contains(&"ev-null-project"), "{proj1_nulls}");
+    assert!(!proj1_ids.contains(&"ev-other"));
+    // Link a chat to two projects and verify the NULL project_id message is
+    // visible through both project filters.
+    Repository::new(&pool)
+        .upsert_chat(&sample_chat("chat-4"))
+        .await
+        .unwrap();
+    for pid in ["proj-1", "proj-2"] {
+        pool.execute(&format!(
+            "INSERT INTO project_chats (project_id, chat_id, role, assigned_at) VALUES ('{pid}', 'chat-4', 'primary', '{NOW}')"
+        ))
+        .await
+        .unwrap();
+    }
+    insert_message(
+        &pool,
+        "ev-multi",
+        "chat-4",
+        base + 6,
+        "Ошибка многопроектного чата",
+        None,
+        false,
+    )
+    .await;
+    for pid in ["proj-1", "proj-2"] {
+        let multi = semantic::semantic_search(
+            &pool,
+            &SemanticSearchRequest {
+                query: "ошибка".into(),
+                project_id: Some(pid.into()),
+                k: Some(20),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            multi["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hit| hit["event_id"] == "ev-multi"),
+            "project {pid}: {multi}"
+        );
+    }
     let by_chat = semantic::semantic_search(
         &pool,
         &SemanticSearchRequest {
@@ -720,6 +799,28 @@ async fn semantic_fts_fallback_filters_compaction_validation_and_mcp_tool() {
             .any(|hit| hit["event_id"] == "ev-yolka"),
         "{yolka}"
     );
+    // FTS-only fallback for stored `ё` vs normalized query `е` (single token
+    // and multi-token combinations).
+    for query in ["елка", "елка растет"] {
+        let found = semantic::semantic_search(
+            &pool,
+            &SemanticSearchRequest {
+                query: query.into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            found["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hit| hit["event_id"] == "ev-yolka"),
+            "query {query}: {found}"
+        );
+    }
 
     // k clamp 1..20.
     let clamped = semantic::semantic_search(
@@ -1203,6 +1304,177 @@ async fn semantic_hybrid_corpus_manual_annotation_and_rrf_metrics() {
     assert!(proj2_ids.contains(&"doc-proj2-copy"));
     assert!(!proj2_ids.contains(&"doc-backup"));
 
+    // Multi-project / NULL messages.project_id message is found by hybrid
+    // project scope through project_chats/chat metadata even though its vector
+    // metadata has project_id=NULL and the query is not a lexical FTS match.
+    Repository::new(&pool)
+        .upsert_chat(&sample_chat("chat-5"))
+        .await
+        .unwrap();
+    pool.execute(&format!(
+        "INSERT INTO project_chats (project_id, chat_id, role, assigned_at) VALUES ('proj-1', 'chat-5', 'primary', '{NOW}')"
+    ))
+    .await
+    .unwrap();
+    insert_message(
+        &pool,
+        "doc-null-project",
+        "chat-5",
+        base + 100_000,
+        "Бэкап и снапшот без project_id",
+        None,
+        false,
+    )
+    .await;
+    vectorizer.process_pending(10).await.unwrap();
+    let proj1_null = semantic::semantic_search(
+        &pool,
+        &SemanticSearchRequest {
+            query: "резервная копия данных".into(),
+            project_id: Some("proj-1".into()),
+            k: Some(5),
+            ..Default::default()
+        },
+        Some(&vectorizer),
+    )
+    .await
+    .unwrap();
+    assert_eq!(proj1_null["mode"], "hybrid");
+    let proj1_null_ids: Vec<&str> = proj1_null["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|hit| hit["event_id"].as_str())
+        .collect();
+    assert!(proj1_null_ids.contains(&"doc-null-project"), "{proj1_null}");
+    assert!(!proj1_null_ids.contains(&"doc-proj2-copy"));
+    let proj2_null = semantic::semantic_search(
+        &pool,
+        &SemanticSearchRequest {
+            query: "резервная копия данных".into(),
+            project_id: Some("proj-2".into()),
+            k: Some(5),
+            ..Default::default()
+        },
+        Some(&vectorizer),
+    )
+    .await
+    .unwrap();
+    assert!(
+        proj2_null["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|hit| hit["event_id"] != "doc-null-project"),
+        "{proj2_null}"
+    );
+
+    pool.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn semantic_empty_index_user_is_not_reported_as_hybrid() {
+    let dir = temp_dir("semantic-empty-index");
+    let pool = fresh_pool(&dir).await;
+    seed_entities(&pool).await;
+    let mock = spawn_mock().await;
+    let config = vectorizer_config(&mock);
+    let vectorizer = build_vectorizer(&pool, &config).await;
+    let base = 1_700_000_000_000i64;
+    insert_message(
+        &pool,
+        "ev-empty-idx",
+        "chat-1",
+        base,
+        "Ошибка при пустом векторном индексе",
+        Some("proj-1"),
+        false,
+    )
+    .await;
+    // No process_pending: the vector store has zero rows.
+    let resp = semantic::semantic_search(
+        &pool,
+        &SemanticSearchRequest {
+            query: "ошибка".into(),
+            ..Default::default()
+        },
+        Some(&vectorizer),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp["mode"], "fts_fallback", "{resp}");
+    assert_eq!(resp["vector_fallback"], true);
+    assert_eq!(resp["fallback_reason"], "empty_index", "{resp}");
+    assert!(
+        resp["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| hit["event_id"] == "ev-empty-idx")
+    );
+    assert_eq!(
+        mock.count(),
+        0,
+        "empty index must not call the embeddings endpoint"
+    );
+
+    // session_recall uses the same empty-index marker.
+    let (session, token) = register_session(&pool, "sess-empty-index", Some("proj-1")).await;
+    let scope = SessionRegistry::new(&pool)
+        .authenticate_token(&token)
+        .await
+        .unwrap();
+    insert_message(
+        &pool,
+        "ev-session-empty-idx",
+        &session.chat_id,
+        base + 1000,
+        "Ошибка в пустом индексе сессии",
+        Some("proj-1"),
+        false,
+    )
+    .await;
+    let recall = session_mcp::session_recall_with_retriever(
+        &pool,
+        &scope,
+        RecallRequest {
+            query: "ошибка".into(),
+            use_vectors: Some(true),
+            ..Default::default()
+        },
+        &SessionToolsConfig::default(),
+        Some(&vectorizer),
+    )
+    .await
+    .unwrap();
+    assert_eq!(recall["vector_mode"], "fts_fallback", "{recall}");
+    assert_eq!(recall["vector_fallback"], true);
+    assert_eq!(recall["vector_fallback_reason"], "empty_index");
+    assert!(
+        recall["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["event_id"] == "ev-session-empty-idx")
+    );
+
+    // Non-empty index but no in-scope vector candidates -> no_vector_hits.
+    vectorizer.process_pending(100).await.unwrap();
+    let missing_project = semantic::semantic_search(
+        &pool,
+        &SemanticSearchRequest {
+            query: "ошибка".into(),
+            project_id: Some("missing".into()),
+            ..Default::default()
+        },
+        Some(&vectorizer),
+    )
+    .await
+    .unwrap();
+    assert_eq!(missing_project["mode"], "fts_fallback");
+    assert_eq!(missing_project["fallback_reason"], "no_vector_hits");
+
     pool.close().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1384,6 +1656,109 @@ async fn session_recall_vector_enabled_preserves_scope_budget_and_falls_back() {
     assert!(fallback_ids.contains(&"ev-a-bug"), "{fallback}");
     assert!(!fallback_ids.contains(&"ev-b-bug"));
     mock.set_mode(MockMode::Ok);
+    assert_eq!(fallback["vector_fallback_reason"], "provider_error");
+
+    // project_recall_with_retriever uses the same engine/scope and preserves
+    // project boundaries; FTS-only misses the synonym query.
+    let project_req = RecallRequest {
+        query: "как починить падение сервиса".into(),
+        budget_tokens: Some(1500),
+        use_vectors: Some(true),
+        ..Default::default()
+    };
+    let project_fts = session_mcp::project_recall(
+        &pool,
+        None,
+        Some("proj-1"),
+        RecallRequest {
+            use_vectors: Some(false),
+            ..project_req.clone()
+        },
+        &cfg,
+    )
+    .await
+    .unwrap();
+    assert!(
+        project_fts["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["event_id"] != "ev-a-bug"),
+        "{project_fts}"
+    );
+    let project_hybrid = session_mcp::project_recall_with_retriever(
+        &pool,
+        None,
+        Some("proj-1"),
+        project_req.clone(),
+        &cfg,
+        Some(&vectorizer),
+    )
+    .await
+    .unwrap();
+    assert_eq!(project_hybrid["vector_mode"], "hybrid", "{project_hybrid}");
+    let project_ids: Vec<&str> = project_hybrid["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["event_id"].as_str())
+        .collect();
+    assert!(project_ids.contains(&"ev-a-bug"), "{project_hybrid}");
+    assert!(!project_ids.contains(&"ev-b-bug"));
+    assert_eq!(project_hybrid["project_id"], "proj-1");
+
+    mock.set_mode(MockMode::Error500);
+    let project_fallback = session_mcp::project_recall_with_retriever(
+        &pool,
+        None,
+        Some("proj-1"),
+        RecallRequest {
+            query: "критическая ошибка платежей".into(),
+            use_vectors: Some(true),
+            budget_tokens: Some(1500),
+            ..Default::default()
+        },
+        &cfg,
+        Some(&vectorizer),
+    )
+    .await
+    .unwrap();
+    assert_eq!(project_fallback["vector_mode"], "fts_fallback");
+    assert_eq!(project_fallback["vector_fallback"], true);
+    assert_eq!(project_fallback["vector_fallback_reason"], "provider_error");
+    assert!(
+        project_fallback["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["event_id"] == "ev-a-bug")
+    );
+    mock.set_mode(MockMode::Ok);
+
+    // MCP project_recall accepts use_vectors and uses the attached retriever.
+    let mcp_retriever: Arc<dyn SemanticRetriever> =
+        Arc::new(Vectorizer::from_config(pool.clone(), &config, &|_| None).unwrap());
+    let mcp_project = mcp_call(
+        &pool,
+        Some(mcp_retriever),
+        "project_recall",
+        json!({
+            "project_id": "proj-1",
+            "query": "как починить падение сервиса",
+            "budget_tokens": 1500,
+            "use_vectors": true
+        }),
+    )
+    .await;
+    assert_eq!(mcp_project["vector_mode"], "hybrid", "{mcp_project}");
+    assert!(
+        mcp_project["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["event_id"] == "ev-a-bug"),
+        "{mcp_project}"
+    );
 
     // Missing retriever with use_vectors=true also degrades explicitly.
     let no_retriever = session_mcp::session_recall(
@@ -1454,6 +1829,123 @@ async fn session_recall_vector_enabled_preserves_scope_budget_and_falls_back() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn session_and_project_recall_vector_scope_not_crowded_by_foreign_neighbors() {
+    let dir = temp_dir("session-vector-scope");
+    let pool = fresh_pool(&dir).await;
+    seed_entities(&pool).await;
+    let mock = spawn_mock().await;
+    let config = vectorizer_config(&mock);
+    let vectorizer = build_vectorizer(&pool, &config).await;
+    let (session, token) = register_session(&pool, "sess-scope-pool", Some("proj-1")).await;
+    let scope = SessionRegistry::new(&pool)
+        .authenticate_token(&token)
+        .await
+        .unwrap();
+    let base = 1_700_000_000_000i64;
+
+    // Foreign project/chat has 210 closer vectors (same concept vector as the
+    // query); in-scope messages are farther but must still be found after
+    // scope filtering/expansion instead of being crowded out by the first 200.
+    for i in 0..210 {
+        insert_message(
+            &pool,
+            &format!("ev-foreign-{i:03}"),
+            "chat-3",
+            base + i,
+            "сервис падение починка",
+            Some("proj-2"),
+            false,
+        )
+        .await;
+    }
+    insert_message(
+        &pool,
+        "ev-scope-session",
+        &session.chat_id,
+        base + 1000,
+        "критическая ошибка",
+        Some("proj-1"),
+        false,
+    )
+    .await;
+    insert_message(
+        &pool,
+        "ev-scope-project",
+        "chat-2",
+        base + 2000,
+        "критическая ошибка",
+        Some("proj-1"),
+        false,
+    )
+    .await;
+    let stats = vectorizer.process_pending(500).await.unwrap();
+    assert_eq!(stats.processed, 212);
+    assert_eq!(vectorizer.store().count().await.unwrap(), 212);
+
+    let cfg = SessionToolsConfig::default();
+    let session_resp = session_mcp::session_recall_with_retriever(
+        &pool,
+        &scope,
+        RecallRequest {
+            query: "как починить падение сервиса".into(),
+            budget_tokens: Some(3000),
+            use_vectors: Some(true),
+            ..Default::default()
+        },
+        &cfg,
+        Some(&vectorizer),
+    )
+    .await
+    .unwrap();
+    assert_eq!(session_resp["vector_mode"], "hybrid", "{session_resp}");
+    let session_ids: Vec<&str> = session_resp["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["event_id"].as_str())
+        .collect();
+    assert!(session_ids.contains(&"ev-scope-session"), "{session_resp}");
+    assert!(
+        session_ids.iter().all(|id| !id.starts_with("ev-foreign-")),
+        "foreign vectors leaked: {session_resp}"
+    );
+
+    let project_resp = session_mcp::project_recall_with_retriever(
+        &pool,
+        None,
+        Some("proj-1"),
+        RecallRequest {
+            query: "как починить падение сервиса".into(),
+            budget_tokens: Some(3000),
+            use_vectors: Some(true),
+            ..Default::default()
+        },
+        &cfg,
+        Some(&vectorizer),
+    )
+    .await
+    .unwrap();
+    assert_eq!(project_resp["vector_mode"], "hybrid", "{project_resp}");
+    let project_ids: Vec<&str> = project_resp["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["event_id"].as_str())
+        .collect();
+    assert!(
+        project_ids.contains(&"ev-scope-project") || project_ids.contains(&"ev-scope-session"),
+        "{project_resp}"
+    );
+    assert!(
+        project_ids.iter().all(|id| !id.starts_with("ev-foreign-")),
+        "foreign vectors leaked: {project_resp}"
+    );
+
+    pool.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------
 // GraphStore over SQL relations
 // ---------------------------------------------------------------------------
@@ -1481,17 +1973,26 @@ async fn graph_upsert_traverse_limits_filters_cycles_and_config() {
     assert!(cfg.graph.is_enabled(&cfg.modules));
     let disabled = AppConfig::default();
     assert!(!disabled.graph.is_enabled(&disabled.modules));
+    // from_config requires both modules.graph and graph.enabled.
     assert!(matches!(
-        SqlGraphStore::from_config(
-            pool.clone(),
-            &AppConfig {
-                graph: se_memory_core::config::GraphConfig {
-                    backend: "ladybug".into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }
-        ),
+        SqlGraphStore::from_config(pool.clone(), &disabled),
+        Err(GraphError::Disabled(_))
+    ));
+    let mut graph_enabled_only = AppConfig::default();
+    graph_enabled_only.modules.graph = true;
+    graph_enabled_only.graph.enabled = false;
+    assert!(matches!(
+        SqlGraphStore::from_config(pool.clone(), &graph_enabled_only),
+        Err(GraphError::Disabled(_))
+    ));
+    let mut graph_ok = AppConfig::default();
+    graph_ok.modules.graph = true;
+    graph_ok.graph.enabled = true;
+    assert!(SqlGraphStore::from_config(pool.clone(), &graph_ok).is_ok());
+    let mut wrong_backend = graph_ok.clone();
+    wrong_backend.graph.backend = "ladybug".into();
+    assert!(matches!(
+        SqlGraphStore::from_config(pool.clone(), &wrong_backend),
         Err(GraphError::UnsupportedBackend(_))
     ));
 
@@ -1742,6 +2243,21 @@ async fn graph_upsert_traverse_limits_filters_cycles_and_config() {
         edges_capped.iter().map(&node_id).collect::<Vec<_>>(),
         vec!["c", "d"]
     );
+
+    // f64 weight survives SQLite/PG/MySQL round-trips (DOUBLE PRECISION).
+    let weighted_path = deep_store
+        .traverse(
+            GraphQuery::new(project, "message", "a")
+                .with_max_depth(1)
+                .with_max_width(50),
+        )
+        .await
+        .unwrap();
+    assert!(weighted_path.iter().any(|path| {
+        path.edges
+            .iter()
+            .any(|edge| edge.weight == 2.5 && edge.relation_type == "mentions")
+    }));
 
     // Project isolation and literal parameter binding (SQL-injection shaped).
     store

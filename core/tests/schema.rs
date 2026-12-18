@@ -241,6 +241,37 @@ async fn run_repository_checks(pool: &DbPool, verify_search: bool, test_fallback
             .await
             .unwrap()
     );
+    // Task 24 review: salience must decode as Option<f64> on all dialects
+    // (PostgreSQL REAL=FLOAT4 was incompatible with sqlx-postgres f64).
+    pool.execute(&format!(
+        "UPDATE messages SET salience = 0.75 WHERE event_id = '{event_id}'"
+    ))
+    .await
+    .unwrap();
+    let salience: Option<f64> = match pool {
+        DbPool::Sqlite(sqlite) => {
+            sqlx::query_scalar("SELECT salience FROM messages WHERE event_id = ?")
+                .bind(&event_id)
+                .fetch_one(sqlite)
+                .await
+                .unwrap()
+        }
+        DbPool::Postgres(pg) => {
+            sqlx::query_scalar("SELECT salience FROM messages WHERE event_id = $1")
+                .bind(&event_id)
+                .fetch_one(pg)
+                .await
+                .unwrap()
+        }
+        DbPool::MySql(mysql) => {
+            sqlx::query_scalar("SELECT salience FROM messages WHERE event_id = ?")
+                .bind(&event_id)
+                .fetch_one(mysql)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(salience, Some(0.75));
     let stored = repo.get_message(&event_id).await.unwrap().unwrap();
     assert_eq!(stored.text_body.as_deref(), Some(body.as_str()));
     assert_eq!(
@@ -450,6 +481,17 @@ async fn sqlite_schema_repositories_fts_and_fallback() {
             .await
             .unwrap();
     assert_eq!(rowid_fk, 1);
+    let relation_schema: String =
+        sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type='table' AND name='relations'")
+            .fetch_one(sqlite)
+            .await
+            .unwrap();
+    assert!(
+        relation_schema
+            .to_uppercase()
+            .contains("WEIGHT DOUBLE PRECISION"),
+        "relations.weight must be DOUBLE PRECISION for PG/MySQL/SQLite compatibility: {relation_schema}"
+    );
     run_repository_checks(&pool, true, true).await;
 
     pool.close().await;

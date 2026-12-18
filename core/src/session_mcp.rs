@@ -1587,6 +1587,7 @@ struct ScopedRanking {
     items: Vec<RankedItem>,
     fallback: bool,
     vector_mode: Option<&'static str>,
+    vector_fallback_reason: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -2152,42 +2153,69 @@ async fn rank_scope(
     let fts_rank: HashMap<String, usize> = fts_hits.into_iter().collect();
     let mut vector_rank: HashMap<String, usize> = HashMap::new();
     let mut vector_mode: Option<&'static str> = None;
+    let mut vector_fallback_reason: Option<&'static str> = None;
     if req.use_vectors == Some(true) && !query.is_empty() {
         vector_mode = Some("fts_fallback");
         if let Some(retriever) = retriever {
-            let normalized = semantic::normalize_query_text(query);
-            let normalized = if normalized.is_empty() {
-                query.to_string()
+            if retriever.index_is_empty().await {
+                vector_fallback_reason = Some("empty_index");
             } else {
-                normalized
-            };
-            match retriever
-                .retrieve(
-                    &normalized,
-                    cfg.recall_candidate_limit as usize,
-                    SemanticVectorFilter::default(),
-                )
-                .await
-            {
-                Ok(hits) => {
-                    for hit in hits {
-                        if vector_rank.contains_key(&hit.event_id) {
-                            continue;
+                let normalized = semantic::normalize_query_text(query);
+                let normalized = if normalized.is_empty() {
+                    query.to_string()
+                } else {
+                    normalized
+                };
+                let filter = match &target.chats {
+                    Some(chats) => {
+                        let mut chat_ids: Vec<String> = chats.iter().cloned().collect();
+                        chat_ids.sort();
+                        SemanticVectorFilter {
+                            chat_id: if chat_ids.len() == 1 {
+                                Some(chat_ids[0].clone())
+                            } else {
+                                None
+                            },
+                            chat_ids: Some(chat_ids),
+                            project_id: None,
                         }
-                        let rank = vector_rank.len() + 1;
-                        vector_rank.insert(hit.event_id, rank);
                     }
-                    vector_mode = Some("hybrid");
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        plugin = "core",
-                        module = "semantic",
-                        error = %error,
-                        "session recall vector retrieval failed; using FTS fallback"
-                    );
+                    None => SemanticVectorFilter {
+                        chat_id: None,
+                        chat_ids: None,
+                        project_id: target.project_id.clone(),
+                    },
+                };
+                match retriever
+                    .retrieve(&normalized, cfg.recall_candidate_limit as usize, filter)
+                    .await
+                {
+                    Ok(hits) if hits.is_empty() => {
+                        vector_fallback_reason = Some("no_vector_hits");
+                    }
+                    Ok(hits) => {
+                        for hit in hits {
+                            if vector_rank.contains_key(&hit.event_id) {
+                                continue;
+                            }
+                            let rank = vector_rank.len() + 1;
+                            vector_rank.insert(hit.event_id, rank);
+                        }
+                        vector_mode = Some("hybrid");
+                    }
+                    Err(error) => {
+                        vector_fallback_reason = Some("provider_error");
+                        tracing::warn!(
+                            plugin = "core",
+                            module = "semantic",
+                            error = %error,
+                            "session recall vector retrieval failed; using FTS fallback"
+                        );
+                    }
                 }
             }
+        } else {
+            vector_fallback_reason = Some("vector_unavailable");
         }
     }
     let recent = recent_candidate_ids(pool, target, req, cfg).await?;
@@ -2347,6 +2375,7 @@ async fn rank_scope(
         items,
         fallback,
         vector_mode,
+        vector_fallback_reason,
     })
 }
 
@@ -2355,6 +2384,9 @@ fn insert_vector_extras(extras: &mut Map<String, Value>, ranking: &ScopedRanking
         extras.insert("vector_mode".into(), json!(mode));
         if mode == "fts_fallback" {
             extras.insert("vector_fallback".into(), json!(true));
+        }
+        if let Some(reason) = ranking.vector_fallback_reason {
+            extras.insert("vector_fallback_reason".into(), json!(reason));
         }
     }
 }

@@ -34,6 +34,8 @@ pub enum GraphError {
     InvalidQuery(String),
     #[error("unsupported graph backend: {0}")]
     UnsupportedBackend(String),
+    #[error("graph module is disabled: {0}")]
+    Disabled(String),
     #[error("graph database error: {0}")]
     Db(#[from] DbError),
     #[error("graph database error: {0}")]
@@ -365,12 +367,19 @@ impl SqlGraphStore {
 
     /// Build the configured backend. Only `sql` is implemented in v1; any
     /// other value is rejected with a clear `UnsupportedBackend` error.
+    /// Runtime enablement requires both `modules.graph` and `graph.enabled`
+    /// (`GraphConfig::is_enabled`), otherwise `GraphError::Disabled` is returned.
     pub fn from_config(pool: DbPool, config: &AppConfig) -> Result<Self, GraphError> {
         let backend = config.graph.backend.trim();
         if backend != "sql" {
             return Err(GraphError::UnsupportedBackend(format!(
                 "graph.backend \"{backend}\" is not implemented in v1 (SQL relations only)"
             )));
+        }
+        if !config.graph.is_enabled(&config.modules) {
+            return Err(GraphError::Disabled(
+                "enable modules.graph and graph.enabled to use the graph module".to_string(),
+            ));
         }
         Ok(Self::with_config(pool, config.graph.clone()))
     }
@@ -813,6 +822,38 @@ mod tests {
         assert!(matches!(
             TraverseDirection::parse("sideways"),
             Err(GraphError::InvalidQuery(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn from_config_requires_enabled_flag_and_sql_backend() {
+        let pool = DbPool::Sqlite(
+            sqlx::SqlitePool::connect_lazy("sqlite::memory:").expect("lazy sqlite pool"),
+        );
+        let mut config = AppConfig::default();
+        config.graph.backend = "sql".into();
+        // Default modules.graph=false -> disabled.
+        assert!(matches!(
+            SqlGraphStore::from_config(pool.clone(), &config),
+            Err(GraphError::Disabled(_))
+        ));
+        // graph.enabled=false disables even with modules.graph=true.
+        config.modules.graph = true;
+        config.graph.enabled = false;
+        assert!(matches!(
+            SqlGraphStore::from_config(pool.clone(), &config),
+            Err(GraphError::Disabled(_))
+        ));
+        config.graph.enabled = true;
+        assert!(SqlGraphStore::from_config(pool.clone(), &config).is_ok());
+        config.graph.backend = "ladybug".into();
+        assert!(matches!(
+            SqlGraphStore::from_config(pool.clone(), &config),
+            Err(GraphError::UnsupportedBackend(_))
+        ));
+        assert!(matches!(
+            store_from_config(pool, &AppConfig::default()),
+            Err(GraphError::Disabled(_))
         ));
     }
 }
