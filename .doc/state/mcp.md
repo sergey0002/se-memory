@@ -82,7 +82,7 @@
 | `search_messages` | `query`, `project_id?`, `chat_id?`, `from?`/`from_ts`, `to?`/`to_ts`, `limit?` ≤ 50 (дефолт 50) | `{hits:[{id, chat, ts, snippet, score}], fallback}`; `snippet` ±120 символов вокруг совпадения строится приложением (`repo::snippet`) из `text_body`; `fallback=true` при LIKE-fallback (FTS ошибка/пустой результат); порядок — backend score. |
 | `get_context` | `event_id`, `project_id?`, `before?` ≤ 50 (дефолт 10), `after?` ≤ 50 (дефолт 10) | `{messages:[...]}` — окно того же `chat_id` по `(origin_server_ts, event_id)` включая anchor, хронологически; удалённый/отсутствующий anchor или anchor не в проекте → tool error. |
 | `get_thread` | `event_id`, `project_id?`, `limit?` ≤ 100 (дефолт 100) | `{root, messages:[...]}`; цепочка `reply_to_event_id` до корня + сообщения `thread_root_id`/reply-потомки BFS, сортировка по `(ts,id)`, удалённые исключены, `limit` ограничивает выдачу; anchor не в проекте → tool error; при `project_id` сообщения-предки/корень из чата вне проекта отбрасываются (кросс-чатовые ссылки не протекают, root откатывается к вершине цепочки). |
-| `get_project_stats` | `project_id`, `from?`/`from_ts`, `to?`/`to_ts` | `{project_id, totals:{messages, chars, first_ts, last_ts}, participants:[{id, name, username, messages, chars, first_ts, last_ts}], top_chats:[{id, source, title, messages, chars, first_ts, last_ts}]}`; SQL §13.2, только не удалённые, даты включительно, `chars` в символах (`length(text)` SQLite/PG, `CHAR_LENGTH` MySQL), `participants` по `messages DESC, participant_id`, `top_chats` — топ-10 по `messages DESC, chat_id`; multi-project чат учитывается в каждом связанном проекте; пустой проект → нули/пустые массивы. |
+| `get_project_stats` | `project_id`, `from?`/`from_ts`, `to?`/`to_ts` | `{project_id, totals:{messages, chars, first_ts, last_ts}, participants:[{id, name, username, messages, chars, first_ts, last_ts, facts, decisions, tasks}], top_chats:[{id, source, title, messages, chars, first_ts, last_ts}]}`; базовый SQL §13.2, только не удалённые, даты включительно, `chars` в символах (`length(text)` SQLite/PG, `CHAR_LENGTH` MySQL), `participants` по `messages DESC, participant_id`, `top_chats` — топ-10 по `messages DESC, chat_id`; multi-project чат учитывается в каждом связанном проекте; пустой проект → нули/пустые массивы. `facts`/`decisions`/`tasks` — аддитивный вклад knowledge_extractor (задача 27, через `authored` relations + `event_ts`-фильтр) только при установленном и enabled плагине; без плагина/таблиц или при disabled — нули, базовый SQL не меняется. |
 | `get_coverage` | `source_id?`, `chat_id?`, `project_id?` | `{status:{queued, running, done, failed, paused}, chats:[{id, source, cursor, last_ts}], jobs:[{id, source, chat, status, from_ts, to_ts, cursor, stats, created_at, updated_at}], gaps:[]}`; `status` — счётчики `core_backfill_jobs`; с `project_id` чаты фильтруются через `project_chats`, джобы — по чату проекта или source в `project_sources` (для job без chat); `gaps` остаётся `[]` (наполнение поля не входило в задачу 21, см. [backfill.md](backfill.md)). |
 | `list_participants` | `chat_id`, `project_id?`, `limit?` ≤ 100 (дефолт 100) | JSON-массив `{id, name, username, bot, role}` из `chat_participants JOIN participants`, порядок `participant_id`; при `project_id` чат должен быть в проекте (иначе `[]`). |
 | `get_chat_info` | `chat_id`, `project_id?` | `{id, source, title, type, topic, archived, last_ts, msg_count, participant_count, cursor, projects}`; `projects` — id из `project_chats`; неизвестный чат/не в проекте → tool error. |
@@ -300,9 +300,10 @@ latency/RAM; детали замеров — [session-mcp.md](session-mcp.md).
 
 - Session-tools реализованы задачей 20 ([session-mcp.md](session-mcp.md)); leases P2 (`session_lease_*`) не реализованы; AI-путь summary_nodes через очередь 13 подключён (результат сохраняется в `summary_nodes`), при disabled AI — детерминированный fallback.
 - `semantic_search` и `use_vectors` в `session_recall`/`project_recall`
-  реализованы задачей 24 ([semantic-graph.md](semantic-graph.md)); graph
-  MCP-tools (`graph_neighbors`/knowledge-плагин) — задача 27; отдельного
-  MCP tool поверх `SqlGraphStore` в v1 нет (публичный Rust API).
+  реализованы задачей 24 ([semantic-graph.md](semantic-graph.md)); plugin
+  tools `get_facts`/`graph_neighbors` knowledge_extractor реализованы задачей
+  27 ([knowledge-extractor.md](knowledge-extractor.md)); отдельного core MCP
+  tool поверх core `SqlGraphStore` в v1 нет (публичный Rust API).
 - `normalized_body`-выборка для сниппетов сессионных сообщений — задача 19
   (до неё используется `text_body`).
 - Наполнение `gaps` в `get_coverage` остаётся `[]` (задача 21 реализовала jobs/курсоры и cron gap-fill, но поле ответа не расширяла; см. [backfill.md](backfill.md)).
@@ -322,3 +323,23 @@ latency/RAM; детали замеров — [session-mcp.md](session-mcp.md).
 fallback. Сессионные MCP-tools (`session_brief`/`session_recall`/`session_status`) реализованы задачей 20 —
 см. [session-mcp.md](session-mcp.md); HTTP-протокол сжатия и hook-подсказка
 монтируются на `api_port` — см. [tailer.md](tailer.md).
+
+## Knowledge plugin tools и stats (задача 27)
+
+- `plugins/knowledge_extractor/mcp/get_facts.yaml` и `graph_neighbors.yaml`
+  подключаются к общему `PluginToolRegistry` при install/enable и исчезают
+  из `tools/list`/`tools/call` после disable/uninstall. `get_facts`:
+  `project_id` required, `domain_id?`, обязательный `limit` max 100 (без него
+  ошибка, выше — кламп), компактные строки фактов с доменом/evidence/автором,
+  текст обрезан `SUBSTR(...,1,500)`. `graph_neighbors`: `entity` required,
+  `project_id?`, `depth` 1..2 (иначе ошибка валидации), `limit` default 20
+  max 100; рекурсивный CTE (`WITH RECURSIVE reach`) по SQL
+  `knowledge_extractor_relations` с `MIN(reach.depth)+1`, без graph-модуля;
+  при включённом graph core `relations` — проекция, но tool читает SQL
+  plugin-таблицу (источник истины) и даёт те же рёбра. Оба read-only
+  (`readOnlyHint=true`), SQL — только named bind-параметры. Детали/тесты —
+  [knowledge-extractor.md](knowledge-extractor.md).
+- `get_project_stats` обогащает участников полями `facts/decisions/tasks`
+  (см. таблицу инструментов и [knowledge-extractor.md](knowledge-extractor.md));
+  `mcp_projects` проверяет нули без плагина, `knowledge_extractor` — реальный
+  вклад и disabled-политику.

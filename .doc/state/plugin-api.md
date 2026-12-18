@@ -236,9 +236,22 @@ scope/locks.
   вызов возвращает `ApiError::Config`.
 - Модули `kv` (`KvStore`, задача 23) и SQL-граф (`crate::graph::GraphStore`,
   задача 24, [semantic-graph.md](semantic-graph.md)) реализованы; placeholder
-  трейт `plugin_api::GraphStore::neighbors` (задача 24/27) пока отдельный и
-  подключается к knowledge-плагину в задаче 27; API отдаёт
-  `None` без инъекции.
+  трейт `plugin_api::GraphStore::neighbors` остаётся отдельным публичным
+  трейтом; knowledge-плагин задачи 27 использует `crate::graph::GraphStore::upsert_edge`
+  напрямую из `AiQueue` при включённом graph-модуле ([knowledge-extractor.md](
+  knowledge-extractor.md)); `PluginApi::graph` по-прежнему отдаёт `None` без
+  инъекции.
+- Задача 27 расширила compiled schema минимальным optional полем `pipeline`
+  (`knowledge_graph` — единственное допустимое значение; unknown отклоняется
+  при load) и методами `CompiledSchema::pipeline()/validate_document`,
+  `PluginApi::validate_document`. Схемы без `pipeline` (`ai_summarizer`,
+  `jira_connector`, mapper-тесты) работают по-прежнему; pipeline-схема
+  `knowledge_extractor/schemas/extraction.yaml` валидирует документ
+  `{facts, relations}` до записи и маршрутизирует запись через
+  `core/src/knowledge.rs`/`ai_queue::Tx::apply_knowledge_document` (каждая
+  строка — через обычный `insert_mapped_in_tx` по схемам facts/domains/
+  fact_domains/relations). Подробности — [knowledge-extractor.md](
+  knowledge-extractor.md).
 - Реестр/исполнение declarative plugin MCP-tools реализован задачей 16 в
   отдельном модуле `core/src/plugin_tools.rs` поверх этого движка (свой SQL-
   синтаксис не вводился): формат `mcp/<tool>.yaml`, валидация на load,

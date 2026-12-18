@@ -1,0 +1,8 @@
+# Bind the extract preprocessor to post-commit message.created events.
+# Condition uses the queue's safe expression evaluator: only messages linked
+# to a project and with enough text are enqueued; batch windows are per chat.
+handlers:
+  - preprocessor: extract
+    schema: schemas/extraction.yaml
+    condition: "len(project_ids) > 0 and len(text_body) >= min_text_length"
+    mode: batch

@@ -103,3 +103,16 @@ tracing macro expansions, хотя проверка лога подтвержд�
 smoke в `core/tests/hooks.rs` — это известный пробел, CI-проверка этих ветвей
 не выполняется. Дополнительно не покрыты отдельными тестами: timeout→rollback,
 `plugin=` для `continue` и payload `approval.required`.
+
+## Knowledge extractor hook (задача 27)
+
+- `plugins/knowledge_extractor/manifest.yaml` подписан на `message.created`
+  (post_commit, `on_error: continue`, declarative preprocessor binding →
+  `preprocessors/hook/message.created.yaml`); `serve`/`load_enabled` передаёт
+  binding в `register_declarative_hooks`, который регистрирует
+  `DeclarativeHookHandler` в `HookEngine`; disable/uninstall снимает
+  подписку (`unregister_plugin`). Condition очереди
+  `len(project_ids) > 0 and len(text_body) >= min_text_length`; `project_ids`
+  гидрируется из `project_chats` существующим post-commit механизмом
+  `hydrate_project_ids`. Подробности — [knowledge-extractor.md](
+  knowledge-extractor.md).

@@ -1,0 +1,39 @@
+# Plugin-local configuration (spec §10.5). Values are merged in this order:
+# defaults -> sources.<source_id> -> sources.*.chats."*" -> chats.<chat_id>
+# -> projects.<project_id>.
+defaults:
+  enabled: true
+  model: null
+  json_mode: null
+  mode: batch
+  batch:
+    max_messages: 20
+    max_window_seconds: 1800
+  min_text_length: 20
+  priority: 50
+  limits:
+    max_facts_per_batch: 50
+    max_domains_per_fact: 8
+    max_domains_per_batch: 100
+    max_relations_per_batch: 100
+
+# Example per-source/per-chat overrides (adapt source/chat ids in deployment).
+sources:
+  telegram_main:
+    enabled: true
+    chats:
+      "!devchat:local":
+        enabled: true
+        mode: batch
+        batch:
+          max_messages: 10
+          max_window_seconds: 600
+        min_text_length: 5
+      "*":
+        enabled: false
+
+projects:
+  project_alpha:
+    enabled: true
+    priority: 10
+    min_text_length: 5

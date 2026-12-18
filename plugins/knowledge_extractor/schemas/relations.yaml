@@ -1,0 +1,22 @@
+# Polymorphic graph edge row. evidence_event_id is mandatory and comes from
+# the batch index -> event_id mapping in the core pipeline; endpoints are
+# trusted/deterministic ids (fact_*, dom_*, message event_id, participant id).
+table: knowledge_extractor_relations
+on_conflict: upsert
+conflict_key: [relation_id]
+validation:
+  type: object
+  additionalProperties: false
+mapping:
+  relation_id: {from: context, key: relation_id, type: text, required: true}
+  project_id: {from: context, key: project_id, type: text, required: true}
+  source_type: {from: context, key: source_type, type: text, required: true}
+  source_id: {from: context, key: source_id, type: text, required: true}
+  target_type: {from: context, key: target_type, type: text, required: true}
+  target_id: {from: context, key: target_id, type: text, required: true}
+  relation_type: {from: context, key: relation_type, type: text, required: true}
+  weight: {from: context, key: weight, type: real}
+  evidence_event_id: {from: context, key: evidence_event_id, type: text, required: true}
+  metadata: {from: context, key: metadata, type: json}
+  created_at: {from: system, key: now_iso, type: text}
+  updated_at: {from: system, key: now_iso, type: text}

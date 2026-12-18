@@ -349,6 +349,11 @@ struct RawSchema {
     conflict_key: Vec<String>,
     validation: serde_yaml::Value,
     mapping: BTreeMap<String, RawMapping>,
+    /// Optional core result pipeline handling a multi-table document instead
+    /// of a single row insert (task 27: `knowledge_graph`). Ordinary schemas
+    /// leave this unset and keep the single-row mapper behavior.
+    #[serde(default)]
+    pipeline: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -386,6 +391,7 @@ pub struct CompiledSchema {
     conflict_key: Vec<String>,
     validator: jsonschema::Validator,
     mapping: BTreeMap<String, ColumnMapping>,
+    pipeline: Option<String>,
 }
 
 impl fmt::Debug for CompiledSchema {
@@ -419,6 +425,22 @@ impl CompiledSchema {
 
     pub fn columns(&self) -> Vec<&str> {
         self.mapping.keys().map(String::as_str).collect()
+    }
+
+    /// Optional declarative document pipeline name (task 27).
+    pub fn pipeline(&self) -> Option<&str> {
+        self.pipeline.as_deref()
+    }
+
+    /// Validate a model JSON document against this schema's JSON Schema and
+    /// return the parsed value (string fence stripping included). Used by the
+    /// core knowledge pipeline before any mapper writes.
+    pub fn validate_document(&self, input: &Value) -> Result<Value, ApiError> {
+        let parsed = parse_model_json(input)?;
+        self.validator
+            .validate(&parsed)
+            .map_err(|error| ApiError::SchemaValidation(error.to_string()))?;
+        Ok(parsed)
     }
 }
 
@@ -572,6 +594,13 @@ fn compile_schema(
             "on_conflict: upsert requires a non-empty conflict_key".into(),
         ));
     }
+    if let Some(pipeline) = raw.pipeline.as_deref()
+        && pipeline != "knowledge_graph"
+    {
+        return Err(invalid(format!(
+            "unknown schema pipeline '{pipeline}' (expected knowledge_graph)"
+        )));
+    }
     Ok(CompiledSchema {
         name: name.to_string(),
         table: raw.table,
@@ -579,6 +608,7 @@ fn compile_schema(
         conflict_key: raw.conflict_key,
         validator,
         mapping,
+        pipeline: raw.pipeline,
     })
 }
 
@@ -2290,6 +2320,16 @@ impl PluginApi {
 
     pub fn schema(&self, name: &str) -> Option<&CompiledSchema> {
         self.schemas.get(name)
+    }
+
+    /// Validate a model document against a named plugin schema (task 27
+    /// pipeline entry point) without writing anything.
+    pub fn validate_document(&self, schema: &str, value: &Value) -> Result<Value, ApiError> {
+        let compiled = self
+            .schemas
+            .get(schema)
+            .ok_or_else(|| ApiError::UnknownSchema(schema.to_string()))?;
+        compiled.validate_document(value)
     }
 
     /// Mapped write in its own transaction (or nested inside the caller's

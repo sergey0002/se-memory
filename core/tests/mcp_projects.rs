@@ -842,6 +842,11 @@ async fn project_stats_match_manual_sql_with_chars_deleted_and_date_filters() {
     assert_eq!(participants[0]["chars"], 13);
     assert_eq!(participants[0]["first_ts"], 1000);
     assert_eq!(participants[0]["last_ts"], 3500);
+    // Additive knowledge_extractor contribution fields are present and zero
+    // without the plugin/tables (task 27).
+    assert_eq!(participants[0]["facts"], 0);
+    assert_eq!(participants[0]["decisions"], 0);
+    assert_eq!(participants[0]["tasks"], 0);
     assert_eq!(participants[1]["id"], BOB);
     assert_eq!(participants[1]["messages"], 1);
     assert_eq!(participants[1]["chars"], 3);

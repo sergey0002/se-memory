@@ -1,0 +1,81 @@
+# Read-only compact fact listing: bounded by mandatory limit, optionally
+# filtered by project and domain. Text is truncated to keep responses compact.
+name: get_facts
+description: List extracted project facts (optionally filtered by domain) with compact domain/evidence/author metadata; limit is mandatory and bounded.
+sql: |
+  SELECT
+    f.fact_id,
+    f.project_id,
+    f.chat_id,
+    f.event_id,
+    f.kind,
+    SUBSTR(f.fact_text, 1, 500) AS fact_text,
+    f.summary,
+    f.confidence,
+    f.author_id,
+    f.source_indices,
+    f.model,
+    f.created_at,
+    d.domain_id,
+    d.name AS domain_name,
+    d.parent_id AS domain_parent_id
+  FROM knowledge_extractor_facts f
+  LEFT JOIN knowledge_extractor_fact_domains fd
+    ON fd.fact_id = f.fact_id
+  LEFT JOIN knowledge_extractor_domains d
+    ON d.domain_id = fd.domain_id
+  WHERE f.project_id = :project_id
+    AND (:domain_id IS NULL OR fd.domain_id = :domain_id)
+  ORDER BY f.created_at DESC, f.fact_id ASC, d.domain_id ASC
+  LIMIT :limit
+params:
+  project_id:
+    type: string
+    required: true
+    description: Project id to list facts for.
+  domain_id:
+    type: string
+    required: false
+    description: Optional domain id filter.
+  limit:
+    type: integer
+    required: true
+    max: 100
+    description: Required maximum number of rows to return (1..100; values above max are clamped).
+response:
+  type: array
+  items:
+    type: object
+    required:
+      - fact_id
+      - project_id
+      - chat_id
+      - event_id
+      - kind
+      - fact_text
+      - summary
+      - confidence
+      - author_id
+      - source_indices
+      - model
+      - created_at
+      - domain_id
+      - domain_name
+      - domain_parent_id
+    properties:
+      fact_id: {type: string}
+      project_id: {type: string}
+      chat_id: {type: [string, "null"]}
+      event_id: {type: string}
+      kind: {type: string}
+      fact_text: {type: string}
+      summary: {type: [string, "null"]}
+      confidence: {type: ["number", "null"]}
+      author_id: {type: [string, "null"]}
+      source_indices: {type: [string, "null"]}
+      model: {type: [string, "null"]}
+      created_at: {type: string}
+      domain_id: {type: [string, "null"]}
+      domain_name: {type: [string, "null"]}
+      domain_parent_id: {type: [string, "null"]}
+    additionalProperties: false

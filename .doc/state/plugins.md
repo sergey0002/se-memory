@@ -253,6 +253,36 @@ resolver features); схема должна описывать и структу
 - В `core/src/plugins.rs` loader не менялся: `kind: declarative` с
   schemas + MCP tool уже поддерживается задачами 09/10/16.
 
+## Declarative AI-плагин knowledge_extractor (задача 27, M7)
+
+- Каталог `plugins/knowledge_extractor/` (negation в `.gitignore`) —
+  data-only declarative-плагин: manifest (`requires_modules: [ai]`, таблицы
+  `knowledge_extractor_facts/domains/fact_domains/relations`, hook
+  `message.created` post_commit/continue → `preprocessors/hook/message.created.yaml`,
+  `mcp_tools: get_facts/graph_neighbors`, `config_schema`), `config.yaml` +
+  `config.schema.json` с per-source/chat/project overrides и лимитами
+  (`limits.max_*`), prompt `preprocessors/extract/prompt.md` (строгий JSON,
+  `source_indices`/`evidence_indices` — индексы батча, не event_id), строгие
+  mapper-схемы `schemas/{extraction,facts,domains,fact_domains,relations}.yaml`
+  (`extraction.yaml` помечен `pipeline: knowledge_graph`), портативные
+  миграции только своих 4 таблиц (self-FK/иерархия доменов, уникальность
+  `(project_id, domain_key)`, polymorphic relations с обязательным
+  `evidence_event_id`, индексы с префиксом `knowledge_extractor_`), README.
+- Ядро (`core/src/knowledge.rs` + правки `plugin_api.rs`/`ai_queue.rs`)
+  валидирует документ по `extraction.yaml` до записей, мапит индексы
+  батча на реальные `event_id`/sender/timestamp из payload задачи (аудит C5),
+  нормализует имена доменов (`trim/lowercase/ё→е/collapse spaces`) с
+  детерминированными id/upsert и безопасным разрывом циклов/глубины >8,
+  пишет каждую строку через `insert_mapped_in_tx` в TX задачи; при
+  `cfg(feature="graph")` и включённом `modules.graph`/`graph.enabled`
+  дублирует рёбра в core `relations` через `GraphStore::upsert_edge`
+  best-effort после коммита (SQL plugin relations — источник истины).
+- Подробности, таблицы, тесты и ограничения —
+  [knowledge-extractor.md](knowledge-extractor.md). `ai_queue` при
+  `task.result_schema` с `pipeline: knowledge_graph` вызывает core pipeline
+  вместо одиночного `insert_mapped`; `ai_summarizer` (схема без pipeline)
+  работает как раньше.
+
 ## Проверки и не входит
 
 `core/tests/plugins_lifecycle.rs` проверяет на SQLite manifest/name/unknown
@@ -281,6 +311,7 @@ Plugin API/mapper реализован задачей 10 (`PluginLoader::plugin_
 [plugin-api.md](plugin-api.md)); declarative plugin MCP-tools и registry
 реализованы задачей 16 (`core/src/plugin_tools.rs`, см. [mcp.md](mcp.md)).
 Демо-плагин `demo_echo` реализован задачей 11 (выше) и получил tool
-`demo_echo_get_seen` в задаче 16. Declarative AI-плагин `ai_summarizer`
-реализован задачей 14 (выше). `matrix_connectors/` остаётся отдельной
-системой процессов.
+`demo_echo_get_seen` в задаче 16. Declarative AI-плагины `ai_summarizer`
+(задача 14) и `knowledge_extractor` (задача 27, [knowledge-extractor.md](
+knowledge-extractor.md)) реализованы выше. `matrix_connectors/` остаётся
+отдельной системой процессов.

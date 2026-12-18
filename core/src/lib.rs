@@ -26,6 +26,7 @@ pub mod importers;
 pub mod ingest;
 #[cfg(feature = "jira")]
 pub mod jira;
+pub mod knowledge;
 #[cfg(feature = "kv")]
 pub mod kv;
 pub mod logging;

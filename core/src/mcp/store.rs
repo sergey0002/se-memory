@@ -152,6 +152,11 @@ pub struct ProjectParticipantStats {
     pub chars: i64,
     pub first_ts: i64,
     pub last_ts: i64,
+    /// Additive contribution from the optional knowledge_extractor plugin
+    /// (authored facts of any kind); zero when the plugin is absent/disabled.
+    pub facts: i64,
+    pub decisions: i64,
+    pub tasks: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -726,10 +731,54 @@ pub async fn get_project_stats(
         ProjectParticipantRow,
         [project_id, from_ts, from_ts, to_ts, to_ts]
     );
+    // Additive knowledge-plugin contribution per participant. The base §13.2
+    // SQL above is untouched; when the plugin is not installed/enabled (or
+    // tables are absent) every participant gets zero counts.
+    let mut knowledge_counts: std::collections::HashMap<String, (i64, i64, i64)> =
+        std::collections::HashMap::new();
+    if crate::knowledge::knowledge_plugin_active(pool).await {
+        let sql = format!(
+            "SELECT r.source_id, f.kind, COUNT(DISTINCT f.fact_id) \
+             FROM knowledge_extractor_relations r \
+             JOIN knowledge_extractor_facts f \
+               ON f.fact_id = r.target_id AND f.project_id = r.project_id \
+             WHERE r.project_id = {} \
+               AND r.source_type = 'participant' \
+               AND r.target_type = 'fact' \
+               AND r.relation_type = 'authored' \
+               AND ({} IS NULL OR (f.event_ts IS NOT NULL AND f.event_ts >= {})) \
+               AND ({} IS NULL OR (f.event_ts IS NOT NULL AND f.event_ts <= {})) \
+             GROUP BY r.source_id, f.kind",
+            p(d, 1),
+            p(d, 2),
+            p(d, 3),
+            p(d, 4),
+            p(d, 5)
+        );
+        let rows: Vec<(String, String, i64)> = fetch_all_rows!(
+            pool,
+            &sql,
+            (String, String, i64),
+            [project_id, from_ts, from_ts, to_ts, to_ts]
+        );
+        for (participant_id, kind, count) in rows {
+            let entry = knowledge_counts.entry(participant_id).or_insert((0, 0, 0));
+            entry.0 += count;
+            match kind.as_str() {
+                "decision" => entry.1 += count,
+                "task" => entry.2 += count,
+                _ => {}
+            }
+        }
+    }
     let participants = participant_rows
         .into_iter()
         .map(
             |(participant_id, display_name, username, messages, chars, first_ts, last_ts)| {
+                let (facts, decisions, tasks) = knowledge_counts
+                    .get(&participant_id)
+                    .copied()
+                    .unwrap_or((0, 0, 0));
                 ProjectParticipantStats {
                     participant_id,
                     display_name,
@@ -738,6 +787,9 @@ pub async fn get_project_stats(
                     chars,
                     first_ts,
                     last_ts,
+                    facts,
+                    decisions,
+                    tasks,
                 }
             },
         )

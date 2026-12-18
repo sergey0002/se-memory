@@ -28,6 +28,7 @@ use crate::config::{AiBatchConfig, AiConfig, AiQueueConfig, AppConfig};
 use crate::db::{DbPool, Dialect};
 use crate::hooks::{HookEngine, HookEvent, HookPhase};
 use crate::ingest::HookError;
+use crate::knowledge::{GraphEdgeSpec, KnowledgeLimits, KnowledgeMeta, normalize_document};
 use crate::plugin_api::{ApiError, EnqueueOpts, PluginApi, TaskContext, TaskId};
 use crate::plugins::{self, PluginDescriptor, load_manifest};
 
@@ -117,6 +118,8 @@ pub struct AiQueue {
     hook_cache: RwLock<HashMap<(String, String), RawHookFile>>,
     limiter: Arc<TokenBucket>,
     notify: Arc<Notify>,
+    #[cfg(feature = "graph")]
+    graph_store: Option<Arc<dyn crate::graph::GraphStore>>,
 }
 
 impl AiQueue {
@@ -129,6 +132,26 @@ impl AiQueue {
         client: Option<AiClient>,
         hooks: Option<HookEngine>,
     ) -> Self {
+        #[cfg(feature = "graph")]
+        let graph_store: Option<Arc<dyn crate::graph::GraphStore>> = if config
+            .graph
+            .is_enabled(&config.modules)
+        {
+            match crate::graph::SqlGraphStore::from_config(pool.clone(), config) {
+                Ok(store) => Some(Arc::new(store)),
+                Err(error) => {
+                    tracing::warn!(
+                        plugin = "core",
+                        module = "graph",
+                        error = %error,
+                        "graph module configured but unavailable; knowledge relations stay SQL-only"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Self {
             pool,
             ai_config: config.ai.clone(),
@@ -141,6 +164,8 @@ impl AiQueue {
             hook_cache: RwLock::new(HashMap::new()),
             limiter: Arc::new(TokenBucket::new(config.ai.queue.rate_limit_rpm)),
             notify: Arc::new(Notify::new()),
+            #[cfg(feature = "graph")]
+            graph_store,
         }
     }
 
@@ -1103,21 +1128,28 @@ impl AiQueue {
             commit_tx(tx).await?;
             task_id
         };
-        self.apply_mapped_result(
-            &plugin_api,
-            plugin,
-            preprocessor,
-            schema,
-            &cached.response,
-            chat_id,
-            project_id,
-            &cached.model,
-            Utc::now().timestamp(),
-            hook,
-            &returned_id,
-            &request.payload,
-        )
-        .await?;
+        let knowledge_edges = self
+            .apply_mapped_result(
+                descriptor,
+                &plugin_api,
+                plugin,
+                preprocessor,
+                schema,
+                &cached.response,
+                chat_id,
+                project_id,
+                &cached.model,
+                Utc::now().timestamp(),
+                hook,
+                &returned_id,
+                prompt_hash,
+                &request.payload,
+            )
+            .await?;
+        if !knowledge_edges.is_empty() {
+            self.project_knowledge_edges(descriptor, &knowledge_edges)
+                .await;
+        }
         let payload = result_event_payload(
             &returned_id,
             plugin,
@@ -1146,6 +1178,7 @@ impl AiQueue {
     #[allow(clippy::too_many_arguments)]
     async fn apply_mapped_result(
         &self,
+        descriptor: &PluginDescriptor,
         plugin_api: &PluginApi,
         plugin: &str,
         preprocessor: &str,
@@ -1157,10 +1190,11 @@ impl AiQueue {
         window_start: i64,
         hook: Option<&str>,
         task_id: &str,
+        prompt_hash: &str,
         payload: &Value,
-    ) -> Result<(), AiQueueError> {
+    ) -> Result<Vec<GraphEdgeSpec>, AiQueueError> {
         let Some((schema_name, table)) = resolve_mapper_target(plugin_api, schema)? else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         let context = mapper_context(
             chat_id,
@@ -1171,11 +1205,87 @@ impl AiQueue {
             plugin,
             preprocessor,
             hook,
+            prompt_hash,
             payload,
         );
         let api = plugin_api.with_context(context);
+        if api
+            .schema(&schema_name)
+            .and_then(|compiled| compiled.pipeline())
+            == Some("knowledge_graph")
+        {
+            let mut tx = begin_tx(&self.pool).await?;
+            let result = tx
+                .apply_knowledge_document(
+                    &api,
+                    descriptor,
+                    &schema_name,
+                    response,
+                    payload,
+                    chat_id,
+                    project_id,
+                    model,
+                    prompt_hash,
+                )
+                .await;
+            return match result {
+                Ok(edges) => {
+                    commit_tx(tx).await?;
+                    Ok(edges)
+                }
+                Err(error) => {
+                    rollback_tx(tx).await;
+                    Err(AiQueueError::Api(error))
+                }
+            };
+        }
         api.insert_mapped(&schema_name, &table, response).await?;
-        Ok(())
+        Ok(Vec::new())
+    }
+
+    /// Project plugin relations into the core SQL graph table when the graph
+    /// module is compiled and enabled. Best effort: SQL plugin relations are
+    /// the source of truth, so a projection error is logged and the task
+    /// still completes.
+    async fn project_knowledge_edges(
+        &self,
+        descriptor: &PluginDescriptor,
+        edges: &[GraphEdgeSpec],
+    ) {
+        #[cfg(feature = "graph")]
+        {
+            let Some(store) = &self.graph_store else {
+                return;
+            };
+            for spec in edges {
+                let mut edge = crate::graph::Edge::new(
+                    &spec.project_id,
+                    &spec.source_type,
+                    &spec.source_id,
+                    &spec.target_type,
+                    &spec.target_id,
+                    &spec.relation_type,
+                )
+                .with_evidence_event_id(spec.evidence_event_id.clone())
+                .with_metadata(spec.metadata.clone());
+                if let Some(weight) = spec.weight {
+                    edge = edge.with_weight(weight);
+                }
+                if let Err(error) = store.upsert_edge(edge).await {
+                    tracing::warn!(
+                        plugin = %descriptor.manifest.name,
+                        module = "graph",
+                        relation_type = %spec.relation_type,
+                        error = %error,
+                        "knowledge relation graph projection failed; SQL plugin relation remains authoritative"
+                    );
+                }
+            }
+        }
+        #[cfg(not(feature = "graph"))]
+        {
+            let _ = (descriptor, edges);
+        }
     }
 
     async fn emit_plugin_result(&self, plugin_api: &PluginApi, payload: Value) {
@@ -1653,6 +1763,7 @@ impl AiQueue {
             &task.plugin,
             &task.preprocessor,
             task.hook.as_deref(),
+            &task.prompt_hash,
             payload,
         );
         let api = plugin_api.with_context(context);
@@ -1662,6 +1773,7 @@ impl AiQueue {
         let mut tx = begin_tx(&self.pool)
             .await
             .map_err(|error| QueueTaskError::Queue(error.into()))?;
+        let mut knowledge_edges: Vec<GraphEdgeSpec> = Vec::new();
         let result: Result<(), QueueTaskError> = async {
             // Lock/verify the claim BEFORE any mapper write; mapper write,
             // done transition, dedup cleanup and cache update share one TX.
@@ -1682,9 +1794,30 @@ impl AiQueue {
                     .map_err(|error| QueueTaskError::Queue(AiQueueError::Db(error)))?;
             }
             if let Some((schema_name, table)) = &mapper_target {
-                tx.insert_mapped_in_tx(&api, schema_name, table, &response.json)
-                    .await
-                    .map_err(|error| QueueTaskError::Queue(AiQueueError::Api(error)))?;
+                if api
+                    .schema(schema_name)
+                    .and_then(|compiled| compiled.pipeline())
+                    == Some("knowledge_graph")
+                {
+                    knowledge_edges = tx
+                        .apply_knowledge_document(
+                            &api,
+                            descriptor,
+                            schema_name,
+                            &response.json,
+                            payload,
+                            task.chat_id.as_deref(),
+                            task.project_id.as_deref(),
+                            &response.model,
+                            &task.prompt_hash,
+                        )
+                        .await
+                        .map_err(|error| QueueTaskError::Queue(AiQueueError::Api(error)))?;
+                } else {
+                    tx.insert_mapped_in_tx(&api, schema_name, table, &response.json)
+                        .await
+                        .map_err(|error| QueueTaskError::Queue(AiQueueError::Api(error)))?;
+                }
             }
             let affected = tx
                 .execute(
@@ -1737,6 +1870,10 @@ impl AiQueue {
                 commit_tx(tx)
                     .await
                     .map_err(|error| QueueTaskError::Queue(error.into()))?;
+                if !knowledge_edges.is_empty() {
+                    self.project_knowledge_edges(descriptor, &knowledge_edges)
+                        .await;
+                }
                 Ok(())
             }
             Err(error) => {
@@ -2820,6 +2957,7 @@ fn mapper_context(
     plugin: &str,
     preprocessor: &str,
     hook: Option<&str>,
+    prompt_hash: &str,
     payload: &Value,
 ) -> TaskContext {
     let mut context = TaskContext::new();
@@ -2844,7 +2982,8 @@ fn mapper_context(
         .insert("model", model.to_string())
         .insert("window_start", window_start)
         .insert("plugin", plugin.to_string())
-        .insert("preprocessor", preprocessor.to_string());
+        .insert("preprocessor", preprocessor.to_string())
+        .insert("prompt_hash", prompt_hash.to_string());
     if let Some(task_id) = task_id {
         context = context.insert("task_id", task_id.to_string());
     }
@@ -3383,6 +3522,136 @@ impl Tx {
         )
         .await?;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_knowledge_document(
+        &mut self,
+        api: &PluginApi,
+        descriptor: &PluginDescriptor,
+        schema_name: &str,
+        response: &Value,
+        payload: &Value,
+        chat_id: Option<&str>,
+        project_id: Option<&str>,
+        model: &str,
+        prompt_hash: &str,
+    ) -> Result<Vec<GraphEdgeSpec>, ApiError> {
+        let document = api.validate_document(schema_name, response)?;
+        let config = plugins::config_get(
+            descriptor,
+            payload_source_id(payload).as_deref(),
+            chat_id,
+            project_id,
+        )
+        .unwrap_or_else(|_| json!({}));
+        let limits = KnowledgeLimits::from_config(&config);
+        let meta = KnowledgeMeta {
+            project_id: project_id.map(str::to_owned),
+            chat_id: chat_id.map(str::to_owned),
+            model: model.to_string(),
+            prompt_hash: prompt_hash.to_string(),
+        };
+        let plan = normalize_document(&document, payload, &meta, limits)?;
+        let table_for = |schema: &str| -> Result<String, ApiError> {
+            api.schema(schema)
+                .map(|compiled| compiled.table().to_string())
+                .ok_or_else(|| ApiError::UnknownSchema(schema.to_string()))
+        };
+        let domains_table = table_for("domains")?;
+        let facts_table = table_for("facts")?;
+        let fact_domains_table = table_for("fact_domains")?;
+        let relations_table = table_for("relations")?;
+        let base_context = api.context().clone();
+        let with_context = |context: &TaskContext, inserts: &[(&str, Value)]| -> TaskContext {
+            let mut next = context.clone();
+            for (key, value) in inserts {
+                next = next.insert(*key, value.clone());
+            }
+            next
+        };
+        let opt_string = |value: Option<&str>| match value {
+            Some(text) => Value::String(text.to_string()),
+            None => Value::Null,
+        };
+        for row in &plan.domains {
+            let context = with_context(
+                &base_context,
+                &[
+                    ("domain_id", Value::String(row.domain_id.clone())),
+                    ("domain_key", Value::String(row.domain_key.clone())),
+                ],
+            );
+            let row_api = api.with_context(context);
+            self.insert_mapped_in_tx(&row_api, "domains", &domains_table, &row.row_json())
+                .await?;
+        }
+        for row in &plan.facts {
+            let context = with_context(
+                &base_context,
+                &[
+                    ("fact_id", Value::String(row.fact_id.clone())),
+                    ("project_id", Value::String(row.project_id.clone())),
+                    ("chat_id", opt_string(row.chat_id.as_deref())),
+                    ("event_id", Value::String(row.event_id.clone())),
+                    ("author_id", opt_string(row.author_id.as_deref())),
+                    (
+                        "event_ts",
+                        match row.event_ts {
+                            Some(ts) => json!(ts),
+                            None => Value::Null,
+                        },
+                    ),
+                ],
+            );
+            let row_api = api.with_context(context);
+            self.insert_mapped_in_tx(&row_api, "facts", &facts_table, &row.row_json())
+                .await?;
+        }
+        for row in &plan.fact_domains {
+            let context = with_context(
+                &base_context,
+                &[
+                    ("fact_id", Value::String(row.fact_id.clone())),
+                    ("domain_id", Value::String(row.domain_id.clone())),
+                ],
+            );
+            let row_api = api.with_context(context);
+            self.insert_mapped_in_tx(&row_api, "fact_domains", &fact_domains_table, &json!({}))
+                .await?;
+        }
+        for row in &plan.relations {
+            let context = with_context(
+                &base_context,
+                &[
+                    ("relation_id", Value::String(row.relation_id.clone())),
+                    ("project_id", Value::String(row.project_id.clone())),
+                    ("source_type", Value::String(row.source_type.clone())),
+                    ("source_id", Value::String(row.source_id.clone())),
+                    ("target_type", Value::String(row.target_type.clone())),
+                    ("target_id", Value::String(row.target_id.clone())),
+                    ("relation_type", Value::String(row.relation_type.clone())),
+                    (
+                        "weight",
+                        match row.weight {
+                            Some(weight) => serde_json::Number::from_f64(weight)
+                                .map(Value::Number)
+                                .unwrap_or(Value::Null),
+                            None => Value::Null,
+                        },
+                    ),
+                    (
+                        "evidence_event_id",
+                        Value::String(row.evidence_event_id.clone()),
+                    ),
+                    ("metadata", row.metadata.clone()),
+                ],
+            );
+            let row_api = api.with_context(context);
+            self.insert_mapped_in_tx(&row_api, "relations", &relations_table, &json!({}))
+                .await?;
+        }
+        Ok(plan.graph_edges())
     }
 
     async fn insert_mapped_in_tx(

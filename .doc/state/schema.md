@@ -174,3 +174,15 @@ UNIQUE(source_id, external_id), без изменения DDL (см.
 - Тесты: `core/tests/mcp_projects.rs` (пересчёт single/multi/none, hook,
   фильтры, stats vs ручной SQL, бюджет). Решение §21.4 — оставляем JOIN,
   `message_projects` не материализуем (замер на синтетике — задача 28).
+
+## Плагинные таблицы knowledge_extractor (задача 27)
+
+- В core-миграции не входят: 4 таблицы создаются `install.sql` плагина
+  `knowledge_extractor` (`knowledge_extractor_domains/facts/fact_domains/
+  relations`) и удаляются только `uninstall.sql` (prefix-guard AST проверяет
+  таблицы/индексы с префиксом плагина). Поэтому счётчик core-таблиц
+  `schema.rs` (39) не меняется. Детали DDL (self-FK иерархии доменов,
+  `UNIQUE(project_id, domain_key)`, `facts.event_id/event_ts/prompt_hash`,
+  polymorphic relations с `evidence_event_id NOT NULL` и natural UNIQUE,
+  индексы с префиксом `knowledge_extractor_`) — в
+  [knowledge-extractor.md](knowledge-extractor.md).

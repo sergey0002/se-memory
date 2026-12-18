@@ -181,8 +181,9 @@ MySQL); фактически тесты и бенчи прогонялись н�
   `max_expand_snippet_chars=1200`, ответ `{scope, anchor_event_id,
   budget_tokens, used_tokens, items, truncated}`.
 
-- **Project brief** (`project_brief`): из core-данных + `summary_nodes`
-  (v1; факты плагина 27 позже): цель (description/name + status),
+- **Project brief** (`project_brief`): из core-данных + `knowledge_extractor`
+  фактов (задача 27, если плагин установлен и enabled; иначе секция из
+  `summary_nodes`/пусто) + `summary_nodes`: цель (description/name + status),
   архитектурные решения/ограничения (pinned/active notes проекта),
   активные задачи (`todo`/`open_question` notes + `session_state.current_task`
   сессий проекта), важные факты (project/session summary nodes), последние
@@ -363,3 +364,18 @@ SQLite-транзакции ingest/repo используют `BEGIN IMMEDIATE` (
 чтения), поэтому параллельная фоновая запись не приводит к
 `SQLITE_BUSY_SNAPSHOT`. Повторный `scan_once` после truncation сбрасывает
 курсор детерминированно, не полагаясь на переиспользование inode ФС.
+
+## Project brief: факты knowledge_extractor (задача 27)
+
+- Секция «Важные факты» в `project_brief` (`core/src/session_mcp.rs`) при
+  `knowledge::knowledge_plugin_active(pool)` (таблица фактов есть и плагин
+  `knowledge_extractor` enabled в `core_plugins`) дополняется до 5 фактами
+  проекта из `knowledge_extractor_facts` (`ORDER BY created_at DESC, fact_id`,
+  `summary` или `fact_text`, truncate 400) со строкой
+  `- [kind] text [fact:<fact_id>] [event:<event_id>]` и ссылками
+  `fact:<id>`/`event:<id>`; строки и references участвуют в существующем
+  бюджете/упаковке response (`used_tokens <= budget`). До установки, при
+  disabled или uninstall плагина запрос не выполняется — секция остаётся из
+  `summary_nodes`/`- (нет)` как в задаче 20, без ошибок. Тесты — в
+  `core/tests/knowledge_extractor.rs` (до/после установки, disabled,
+  uninstall, бюджет), плюс прежние 21+2 `session_mcp` зелёные.

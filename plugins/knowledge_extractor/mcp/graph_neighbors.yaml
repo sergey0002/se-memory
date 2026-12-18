@@ -1,0 +1,89 @@
+# Read-only bounded graph neighborhood over the plugin's SQL relations table
+# (source of truth even when the optional core graph module duplicates edges).
+# `entity` is a fact/domain/participant/message id; depth is validated 1..2.
+name: graph_neighbors
+description: Return compact neighboring relation edges around an entity up to depth 1..2 from the knowledge_extractor relations table; works without the graph module.
+sql: |
+  WITH RECURSIVE reach(node_id, depth) AS (
+    SELECT :entity, 0
+    UNION ALL
+    SELECT CASE WHEN r.source_id = reach.node_id THEN r.target_id ELSE r.source_id END,
+           reach.depth + 1
+    FROM knowledge_extractor_relations r
+    JOIN reach ON (r.source_id = reach.node_id OR r.target_id = reach.node_id)
+    WHERE reach.depth < :depth - 1
+      AND (:project_id IS NULL OR r.project_id = :project_id)
+  )
+  SELECT
+    r.relation_id,
+    r.project_id,
+    r.source_type,
+    r.source_id,
+    r.target_type,
+    r.target_id,
+    r.relation_type,
+    r.weight,
+    r.evidence_event_id,
+    MIN(reach.depth) + 1 AS depth
+  FROM knowledge_extractor_relations r
+  JOIN reach ON (r.source_id = reach.node_id OR r.target_id = reach.node_id)
+  WHERE (:project_id IS NULL OR r.project_id = :project_id)
+  GROUP BY
+    r.relation_id,
+    r.project_id,
+    r.source_type,
+    r.source_id,
+    r.target_type,
+    r.target_id,
+    r.relation_type,
+    r.weight,
+    r.evidence_event_id
+  ORDER BY depth ASC, r.relation_id ASC
+  LIMIT :limit
+params:
+  entity:
+    type: string
+    required: true
+    description: Start entity id (fact_id, domain_id, participant id or message event_id).
+  project_id:
+    type: string
+    required: false
+    description: Optional project id isolation filter.
+  depth:
+    type: integer
+    default: 1
+    min: 1
+    max: 2
+    description: Traversal depth 1 or 2 (values outside 1..2 are rejected).
+  limit:
+    type: integer
+    default: 20
+    max: 100
+    description: Maximum number of relation rows to return (1..100; values above max are clamped).
+response:
+  type: array
+  items:
+    type: object
+    required:
+      - relation_id
+      - project_id
+      - source_type
+      - source_id
+      - target_type
+      - target_id
+      - relation_type
+      - weight
+      - evidence_event_id
+      - depth
+    properties:
+      relation_id: {type: string}
+      project_id: {type: string}
+      source_type: {type: string}
+      source_id: {type: string}
+      target_type: {type: string}
+      target_id: {type: string}
+      relation_type: {type: string}
+      weight: {type: ["number", "null"]}
+      evidence_event_id: {type: string}
+      depth: {type: integer}
+    additionalProperties: false
