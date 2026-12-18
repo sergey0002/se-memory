@@ -999,8 +999,39 @@ pub enum RegistryError {
     Io(#[from] std::io::Error),
     #[error("invalid Matrix appservice registration in {0}")]
     InvalidRegistration(String),
+    #[error(
+        "insecure permissions on Matrix appservice registration {0}: real tokens require mode 0600 (chmod 600)"
+    )]
+    InsecurePermissions(String),
     #[error(transparent)]
     Repository(#[from] crate::repo::RepoError),
+}
+
+/// Real appservice registration files carry `as_token`/`hs_token` and must be
+/// readable only by the owner (0600, spec §19). The tracked repository stub
+/// uses `REPLACE_ME_*` placeholder tokens and is exempt so a fresh checkout
+/// with default `connectors_dir: matrix_connectors` still starts; replace
+/// tokens on the real stand and `chmod 600` the file.
+fn validate_registration_permissions(path: &Path, as_token: &str) -> Result<(), RegistryError> {
+    if as_token.contains("REPLACE_ME") {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = std::fs::metadata(path)?;
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(RegistryError::InsecurePermissions(format!(
+                "{} (mode {:04o})",
+                path.display(),
+                mode
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -1060,6 +1091,7 @@ pub async fn load_and_register(
         }
         validate_namespaces(&registration.namespaces)
             .map_err(|_| RegistryError::InvalidRegistration(path.display().to_string()))?;
+        validate_registration_permissions(path, &registration.as_token)?;
 
         let connector_dir = path
             .parent()

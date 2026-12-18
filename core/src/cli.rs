@@ -79,6 +79,24 @@ enum Command {
     },
     /// Run backfill orchestration (not implemented yet, task 21)
     Backfill,
+    /// Back up SQLite database + CAS files into an output directory
+    Backup {
+        /// Path to the YAML config file
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+        /// Output directory for db.sqlite, files/ and manifest.json
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Restore SQLite database + CAS files from a backup directory into a clean location
+    Restore {
+        /// Path to the YAML config file (target database/files_dir must not exist yet)
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+        /// Backup directory produced by `backup`
+        #[arg(long)]
+        from: PathBuf,
+    },
     /// Import a local export into the store (telegram-desktop, discord-chat-exporter, claude-jsonl)
     Import {
         /// Export kind: telegram-desktop | discord-chat-exporter | claude-jsonl
@@ -185,6 +203,8 @@ pub fn run_cli(args: Vec<String>) -> i32 {
             println!("backfill: not implemented");
             2
         }
+        Command::Backup { config, out } => run_backup_command(&config, &out),
+        Command::Restore { config, from } => run_restore_command(&config, &from),
         Command::Import {
             kind,
             path,
@@ -315,6 +335,78 @@ fn run_import(
         Ok(report) => {
             println!("{}", report.summary_line());
             append_cli_import_log(&config.logging, &report);
+            0
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            1
+        }
+    }
+}
+
+fn run_backup_command(config_path: &std::path::Path, out_dir: &std::path::Path) -> i32 {
+    let config = match AppConfig::load_from_path(config_path) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return 1;
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("error: failed to start async runtime: {error}");
+            return 1;
+        }
+    };
+    match runtime.block_on(crate::backup::run_backup(&config, out_dir)) {
+        Ok(manifest) => {
+            println!(
+                "backup complete: db={} cas_files={} cas_bytes={} out={}",
+                manifest.database_file,
+                manifest.cas_files,
+                manifest.cas_bytes,
+                out_dir.display()
+            );
+            0
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            1
+        }
+    }
+}
+
+fn run_restore_command(config_path: &std::path::Path, from_dir: &std::path::Path) -> i32 {
+    let config = match AppConfig::load_from_path(config_path) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return 1;
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("error: failed to start async runtime: {error}");
+            return 1;
+        }
+    };
+    match runtime.block_on(crate::backup::run_restore(&config, from_dir)) {
+        Ok(manifest) => {
+            println!(
+                "restore complete: db={} cas_files={} cas_bytes={} from={}",
+                manifest.database_file,
+                manifest.cas_files,
+                manifest.cas_bytes,
+                from_dir.display()
+            );
             0
         }
         Err(error) => {
@@ -545,6 +637,13 @@ fn serve(config_path: &std::path::Path) -> i32 {
     if let Err(err) = logging::init_logging(&config.logging) {
         eprintln!("error: {err}");
         return 1;
+    }
+    if !info.bind.is_loopback() {
+        tracing::warn!(
+            plugin = "core",
+            bind = %info.bind,
+            "server.bind is not a loopback address; HTTP API/MCP require a bearer token and the sink requires appservice as_token — expose only deliberately behind a firewall"
+        );
     }
 
     // Task 12: resolve the AI key from env at startup. A missing key disables
@@ -1103,6 +1202,8 @@ mod tests {
             "uninstall-plugin",
             "backfill",
             "import",
+            "backup",
+            "restore",
         ] {
             assert_eq!(run_cli(args(&[sub, "--help"])), 0, "{sub} --help");
             assert_eq!(run_cli(args(&["help", sub])), 0, "help {sub}");

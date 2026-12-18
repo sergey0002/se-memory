@@ -1,6 +1,6 @@
 # Foundation: workspace, конфиг, лог, CLI, bootstrap (задача 01, M0)
 
-**Обновлено:** 2026-12-19, ветка `feat/27-knowledge`: задача 01 (M0, скелет репозитория); сведения о SQL-слое актуализированы после задачи 02, см. [storage.md](storage.md); задачи 09–11, 13–16 (плагины, AI-очередь/ai_summarizer, MCP core/plugin tools), 18 (сессионный слой/bindings), 19 (JSONL-tailer/протокол сжатия), 21, 23 (модули kv/vectorizer), 24 (semantic/graph + SQL relations, спайк Ladybug), 26 (Jira-плагин + polling driver) и 27 (knowledge_extractor pipeline/tools/stats/brief, mapper preserve/coalesce, cache-hit TX) отражены ниже.
+**Обновлено:** 2026-12-18, ветка `feat/28-hardening`: задача 01 (M0, скелет репозитория); сведения о SQL-слое актуализированы после задачи 02, см. [storage.md](storage.md); задачи 09–11, 13–16 (плагины, AI-очередь/ai_summarizer, MCP core/plugin tools), 18 (сессионный слой/bindings), 19 (JSONL-tailer/протокол сжатия), 21, 23 (модули kv/vectorizer), 24 (semantic/graph + SQL relations, спайк Ladybug), 26 (Jira-плагин + polling driver), 27 (knowledge_extractor pipeline/tools/stats/brief, mapper preserve/coalesce, cache-hit TX) и 28 (релизный харденинг, чек-лист M1–M7) отражены ниже; подробности 28 — [release-hardening.md](release-hardening.md), [release-checklist.md](release-checklist.md).
 Фактическое состояние кода; планы — в `.doc/plan/`, здесь только реализованное
 и явно помеченное нереализованное.
 
@@ -267,24 +267,27 @@ api_port=8085 mcp_port=8090`), SIGINT → строка shutdown, код 0.
 
 ## Тесты
 
-Всего **433** при дефолтных фичах (`ai`+`mcp`+`jira`) на ветке задачи 24:
-183 unit в `core` (включая 2 новые `semantic::tests`, которые компилируются
-всегда; `graph::tests` — только при `--features graph`, 2 unit) + 12 `tests/cli.rs`
-+ 238 интеграционных в `core/tests` (15 `importers`, 15 `ai_client`,
-28 `ai_queue`, 5 `ai_summarizer`, 16 `backfill_jobs`, 8 `cs_ingest`,
-2 env-gated DB smoke, 6 `demo_plugin`, 17 `hooks`, 4 `hs_shim`, 4 `ingest`,
-15 `jira_connector`, 10 `jsonl_tailer`, 1 `logging_init`, 7 `mcp_core`,
-7 `mcp_plugin_tools`, 6 `mcp_projects`, 15 `plugin_mapper`, 24 `plugins_lifecycle`,
-3 `schema`, 9 `sessions_registry`, 21 `session_mcp` (+2 ignored бенча);
-`modules_kv_vector` — 0 без фич kv/vectorizer; `modules_semantic` — 0 без
-фич semantic/graph/mcp, **9** при `--features semantic,graph,mcp`). Doc-тестов нет.
-`cargo test --features media` — **453** (192 unit + 12 root CLI + 249
-интеграционных в `core`, включая 11 `media_module`). `--no-default-features`
-отключает `mcp`-unit/`mcp_core`/`mcp_*`, CLI-тест stdio и cfg-тесты `ai`/`mcp`;
-`--all-features` проверяется CI. cfg-тесты `compiled_modules` проверяют
-включённые и выключенные `ai`/`mcp`/`kv`/`vectorizer`. Подробности по доменам — в
-[ai.md](ai.md), [mcp.md](mcp.md), [plugins.md](plugins.md),
-[media.md](media.md), [backfill.md](backfill.md).
+Актуальный полный прогон после задачи 28 (2026-12-18, ветка `feat/28-hardening`,
+`--offline --locked`, CARGO_TARGET_DIR=`tmp/shared-target`):
+
+- `cargo test --offline --locked --quiet` (default `ai+mcp+jira`) — **463 passed, 5 ignored,
+  0 failed**; `cargo test --offline --locked --quiet --features media` — **483 passed,
+  5 ignored, 0 failed**; `cargo test --offline --locked --release --quiet` — **463 passed,
+  5 ignored, 0 failed**.
+- Учтены новые тесты задачи 28: `core/tests/release_hardening.rs` — 11 passed + 3 ignored
+  perf-бенча (loopback bind/non-loopback bearer, URL secrets, 0600 registration, DDL-guard
+  регрессии, backup/restore SQLite+CAS, tailer/importers/AI/Jira secret redaction, shipped
+  config/driver validation); +2 unit `importers::common::tests` (sanitize); +1 CLI
+  `backup_and_restore_cli_roundtrip_sqlite_and_cas`; +11 media-тестов/юнитов при `--features media`.
+  Ignored: 3 бенча `release_hardening` (synthetic batch ingest, SQLite scale 10k/100k,
+  multi-project JOIN vs materialized) + 2 bench-теста `session_mcp`.
+- `cargo fmt --all -- --check` и `cargo clippy --offline --locked --all-targets -- -D warnings`
+  зелёные; `cargo check --offline --locked --no-default-features` зелёный. Полные
+  PG/MySQL/Qdrant/Jira/LLM живые стенды не запускались (env-gated/mock), живой mautrix/TG —
+  Known issue задачи 07.
+- Исторические счётчики до задачи 28 (для контекста): после задачи 22 — 409 default / 429 media;
+  после задачи 24 — 433 default / 453 media; после задачи 27 по контракту — 448 default /
+  468 media (до + новых тестов 28).
 
 ## Покрытие тестами
 
@@ -337,6 +340,32 @@ FTS/fallback покрыты `core/tests/schema.rs`.
 Ctrl-C/shutdown) покрыты интеграционным smoke с реальным SIGINT; `process::exit`
 в `main` — единственный непокрытый вызов внутри glue-обёртки, но строка
 `main` покрыта (вызов исполняется в каждом запуске бинаря).
+
+## Задача 28: релизный харденинг v1
+
+Подробности, цифры и команды — [release-hardening.md](release-hardening.md), полный чек-лист
+ТЗ §20 — [release-checklist.md](release-checklist.md). Кратко: loopback bind по умолчанию для
+sink/API/MCP и валидация non-loopback (требуется `mcp_bearer_env`, warn в лог); секреты только
+`*_env`, редактирование в Debug/ошибках/URL/логах (AI/Jira/vectorizer/backfill/MCP/importers/
+tailer), config URL отклоняет userinfo/query/fragment без эха значения; registration.yaml
+реальных коннекторов требует 0600 (`RegistryError::InsecurePermissions`, заглушка `REPLACE_ME_*`
+освобождена); DDL-guard регрессии (чужой префикс/DROP/multi-statement/инъекции); SQL-аудит
+исправил интерполяцию имени плагина (`knowledge.rs`) и LIMIT/OFFSET (`session_mcp.rs`), остальное
+— bound-параметры/валидированные идентификаторы; release-замеры: idle RSS **17.61 МБ** (median
+25 × ps, warm-up 2 с), пик на батче 2000 CS **23.31 МБ** (`VmHWM`/`ru_maxrss`, `/usr/bin/time`
+нет), synthetic batch ingest 10k 7.9 с ≈1266 msg/s, scale 10k/100k ≈1.16k/1.05k msg/s, 100k БД
+≈104 МБ; §21.4 JOIN vs materialized: страница 17.7 vs 18.9 мс (JOIN), COUNT 85.6 vs 15.7 мс,
+материализация 135 мс → **оставляем JOIN**; §21.5 партиционирование PG **для v1 не требуется**
+(решение отложено до live PG 10M+); бэкап/восстановление: CLI `backup`/`restore` SQLite
+`VACUUM INTO` + integrity_check + sha256 manifest + CAS (`files_dir`, логи не входят), скрипты
+`scripts/backup.sh`/`restore.sh`, PG/MySQL команды документированы; восстановление проверено на
+чистом каталоге (библиотечный и CLI-тесты + ручной `serve`/MCP stdio smoke); `LICENSE`
+Apache-2.0 и `THIRD-PARTY-LICENSES.md` (393 пакета, GPL/AGPL-only нет, mautrix AGPL — отдельные
+процессы); README переписан (быстрый старт SQLite, конфиг/env, плагины, импорт, Telegram
+ограничения, бэкап, ограничения v1), `matrix_connectors/telegram/driver.yaml` актуализирован
+(честно `not pinned`, `mode: config_only`). Known issues: живой 07, живые PG/MySQL/Qdrant/Jira/
+LLM, multi-project knowledge только первый проект, leases P2/cross-encoder/внешний граф/media
+video/UI/federation/E2EE, реальные экспорты; детали — в чек-листе.
 
 ## Известные ограничения M0
 

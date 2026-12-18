@@ -319,3 +319,12 @@ Plugin API/mapper реализован задачей 10 (`PluginLoader::plugin_
 (задача 14) и `knowledge_extractor` (задача 27, [knowledge-extractor.md](
 knowledge-extractor.md)) реализованы выше. `matrix_connectors/` остаётся
 отдельной системой процессов.
+
+## Регрессионные DDL-guard тесты (задача 28)
+
+`core/tests/release_hardening.rs::plugin_ddl_guard_rejects_foreign_prefix_drop_multistatement_and_injection`
+расширяет покрытие guard: чужой префикс/не-whitelist таблицы, `DROP TABLE core_plugins/messages`,
+`ALTER` чужих таблиц, `CREATE INDEX` на чужой таблице/с чужим именем, multi-statement-инъекции
+(`CREATE TABLE ...; DROP/INSERT ...`), `CREATE TABLE AS/LIKE/CLONE`, `VIEW`, `PRAGMA`, `INSERT`
+и битый SQL — всё отклоняется `PluginError::UnsafeMigration` до выполнения DDL. Заодно
+`load_and_register` проверяет 0600 для реальных `registration.yaml` (задача 28).

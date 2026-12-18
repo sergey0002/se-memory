@@ -59,6 +59,8 @@ fn help_lists_subcommands() {
         "uninstall-plugin",
         "backfill",
         "import",
+        "backup",
+        "restore",
     ] {
         assert!(text.contains(sub), "help must list '{sub}':\n{text}");
     }
@@ -280,6 +282,26 @@ fn serve_writes_startup_line_to_log_and_waits() {
     );
     assert!(still_running, "serve must keep running until Ctrl-C");
 
+    assert!(
+        contents.contains("bind=127.0.0.1"),
+        "default bind must be loopback:\n{contents}"
+    );
+    assert!(
+        !contents.contains("serve-test-token"),
+        "bearer token must not be logged:\n{contents}"
+    );
+
+    // Matrix CS sink (appservice_port), backfill API (api_port) and MCP HTTP
+    // (mcp_port) are all bound on server.bind (loopback by default).
+    let versions = wait_http(
+        ports[0],
+        "GET /_matrix/client/versions HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    );
+    assert!(
+        versions.starts_with("HTTP/1.1 200"),
+        "matrix sink versions must be 200: {versions}"
+    );
+
     // Backfill API router is mounted on api_port in the same serve process
     // and protected by the shared bearer token (audit B8).
     let unauth = wait_http(
@@ -298,6 +320,26 @@ fn serve_writes_startup_line_to_log_and_waits() {
         auth.starts_with("HTTP/1.1 200"),
         "api with bearer must be 200: {auth}"
     );
+
+    if cfg!(feature = "mcp") {
+        let mcp_unauth = wait_http(
+            ports[2],
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            mcp_unauth.starts_with("HTTP/1.1 401"),
+            "mcp without bearer must be 401: {mcp_unauth}"
+        );
+        let mcp_bad = wait_http(
+            ports[2],
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer wrong-token\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            mcp_bad.starts_with("HTTP/1.1 401"),
+            "mcp with wrong bearer must be 401: {mcp_bad}"
+        );
+        assert!(!mcp_unauth.contains("serve-test-token"));
+    }
 
     // Graceful SIGINT exercises the shutdown path and lets the process
     // exit 0 (also flushing coverage profiles in coverage runs).
@@ -330,6 +372,10 @@ fn serve_writes_startup_line_to_log_and_waits() {
     assert!(
         final_log.contains("shutdown requested, stopping"),
         "log must contain shutdown line:\n{final_log}"
+    );
+    assert!(
+        !final_log.contains("serve-test-token"),
+        "bearer token must never appear in logs:\n{final_log}"
     );
     cleanup(&dir);
 }
@@ -497,4 +543,185 @@ fn wait_http(port: u16, request: &str) -> String {
 
 fn cleanup(dir: &Path) {
     std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn backup_and_restore_cli_roundtrip_sqlite_and_cas() {
+    let dir = test_dir("backup-restore-cli");
+    let live = dir.join("live");
+    let live_db = live.join("db.sqlite");
+    let live_files = live.join("files");
+    let live_log = live.join("logs/app.log");
+    let config_a = dir.join("config-a.yaml");
+    std::fs::write(
+        &config_a,
+        format!(
+            "db:\n  driver: sqlite\n  sqlite:\n    path: {}\n    wal: true\n    pool: 2\nlogging:\n  file: {}\nfiles_dir: {}\nplugins_dir: {}\nconnectors_dir: {}\n",
+            live_db.display(),
+            live_log.display(),
+            live_files.display(),
+            dir.join("plugins").display(),
+            dir.join("connectors").display(),
+        ),
+    )
+    .unwrap();
+
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/tg-export");
+    let import = Command::new(binary())
+        .args([
+            "import",
+            "telegram-desktop",
+            fixture.to_str().unwrap(),
+            "--source-id",
+            "backup_cli",
+            "--config",
+            config_a.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        import.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&import.stdout),
+        String::from_utf8_lossy(&import.stderr)
+    );
+    let import_output = String::from_utf8_lossy(&import.stdout);
+    assert!(
+        import_output.contains("inserted=8"),
+        "fixture import summary: {import_output}"
+    );
+    assert!(live_log.is_file(), "import must write configured log");
+
+    let backup_dir = dir.join("backup");
+    let backup = Command::new(binary())
+        .args([
+            "backup",
+            "--config",
+            config_a.to_str().unwrap(),
+            "--out",
+            backup_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        backup.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&backup.stdout),
+        String::from_utf8_lossy(&backup.stderr)
+    );
+    assert!(backup_dir.join("db.sqlite").is_file());
+    assert!(backup_dir.join("manifest.json").is_file());
+    assert!(backup_dir.join("files").is_dir());
+    assert!(
+        !backup_dir.join("logs").exists(),
+        "logs must not be backed up"
+    );
+
+    let restored = dir.join("restored");
+    let restored_db = restored.join("db.sqlite");
+    let restored_files = restored.join("files");
+    let config_b = dir.join("config-b.yaml");
+    std::fs::write(
+        &config_b,
+        format!(
+            "db:\n  driver: sqlite\n  sqlite:\n    path: {}\n    wal: true\n    pool: 2\nlogging:\n  file: {}\nfiles_dir: {}\nplugins_dir: {}\nconnectors_dir: {}\n",
+            restored_db.display(),
+            restored.join("logs/app.log").display(),
+            restored_files.display(),
+            dir.join("plugins").display(),
+            dir.join("connectors").display(),
+        ),
+    )
+    .unwrap();
+    let restore = Command::new(binary())
+        .args([
+            "restore",
+            "--config",
+            config_b.to_str().unwrap(),
+            "--from",
+            backup_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        restore.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&restore.stdout),
+        String::from_utf8_lossy(&restore.stderr)
+    );
+    assert!(restored_db.is_file());
+    assert!(!restored.join("logs/app.log").exists());
+
+    // Re-importing the same fixture into the restored DB is a no-op (data stayed).
+    let reimport = Command::new(binary())
+        .args([
+            "import",
+            "telegram-desktop",
+            fixture.to_str().unwrap(),
+            "--source-id",
+            "backup_cli",
+            "--config",
+            config_b.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        reimport.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&reimport.stdout),
+        String::from_utf8_lossy(&reimport.stderr)
+    );
+    let reimport_output = String::from_utf8_lossy(&reimport.stdout);
+    assert!(
+        reimport_output.contains("inserted=0") && reimport_output.contains("skipped=8"),
+        "restored DB must contain all events: {reimport_output}"
+    );
+
+    // CAS files were restored byte-for-byte.
+    fn files_under(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        fn walk(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(root, &path, out);
+                } else if path.is_file() {
+                    let rel = path.strip_prefix(root).unwrap().to_path_buf();
+                    out.push((rel, std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, root, &mut out);
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+    let live_cas = files_under(&live_files);
+    let restored_cas = files_under(&restored_files);
+    assert!(!live_cas.is_empty(), "fixture should copy its photo to CAS");
+    assert_eq!(live_cas, restored_cas);
+
+    let overwrite = Command::new(binary())
+        .args([
+            "restore",
+            "--config",
+            config_b.to_str().unwrap(),
+            "--from",
+            backup_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(overwrite.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&overwrite.stderr).contains("already exists"),
+        "stderr={}",
+        String::from_utf8_lossy(&overwrite.stderr)
+    );
+    cleanup(&dir);
 }

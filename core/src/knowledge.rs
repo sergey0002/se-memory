@@ -1046,14 +1046,30 @@ pub async fn knowledge_plugin_active(pool: &DbPool) -> bool {
             return false;
         }
     }
+    let dialect = pool.dialect();
     let sql = format!(
-        "SELECT COUNT(*) FROM core_plugins WHERE name = '{}' AND enabled = TRUE",
-        PLUGIN_NAME
+        "SELECT COUNT(*) FROM core_plugins WHERE name = {} AND enabled = TRUE",
+        dialect.placeholder(1)
     );
     let result: Result<i64, sqlx::Error> = match pool {
-        DbPool::Sqlite(sqlite) => sqlx::query_scalar(&sql).fetch_one(sqlite).await,
-        DbPool::Postgres(pg) => sqlx::query_scalar(&sql).fetch_one(pg).await,
-        DbPool::MySql(mysql) => sqlx::query_scalar(&sql).fetch_one(mysql).await,
+        DbPool::Sqlite(sqlite) => {
+            sqlx::query_scalar(&sql)
+                .bind(PLUGIN_NAME)
+                .fetch_one(sqlite)
+                .await
+        }
+        DbPool::Postgres(pg) => {
+            sqlx::query_scalar(&sql)
+                .bind(PLUGIN_NAME)
+                .fetch_one(pg)
+                .await
+        }
+        DbPool::MySql(mysql) => {
+            sqlx::query_scalar(&sql)
+                .bind(PLUGIN_NAME)
+                .fetch_one(mysql)
+                .await
+        }
     };
     matches!(result, Ok(count) if count > 0)
 }

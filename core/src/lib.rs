@@ -14,6 +14,7 @@ pub mod ai;
 #[cfg(feature = "ai")]
 pub mod ai_queue;
 pub mod backfill;
+pub mod backup;
 pub mod bootstrap;
 pub mod builtin_plugins;
 pub mod cli;
@@ -61,6 +62,10 @@ pub use ai::{
 pub use ai_queue::{AiQueue, AiQueueError, EnqueueOutcome, TaskRow, WorkerHandle};
 pub use backfill::{
     BackfillOrchestrator, BackfillRequest, ConnectorDriver, DriverMode, api_router,
+};
+pub use backup::{
+    BackupError, BackupManifest, backup_cas, backup_sqlite, restore_cas, restore_sqlite,
+    run_backup, run_restore,
 };
 pub use bootstrap::{BootstrapInfo, bootstrap};
 pub use cli::run_cli;

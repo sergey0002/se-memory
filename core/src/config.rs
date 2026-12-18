@@ -25,6 +25,8 @@ pub enum ConfigError {
     InvalidDriver(String),
     /// `server.bind` does not parse as an IP address.
     InvalidBind(String),
+    /// `server.bind` is valid IP but unsafe (non-loopback without bearer env).
+    UnsafeBind(String),
     /// A *_port field is zero.
     ZeroPort(&'static str),
     /// Two *_port fields share the same value.
@@ -67,6 +69,7 @@ impl fmt::Display for ConfigError {
                     "invalid config: server.bind \"{bind}\" is not a valid IP address"
                 )
             }
+            ConfigError::UnsafeBind(message) => write!(f, "invalid config: {message}"),
             ConfigError::ZeroPort(field) => {
                 write!(f, "invalid config: {field} must be non-zero")
             }
@@ -126,6 +129,7 @@ impl PartialEq for ConfigError {
             (ConfigError::Parse(a), ConfigError::Parse(b)) => a == b,
             (ConfigError::InvalidDriver(a), ConfigError::InvalidDriver(b)) => a == b,
             (ConfigError::InvalidBind(a), ConfigError::InvalidBind(b)) => a == b,
+            (ConfigError::UnsafeBind(a), ConfigError::UnsafeBind(b)) => a == b,
             (ConfigError::ZeroPort(a), ConfigError::ZeroPort(b)) => a == b,
             (
                 ConfigError::DuplicatePort {
@@ -907,6 +911,34 @@ pub fn env_lookup(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
+/// Validate a plain endpoint URL: http/https, non-empty host, no whitespace,
+/// no userinfo/credentials, no query or fragment (so secrets and signed URLs
+/// cannot be hidden in a config URL and later echoed in transport errors).
+pub fn validate_plain_http_url(url: &str) -> Result<(), &'static str> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return Err("empty or contains whitespace");
+    }
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .ok_or("must start with http:// or https://")?;
+    if rest.contains('?') || rest.contains('#') {
+        return Err("query and fragment are not allowed");
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return Err("missing host");
+    }
+    if authority.contains('@') {
+        return Err("credentials in URL are not allowed; use *_env secrets");
+    }
+    if authority.starts_with(':') || authority.ends_with(':') {
+        return Err("missing host");
+    }
+    Ok(())
+}
+
 /// Resolve the value of the environment variable named `env_name`.
 pub fn resolve_secret(env_name: &str, lookup: EnvLookup<'_>) -> Option<String> {
     lookup(env_name)
@@ -975,6 +1007,19 @@ impl AppConfig {
             .bind
             .parse::<IpAddr>()
             .map_err(|_| ConfigError::InvalidBind(self.server.bind.clone()))?;
+        if !bind.is_loopback() {
+            let has_bearer_env = self
+                .server
+                .mcp_bearer_env
+                .as_deref()
+                .is_some_and(|name| !name.trim().is_empty());
+            if !has_bearer_env {
+                return Err(ConfigError::UnsafeBind(
+                    "non-loopback server.bind requires server.mcp_bearer_env (HTTP API/MCP bearer is mandatory)"
+                        .to_string(),
+                ));
+            }
+        }
         self.validate_ai()?;
         self.validate_kv()?;
         self.validate_vectorizer()?;
@@ -1043,8 +1088,12 @@ impl AppConfig {
         if backend == "qdrant" {
             let url = self.vectorizer.qdrant_url.as_deref().map(str::trim);
             match url {
-                Some(url) if url.starts_with("http://") || url.starts_with("https://") => {}
-                _ => {
+                Some(url) => validate_plain_http_url(url).map_err(|reason| {
+                    ConfigError::InvalidVectorizer(format!(
+                        "vectorizer.qdrant_url must be an http:// or https:// URL when backend=qdrant ({reason})"
+                    ))
+                })?,
+                None => {
                     return Err(ConfigError::InvalidVectorizer(
                         "vectorizer.qdrant_url must be an http:// or https:// URL when backend=qdrant"
                             .to_string(),
@@ -1099,15 +1148,13 @@ impl AppConfig {
                 "ai.base_url must not be empty".to_string(),
             ));
         }
-        let rest = base_url
-            .strip_prefix("http://")
-            .or_else(|| base_url.strip_prefix("https://"));
-        if rest.is_none_or(|rest| rest.is_empty() || rest.chars().any(char::is_whitespace)) {
-            return Err(ConfigError::InvalidAi(format!(
-                "ai.base_url \"{}\" must be an http:// or https:// URL",
-                self.ai.base_url
-            )));
-        }
+        validate_plain_http_url(base_url).map_err(|reason| {
+            // Do not echo the configured URL verbatim: it may contain embedded
+            // credentials/query that triggered this validation error.
+            ConfigError::InvalidAi(format!(
+                "ai.base_url must be an http:// or https:// URL ({reason})"
+            ))
+        })?;
         if self.ai.model.trim().is_empty() {
             return Err(ConfigError::InvalidAi(
                 "ai.model must not be empty".to_string(),
