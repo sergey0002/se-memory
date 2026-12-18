@@ -77,6 +77,15 @@ fn token_hash(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
 }
 
+fn write_registration_file(path: &Path, contents: &str) {
+    std::fs::write(path, contents).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
 async fn response_json(response: axum::response::Response) -> Value {
     let bytes = to_bytes(response.into_body(), usize::MAX)
         .await
@@ -462,8 +471,8 @@ async fn registration_scan_uses_manifest_source_id_and_never_stores_plain_token(
     );
     let connector_dir = dir.join("connectors").join("telegram");
     std::fs::create_dir_all(&connector_dir).unwrap();
-    std::fs::write(
-        connector_dir.join("registration.yaml"),
+    write_registration_file(
+        &connector_dir.join("registration.yaml"),
         r#"
 id: telegram-as
 as_token: secret-registration-token
@@ -476,8 +485,7 @@ namespaces:
   aliases: []
   rooms: []
 "#,
-    )
-    .unwrap();
+    );
     std::fs::write(
         connector_dir.join("manifest.yaml"),
         "id: ignored-manifest-id\nsource_id: manifest-source-id\n",
@@ -485,8 +493,8 @@ namespaces:
     .unwrap();
     let fallback_dir = dir.join("connectors").join("fallback");
     std::fs::create_dir_all(&fallback_dir).unwrap();
-    std::fs::write(
-        fallback_dir.join("registration.yaml"),
+    write_registration_file(
+        &fallback_dir.join("registration.yaml"),
         r#"
 id: fallback-as
 as_token: fallback-registration-token
@@ -496,8 +504,7 @@ namespaces:
     - exclusive: true
       regex: "@fallback_.*:localhost"
 "#,
-    )
-    .unwrap();
+    );
 
     assert_eq!(
         load_and_register(&pool, &dir.join("connectors"))
@@ -570,13 +577,12 @@ fn write_registration(
 ) -> PathBuf {
     let dir = connectors_dir.join(connector);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("registration.yaml"),
-        format!(
+    write_registration_file(
+        &dir.join("registration.yaml"),
+        &format!(
             "id: {id}\nas_token: {token}\nsender_localpart: {sender_localpart}\nnamespaces:\n  users:\n    - exclusive: true\n      regex: \"@{sender_localpart}_.*:localhost\"\n"
         ),
-    )
-    .unwrap();
+    );
     dir
 }
 
@@ -719,11 +725,10 @@ async fn invalid_second_registration_keeps_previous_registry_untouched() {
     write_registration(&connections, "good", "good-as", "staged-token", "good");
     let broken = connections.join("zz-broken");
     std::fs::create_dir_all(&broken).unwrap();
-    std::fs::write(
-        broken.join("registration.yaml"),
+    write_registration_file(
+        &broken.join("registration.yaml"),
         "id: broken-as\nas_token: broken-token\nsender_localpart: broken\nnamespaces:\n  users:\n    - exclusive: true\n      regex: \"[\"\n",
-    )
-    .unwrap();
+    );
 
     let err = load_and_register(&pool, &connections).await.unwrap_err();
     assert!(matches!(err, RegistryError::InvalidRegistration(_)));

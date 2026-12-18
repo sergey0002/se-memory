@@ -1876,12 +1876,13 @@ async fn recent_candidate_ids(
             return Ok(Vec::new());
         }
         let sql = format!(
-            "SELECT event_id FROM messages WHERE NOT is_deleted AND chat_id IN ({}) AND ({} IS NULL OR origin_server_ts >= {}) AND ({} IS NULL OR origin_server_ts <= {}) ORDER BY origin_server_ts DESC, event_id DESC LIMIT {limit}",
+            "SELECT event_id FROM messages WHERE NOT is_deleted AND chat_id IN ({}) AND ({} IS NULL OR origin_server_ts >= {}) AND ({} IS NULL OR origin_server_ts <= {}) ORDER BY origin_server_ts DESC, event_id DESC LIMIT {}",
             phs(dialect, chat_list.len()),
             dialect.placeholder(chat_list.len() + 1),
             dialect.placeholder(chat_list.len() + 2),
             dialect.placeholder(chat_list.len() + 3),
             dialect.placeholder(chat_list.len() + 4),
+            dialect.placeholder(chat_list.len() + 5),
         );
         let query_chats = chat_list;
         rows = match pool {
@@ -1894,6 +1895,7 @@ async fn recent_candidate_ids(
                     .bind(from)
                     .bind(to)
                     .bind(to)
+                    .bind(limit)
                     .fetch_all(sqlite)
                     .await?
             }
@@ -1906,6 +1908,7 @@ async fn recent_candidate_ids(
                     .bind(from)
                     .bind(to)
                     .bind(to)
+                    .bind(limit)
                     .fetch_all(pg)
                     .await?
             }
@@ -1918,19 +1921,21 @@ async fn recent_candidate_ids(
                     .bind(from)
                     .bind(to)
                     .bind(to)
+                    .bind(limit)
                     .fetch_all(my)
                     .await?
             }
         };
     } else {
         let sql = format!(
-            "SELECT event_id FROM messages WHERE NOT is_deleted AND ({} IS NULL OR origin_server_ts >= {}) AND ({} IS NULL OR origin_server_ts <= {}) ORDER BY origin_server_ts DESC, event_id DESC LIMIT {limit}",
+            "SELECT event_id FROM messages WHERE NOT is_deleted AND ({} IS NULL OR origin_server_ts >= {}) AND ({} IS NULL OR origin_server_ts <= {}) ORDER BY origin_server_ts DESC, event_id DESC LIMIT {}",
             ph(dialect, 1),
             ph(dialect, 2),
             ph(dialect, 3),
-            ph(dialect, 4)
+            ph(dialect, 4),
+            ph(dialect, 5)
         );
-        rows = fetch_all_tup!(pool, &sql, (String,), [from, from, to, to]);
+        rows = fetch_all_tup!(pool, &sql, (String,), [from, from, to, to, limit]);
     }
     Ok(rows.into_iter().map(|row| row.0).collect())
 }
@@ -1958,12 +1963,13 @@ async fn decision_candidate_ids(
             .join(", ");
         let idx = base + chat_list.len();
         let sql = format!(
-            "SELECT event_id FROM messages WHERE NOT is_deleted AND metadata LIKE {} AND chat_id IN ({chat_ph}) AND ({} IS NULL OR origin_server_ts >= {}) AND ({} IS NULL OR origin_server_ts <= {}) ORDER BY origin_server_ts DESC, event_id DESC LIMIT {limit}",
+            "SELECT event_id FROM messages WHERE NOT is_deleted AND metadata LIKE {} AND chat_id IN ({chat_ph}) AND ({} IS NULL OR origin_server_ts >= {}) AND ({} IS NULL OR origin_server_ts <= {}) ORDER BY origin_server_ts DESC, event_id DESC LIMIT {}",
             ph(dialect, base),
             ph(dialect, idx + 1),
             ph(dialect, idx + 2),
             ph(dialect, idx + 3),
             ph(dialect, idx + 4),
+            ph(dialect, idx + 5),
         );
         let rows: Vec<(String,)> = match pool {
             DbPool::Sqlite(sqlite) => {
@@ -1975,6 +1981,7 @@ async fn decision_candidate_ids(
                     .bind(req.from_ts)
                     .bind(req.to_ts)
                     .bind(req.to_ts)
+                    .bind(limit)
                     .fetch_all(sqlite)
                     .await?
             }
@@ -1987,6 +1994,7 @@ async fn decision_candidate_ids(
                     .bind(req.from_ts)
                     .bind(req.to_ts)
                     .bind(req.to_ts)
+                    .bind(limit)
                     .fetch_all(pg)
                     .await?
             }
@@ -1999,6 +2007,7 @@ async fn decision_candidate_ids(
                     .bind(req.from_ts)
                     .bind(req.to_ts)
                     .bind(req.to_ts)
+                    .bind(limit)
                     .fetch_all(my)
                     .await?
             }
@@ -2006,18 +2015,26 @@ async fn decision_candidate_ids(
         return Ok(rows.into_iter().map(|row| row.0).collect());
     }
     let sql = format!(
-        "SELECT event_id FROM messages WHERE NOT is_deleted AND metadata LIKE {} AND ({} IS NULL OR origin_server_ts >= {}) AND ({} IS NULL OR origin_server_ts <= {}) ORDER BY origin_server_ts DESC, event_id DESC LIMIT {limit}",
+        "SELECT event_id FROM messages WHERE NOT is_deleted AND metadata LIKE {} AND ({} IS NULL OR origin_server_ts >= {}) AND ({} IS NULL OR origin_server_ts <= {}) ORDER BY origin_server_ts DESC, event_id DESC LIMIT {}",
         ph(dialect, 1),
         ph(dialect, 2),
         ph(dialect, 3),
         ph(dialect, 4),
         ph(dialect, 5),
+        ph(dialect, 6),
     );
     let rows: Vec<(String,)> = fetch_all_tup!(
         pool,
         &sql,
         (String,),
-        [pattern, req.from_ts, req.from_ts, req.to_ts, req.to_ts]
+        [
+            pattern,
+            req.from_ts,
+            req.from_ts,
+            req.to_ts,
+            req.to_ts,
+            limit
+        ]
     );
     Ok(rows.into_iter().map(|row| row.0).collect())
 }
@@ -3892,10 +3909,17 @@ async fn collect_summary_targets(
     let mut offset = 0i64;
     loop {
         let sql = format!(
-            "SELECT {MSG_COLUMNS} FROM messages WHERE chat_id = {} AND NOT is_deleted ORDER BY origin_server_ts ASC, event_id ASC LIMIT {window_size} OFFSET {offset}",
-            ph(dialect, 1)
+            "SELECT {MSG_COLUMNS} FROM messages WHERE chat_id = {} AND NOT is_deleted ORDER BY origin_server_ts ASC, event_id ASC LIMIT {} OFFSET {}",
+            ph(dialect, 1),
+            ph(dialect, 2),
+            ph(dialect, 3)
         );
-        let rows: Vec<MsgTuple> = fetch_all_tup!(pool, &sql, MsgTuple, [&session.chat_id]);
+        let rows: Vec<MsgTuple> = fetch_all_tup!(
+            pool,
+            &sql,
+            MsgTuple,
+            [&session.chat_id, window_size, offset]
+        );
         if rows.is_empty() {
             break;
         }

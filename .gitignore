@@ -28,3 +28,4 @@
 /matrix_connectors/telegram/bin/
 .env
 *.log
+/backups/

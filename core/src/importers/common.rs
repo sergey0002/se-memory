@@ -289,7 +289,51 @@ impl From<TailerError> for ImportError {
 }
 
 pub(crate) fn sanitize_error_message(message: &str) -> String {
-    let collapsed = message.split_whitespace().collect::<Vec<_>>().join(" ");
+    use std::sync::LazyLock;
+    static URL_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)https?://[^\s<>"']+"#).expect("static URL regex")
+    });
+    static BEARER_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+").expect("static auth regex")
+    });
+    static KV_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)\b(token|secret|password|passwd|api[_-]?key|authorization)(\s*[:=]\s*)([^\s,;]+)",
+        )
+        .expect("static key/value regex")
+    });
+
+    let redacted_urls = URL_RE
+        .replace_all(message, |caps: &regex::Captures<'_>| {
+            // Drop query/fragment and userinfo from diagnostics while keeping
+            // enough of the URL to identify the failing endpoint.
+            let raw = &caps[0];
+            let without_fragment = raw.split('#').next().unwrap_or(raw);
+            let without_query = without_fragment
+                .split('?')
+                .next()
+                .unwrap_or(without_fragment);
+            if let Some((scheme, rest)) = without_query.split_once("://") {
+                let authority_end = rest.find('/').unwrap_or(rest.len());
+                let authority = &rest[..authority_end];
+                let host = authority
+                    .rsplit_once('@')
+                    .map(|(_, host)| host)
+                    .unwrap_or(authority);
+                let path = &rest[authority_end..];
+                format!("{scheme}://{host}{path}")
+            } else {
+                "<url>".to_string()
+            }
+        })
+        .into_owned();
+    let redacted_auth = BEARER_RE
+        .replace_all(&redacted_urls, "$1 [REDACTED]")
+        .into_owned();
+    let redacted = KV_RE
+        .replace_all(&redacted_auth, "$1$2[REDACTED]")
+        .into_owned();
+    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.chars().count() > 400 {
         let mut truncated: String = collapsed.chars().take(400).collect();
         truncated.push_str("...(truncated)");
@@ -1828,4 +1872,27 @@ pub async fn import_path(
     report.events_total = prepared.events.len();
     report.log();
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_error_message;
+
+    #[test]
+    fn error_messages_redact_secrets_and_url_credentials() {
+        let raw = "failed GET https://user:pass@example.test/path?token=abc#frag with Authorization: Bearer sk-secret-123 api_key=xyz";
+        let clean = sanitize_error_message(raw);
+        for secret in ["pass", "abc", "sk-secret-123", "xyz"] {
+            assert!(!clean.contains(secret), "secret leaked: {clean}");
+        }
+        assert!(clean.contains("https://example.test/path"), "{clean}");
+        assert!(clean.contains("[REDACTED]"), "{clean}");
+    }
+
+    #[test]
+    fn error_messages_are_bounded() {
+        let clean = sanitize_error_message(&"x".repeat(600));
+        assert!(clean.ends_with("...(truncated)"), "{clean}");
+        assert!(clean.chars().count() < 450, "{}", clean.len());
+    }
 }

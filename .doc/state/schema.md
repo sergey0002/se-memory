@@ -172,8 +172,10 @@ UNIQUE(source_id, external_id), без изменения DDL (см.
   `is_deleted=false`, даты включительно): `chars` в символах (`length(text)`
   SQLite/PG, `CHAR_LENGTH` MySQL), участники/топ-чаты по `project_chats`.
 - Тесты: `core/tests/mcp_projects.rs` (пересчёт single/multi/none, hook,
-  фильтры, stats vs ручной SQL, бюджет). Решение §21.4 — оставляем JOIN,
-  `message_projects` не материализуем (замер на синтетике — задача 28).
+  фильтры, stats vs ручной SQL, бюджет). Решение §21.4 подтверждено замером
+  задачи 28: **оставляем JOIN через `project_chats`, `message_projects` не
+  материализуем в v1** (20k сообщений/2 проекта: страница 17.7 vs 18.9 мс,
+  COUNT 85.6 vs 15.7 мс, материализация 135 мс; `.doc/state/release-hardening.md`).
 
 ## Плагинные таблицы knowledge_extractor (задача 27)
 

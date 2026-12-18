@@ -1,13 +1,22 @@
-# Backfill control mode understood by se-memory core (spec §12.1).
+# Backfill control mode understood by se-memory core (spec §12.1/§21.3).
+# Task 28: no live Telegram/mautrix stand exists in this environment, so the
+# bridge image/version is NOT falsely pinned here; pin it on the task 07 stand
+# (choose either the Go bridgev2 or the legacy Python mautrix-telegram image
+# after checking its CS API call log against core/src/sink/matrix_cs.rs).
 source_id: telegram_main
 mode: config_only
 limitation: >-
-  mautrix-telegram backfill is enabled in config.yaml (bridge.backfill.enabled
-  and limits) BEFORE the first login; changing it later cannot retroactively
-  export existing rooms. Arbitrary-period backfill over existing rooms requires
-  an importer driver (FR-2.5, task 22). No live Telegram/mautrix stand was
-  verified in this environment; only config parsing and honest-mode errors are
-  tested.
+  mautrix-telegram backfill must be enabled in the bridge config
+  (bridge.backfill.enabled + limits) BEFORE the first login (FR-2.5);
+  toggling it later cannot retroactively export existing rooms. Arbitrary-period
+  backfill over existing rooms requires an importer driver (task 22:
+  telegram-desktop export). In config_only mode the core returns an explicit
+  UnsupportedMode error rather than pretending to backfill. Live verification
+  is blocked on the task 07 stand.
+limitations:
+  - "FR-2.5: mautrix backfill only before the first login; no retroactive history"
+  - "live mautrix-telegram/Telegram smoke not executed (task 07 stand)"
+  - "no E2EE: bridge config must keep encryption.allow=false (HS-shim is plaintext)"
 bridge:
   kind: mautrix-telegram
-  version: "unverified: legacy Python vs bridgev2 Go not pinned in this environment (task 07)"
+  version: "not pinned in this environment — pin Go bridgev2 or legacy Python on the task 07 stand"

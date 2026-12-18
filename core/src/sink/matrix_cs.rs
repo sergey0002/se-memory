@@ -999,14 +999,98 @@ pub enum RegistryError {
     Io(#[from] std::io::Error),
     #[error("invalid Matrix appservice registration in {0}")]
     InvalidRegistration(String),
+    #[error("unsafe Matrix appservice registration in {0}")]
+    UnsafeRegistration(String),
+    #[error(
+        "insecure permissions on Matrix appservice registration {0}: real tokens require owner-only mode (0600 or stricter, no group/other bits; chmod 600)"
+    )]
+    InsecurePermissions(String),
     #[error(transparent)]
     Repository(#[from] crate::repo::RepoError),
+}
+
+/// Real appservice registration files carry `as_token`/`hs_token` and must be
+/// owner-only: `mode & 0o077 == 0` (0600 or stricter such as 0400). The
+/// tracked repository stub uses `REPLACE_ME_*` placeholders for BOTH tokens
+/// and is exempt so a fresh checkout with `connectors_dir: matrix_connectors`
+/// still starts; replace tokens on the real stand and `chmod 600` the file.
+/// Symlinks are rejected and metadata is read from the same opened fd that is
+/// parsed (lstat/fstat dev+ino match on Unix).
+fn is_placeholder_token(token: &str) -> bool {
+    token.trim().starts_with("REPLACE_ME_")
+}
+
+fn read_registration_secure(path: &Path) -> Result<(String, std::fs::Metadata), RegistryError> {
+    let link_meta = std::fs::symlink_metadata(path)?;
+    if link_meta.file_type().is_symlink() {
+        return Err(RegistryError::UnsafeRegistration(format!(
+            "{}: symlink registration files are not allowed",
+            path.display()
+        )));
+    }
+    if !link_meta.is_file() {
+        return Err(RegistryError::UnsafeRegistration(format!(
+            "{}: registration path is not a regular file",
+            path.display()
+        )));
+    }
+    let mut file = std::fs::File::open(path)?;
+    let file_meta = file.metadata()?;
+    if !file_meta.is_file() {
+        return Err(RegistryError::UnsafeRegistration(format!(
+            "{}: registration path is not a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if link_meta.dev() != file_meta.dev() || link_meta.ino() != file_meta.ino() {
+            return Err(RegistryError::UnsafeRegistration(format!(
+                "{}: registration file changed while being opened",
+                path.display()
+            )));
+        }
+    }
+    let mut contents = String::new();
+    std::io::Read::read_to_string(&mut file, &mut contents)?;
+    Ok((contents, file_meta))
+}
+
+fn validate_registration_permissions(
+    path: &Path,
+    metadata: &std::fs::Metadata,
+    as_token: &str,
+    hs_token: Option<&str>,
+) -> Result<(), RegistryError> {
+    let both_placeholders =
+        is_placeholder_token(as_token) && hs_token.is_some_and(is_placeholder_token);
+    if both_placeholders {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(RegistryError::InsecurePermissions(format!(
+                "{} (mode {:04o})",
+                path.display(),
+                mode
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, metadata);
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
 struct RegistrationFile {
     id: String,
     as_token: String,
+    #[serde(default)]
+    hs_token: Option<String>,
     sender_localpart: String,
     namespaces: Value,
 }
@@ -1030,7 +1114,9 @@ pub async fn load_and_register(
                 let entry = entry?;
                 if entry.file_type()?.is_dir() {
                     let registration = entry.path().join("registration.yaml");
-                    if registration.is_file() {
+                    // Include symlinks/non-files here too so secure reading
+                    // rejects them explicitly instead of silently skipping.
+                    if std::fs::symlink_metadata(&registration).is_ok() {
                         registration_paths.push(registration);
                     }
                 }
@@ -1047,7 +1133,7 @@ pub async fn load_and_register(
     // a broken connector cannot clear or partially replace a working registry.
     let mut entries = Vec::with_capacity(registration_paths.len());
     for path in &registration_paths {
-        let contents = std::fs::read_to_string(path)?;
+        let (contents, metadata) = read_registration_secure(path)?;
         let registration: RegistrationFile = serde_yaml::from_str(&contents)
             .map_err(|_| RegistryError::InvalidRegistration(path.display().to_string()))?;
         if registration.id.is_empty()
@@ -1060,6 +1146,12 @@ pub async fn load_and_register(
         }
         validate_namespaces(&registration.namespaces)
             .map_err(|_| RegistryError::InvalidRegistration(path.display().to_string()))?;
+        validate_registration_permissions(
+            path,
+            &metadata,
+            &registration.as_token,
+            registration.hs_token.as_deref(),
+        )?;
 
         let connector_dir = path
             .parent()

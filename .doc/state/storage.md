@@ -97,7 +97,7 @@
   тестов без мутации env; `init_with_env(config, migrations_dir, lookup)` — то же
   плюс миграции.
 
-RAM idle debug-бинаря `serve` на SQLite: **≈13.4 МБ RSS** (замер ревьюера задачи 02, порог NFR-1 ≤30 МБ выполняется; продакшн-замер — в задаче 28).
+RAM idle debug-бинаря `serve` на SQLite: ≈13.4 МБ RSS (замер ревьюера задачи 02). Продакшн-замер задачи 28 (release, минимальный SQLite-конфиг, `scripts/rss_smoke.sh`): **16.82 МБ RSS idle** (median 25 × `ps -o rss=` после warm-up; ручной прогон 17.61 МБ), пик на батче 2000 CS-сообщений **23.05 МБ** (`VmHWM`/`ru_maxrss`; ручной 23.31 МБ); порог NFR-1 10–30 МБ выполняется, методика — [release-hardening.md](release-hardening.md).
 
 ### Интеграция в `serve` (`core/src/cli.rs`)
 

@@ -1,5 +1,7 @@
 # ChatSink (se-memory) main config — spec SS17.
+# Quick start (SQLite, one process): CHATSINK_MCP_TOKEN=dev-token cargo run --release -- serve
 # Secrets never live in this file: *_env fields hold only env var NAMES.
+# Backup/restore: `se-memory backup --config config.yaml --out <dir>` / `restore` (see README).
 server:
   bind: 127.0.0.1
   server_name: localhost
