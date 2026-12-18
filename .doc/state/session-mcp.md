@@ -1,6 +1,6 @@
 # Session MCP tools, brief и recall (задача 20, M4.5)
 
-**Обновлено:** 2026-12-18 (review fixes + merge main `e92ca57`, включая задачу 23 kv/vectorizer), ветка `feat/20-session-mcp`.
+**Обновлено:** 2026-12-18 (review fixes + merge main `e92ca57`, включая задачу 23 kv/vectorizer; vector-recall задачи 24 — [semantic-graph.md](semantic-graph.md)), ветка `feat/20-session-mcp` + `feat/24-semantic-graph`.
 Фактическое состояние кода; контракт —
 `.doc/plan/se-memory/tasks/20-session-mcp-tools-recall.md`, источник —
 `.doc/Бесконечные сессии.txt` §3.3–§3.6/§5 и
@@ -119,13 +119,24 @@ MySQL); фактически тесты и бенчи прогонялись н�
   `session_id` в аргументах игнорируется (schema hint), авторизация только по
   серверному `SessionScope`.
 
-- **Ранжирование v1** (без векторов): кандидаты = BM25/`SearchProvider::
+- **Ранжирование v1 + vector participant (задачи 20/24)**: кандидаты = BM25/`SearchProvider::
   search_scored` (SQLite FTS5 bm25, PG ts_rank, MySQL FULLTEXT; при
   ошибке/пустом результате — LIKE fallback с `fallback=true`) + последние
   150 сообщений scope + до 60 `decision`-сообщений + evidence pinned-заметок.
-  `score = RRF(BM25, vector=0) × recency_decay × salience_weight ×
-  pinned_boost × scope_priority`, где `RRF = 1/(60+rank)` (не-FTS
-  лексический/decision fallback — малая база), `recency_decay =
+  При `RecallRequest.use_vectors = Some(true)` (MCP `use_vectors` у
+  `session_recall`/`project_recall`, необязательный; по умолчанию поведение
+  20 прежнее) добавляются кандидаты `SemanticRetriever` по нормализованному
+  запросу (`semantic::normalize_query_text`, embeddings endpoint/VectorStore
+  23) в том же scope-пуле; ошибка/отсутствие ретривера не ломает вызов —
+  `vector_mode="fts_fallback"` (+`vector_fallback=true`), успешный вызов —
+  `vector_mode="hybrid"`. Оба флага добавляются в ответ только при
+  `use_vectors=true`. `score = RRF(BM25, vector) × recency_decay × salience_weight ×
+  pinned_boost × scope_priority`, где `RRF = fts_component + vector_component`,
+  `fts_component = 1/(60+fts_rank)` (не-FTS лексический fallback — `1/360`,
+  pinned/decision — `1/1200`, без запроса — `1/60`), `vector_component =
+  1/(60+vector_rank)` (0, если векторы не запрошены/не сработали или
+  события нет в vector-списке; pure vector hit получает 0 лексической части),
+  `recency_decay =
   0.5^(age/7d)` (floor 0.05, отсчёт от max ts в кандидатах — детерминированно),
   `salience_weight = 0.5 + salience`, `pinned_boost`: pinned evidence 4.0,
   decision 2.5, иначе 1.0; `scope_priority`: session 1.0, subtree 0.85,
@@ -218,7 +229,8 @@ MySQL); фактически тесты и бенчи прогонялись н�
 ## MCP-регистрация и конфиг
 
 - В `ChatSinkMcp`/`list_tools`/`call_tool`/`get_tool` зарегистрированы 10
-  новых tools поверх `session_whoami` (итого 22 core tool):
+  новых tools поверх `session_whoami` (итого 22 core tool; с `semantic_search`
+  задачи 24 — 23):
   `session_brief`, `session_recall`, `session_timeline`, `session_expand`,
   `session_note`, `session_checkpoint`, `session_resume`, `session_status`,
   `project_recall`, `project_brief`. Схемы аргументов — JSON schema с
@@ -321,8 +333,13 @@ latency smoke + budget 100% на 400 сообщениях; config unit-тест�
   AI-задачи остаётся прежнее состояние/узлы, полный проект-узел строится по
   доступным session-узлам на момент сбора цели (AI-результат сессии может
   прийти позже — следующий trigger/rebuild обновит project-node).
-- **Векторный член ranking** вырожден (`vector=0`, `RRF` от BM25/позиции);
-  семантический/векторный поиск — задача 24.
+- **Векторный член ranking** реализован задачей 24 как opt-in
+  (`use_vectors=true` + `SemanticRetriever`): RRF-член `1/(60+vector_rank)`
+  поверх тех же умножений; при выключенном/недоступном векторе или ошибке
+  провайдера — FTS+recency fallback с `vector_mode="fts_fallback"`.
+  Cross-encoder rerank и vector-default для recall не включены (см.
+  [semantic-graph.md](semantic-graph.md)); 21 обычный тест `session_mcp`
+  сохранён, vector-enabled сценарий проверяется в `modules_semantic`.
 - **Токены — `heuristic_v1`** (оценка с запасом), не точный токенизатор;
   `budget_tokens`/`used_tokens` основаны на этой оценке.
 - **PostgreSQL/MySQL** ветки новых SQL-запросов (recall/summary/notes/

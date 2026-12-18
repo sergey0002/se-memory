@@ -15,6 +15,9 @@ use crate::mcp::store::{
     self, AttachmentRecord, BackfillJob, ChatSummary, ProjectSummary, SourceSummary,
 };
 use crate::repo::{Message, RepoError, Repository, SearchFilters, SearchProvider, snippet};
+use crate::semantic::{
+    self, MAX_SEMANTIC_K, SemanticError, SemanticRetriever, SemanticSearchRequest,
+};
 
 /// Hard caps enforced by the MCP layer (values above are clamped, not errors).
 pub const MAX_CHATS: i64 = 50;
@@ -57,6 +60,8 @@ pub enum ToolError {
     NotFound(String),
     #[error("database error: {0}")]
     Db(#[from] RepoError),
+    #[error(transparent)]
+    Semantic(#[from] SemanticError),
 }
 
 impl ToolError {
@@ -172,6 +177,28 @@ pub struct SearchMessagesParams {
     pub limit: Option<i64>,
 }
 
+/// `semantic_search` parameters (task 24, spec §14/§15): hybrid FTS+vector
+/// search with normalized RRF ranking; `k` is clamped to 1..=20.
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct SemanticSearchParams {
+    /// Search query (normalized: lowercase, ё→е, stop words removed).
+    pub query: String,
+    /// Optional project filter (authoritative via project_chats).
+    #[serde(default)]
+    pub project_id: Option<String>,
+    /// Optional chat filter.
+    #[serde(default)]
+    pub chat_id: Option<String>,
+    /// Maximum hits; values above 20 are clamped to 20 (default 10).
+    #[serde(default)]
+    pub k: Option<i64>,
+    /// Explicitly disable/enable the vector participant; when omitted vectors
+    /// are used if the configured module/retriever is available and falls back
+    /// to FTS otherwise.
+    #[serde(default)]
+    pub use_vectors: Option<bool>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct GetContextParams {
     /// Event ID of the anchor message.
@@ -271,6 +298,9 @@ pub struct SessionRecallParams {
     pub from_ts: Option<i64>,
     #[serde(default, alias = "to")]
     pub to_ts: Option<i64>,
+    /// Enable the hybrid vector participant (falls back to FTS with marker).
+    #[serde(default)]
+    pub use_vectors: Option<bool>,
     /// Ignored hint; scope always comes from the server binding token.
     #[serde(default)]
     pub session_id: Option<String>,
@@ -374,6 +404,9 @@ pub struct ProjectRecallParams {
     pub from_ts: Option<i64>,
     #[serde(default, alias = "to")]
     pub to_ts: Option<i64>,
+    /// Enable the hybrid vector participant (falls back to FTS with marker).
+    #[serde(default)]
+    pub use_vectors: Option<bool>,
     #[serde(default)]
     pub session_id: Option<String>,
 }
@@ -679,6 +712,25 @@ pub async fn search_messages(
         "hits": hits,
         "fallback": outcome.fallback,
     }))
+}
+
+pub async fn semantic_search(
+    pool: &DbPool,
+    params: SemanticSearchParams,
+    retriever: Option<&dyn SemanticRetriever>,
+) -> Result<Value, ToolError> {
+    let k = params
+        .k
+        .map(|value| value.clamp(1, MAX_SEMANTIC_K as i64) as usize);
+    let request = SemanticSearchRequest {
+        query: params.query,
+        project_id: params.project_id,
+        chat_id: params.chat_id,
+        k,
+        use_vectors: params.use_vectors,
+        rrf_k: None,
+    };
+    Ok(semantic::semantic_search(pool, &request, retriever).await?)
 }
 
 pub async fn get_context(pool: &DbPool, params: GetContextParams) -> Result<Value, ToolError> {

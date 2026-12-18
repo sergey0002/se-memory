@@ -45,6 +45,8 @@ pub enum ConfigError {
     InvalidVectorizer(String),
     /// A `tailer.*` field has an invalid value.
     InvalidTailer(String),
+    /// A `graph.*` field has an invalid value.
+    InvalidGraph(String),
     InvalidSessionTools(String),
 }
 
@@ -95,6 +97,9 @@ impl fmt::Display for ConfigError {
             ConfigError::InvalidTailer(message) => {
                 write!(f, "invalid config: {message}")
             }
+            ConfigError::InvalidGraph(message) => {
+                write!(f, "invalid config: {message}")
+            }
             ConfigError::InvalidSessionTools(message) => {
                 write!(f, "invalid config: {message}")
             }
@@ -140,6 +145,7 @@ impl PartialEq for ConfigError {
             (ConfigError::InvalidKv(a), ConfigError::InvalidKv(b)) => a == b,
             (ConfigError::InvalidVectorizer(a), ConfigError::InvalidVectorizer(b)) => a == b,
             (ConfigError::InvalidTailer(a), ConfigError::InvalidTailer(b)) => a == b,
+            (ConfigError::InvalidGraph(a), ConfigError::InvalidGraph(b)) => a == b,
             (ConfigError::InvalidSessionTools(a), ConfigError::InvalidSessionTools(b)) => a == b,
             _ => false,
         }
@@ -182,6 +188,8 @@ pub struct AppConfig {
     pub ai: AiConfig,
     pub kv: KvConfig,
     pub vectorizer: VectorizerConfig,
+    /// Optional graph module settings (task 24, spec §6.1/§13.1/§14).
+    pub graph: GraphConfig,
     pub modules: ModulesConfig,
     pub hooks: HooksConfig,
     pub backfill: BackfillConfig,
@@ -212,6 +220,7 @@ impl Default for AppConfig {
             ai: AiConfig::default(),
             kv: KvConfig::default(),
             vectorizer: VectorizerConfig::default(),
+            graph: GraphConfig::default(),
             modules: ModulesConfig::default(),
             hooks: HooksConfig::default(),
             backfill: BackfillConfig::default(),
@@ -657,6 +666,49 @@ impl Default for VectorizerConfig {
     }
 }
 
+/// Optional graph module (task 24, spec §6.1/§13.1/§14). SQL `relations` is
+/// the source of truth and the only backend in v1; Ladybug/Kùzu/Neo4j are
+/// intentionally not wired (see `.doc/state/semantic-graph.md`). Runtime
+/// module gating is `modules.graph` + `graph.enabled`; the compiled feature
+/// `graph` has no backend crate.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct GraphConfig {
+    /// Graph backend. Only `sql` is implemented in v1.
+    pub backend: String,
+    /// Enables the graph layer when `modules.graph` is also true.
+    pub enabled: bool,
+    /// Default/maximum BFS traversal depth (also clamps per-query requests).
+    pub max_depth: usize,
+    /// Default/maximum fan-out per traversed node (width).
+    pub max_width: usize,
+    /// Default/maximum distinct discovered nodes per traversal (start included).
+    pub max_nodes: usize,
+    /// Default/maximum discovered edges/paths per traversal.
+    pub max_edges: usize,
+}
+
+impl Default for GraphConfig {
+    fn default() -> Self {
+        GraphConfig {
+            backend: "sql".to_string(),
+            enabled: true,
+            max_depth: 4,
+            max_width: 50,
+            max_nodes: 500,
+            max_edges: 1000,
+        }
+    }
+}
+
+impl GraphConfig {
+    /// Effective runtime enablement: both the runtime module switch and the
+    /// graph section switch must be on.
+    pub fn is_enabled(&self, modules: &ModulesConfig) -> bool {
+        modules.graph && self.enabled
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct ModulesConfig {
@@ -926,6 +978,7 @@ impl AppConfig {
         self.validate_ai()?;
         self.validate_kv()?;
         self.validate_vectorizer()?;
+        self.validate_graph()?;
         self.validate_tailer()?;
         self.validate_session_tools()?;
         Ok((driver, bind))
@@ -998,6 +1051,40 @@ impl AppConfig {
                     ));
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Validate the `graph` section (task 24). `ladybug`/`neo4j` are not
+    /// implemented in v1 (spike decision: SQL relations are sufficient), so
+    /// only `sql` is accepted; unsupported values fail fast at startup.
+    fn validate_graph(&self) -> Result<(), ConfigError> {
+        let backend = self.graph.backend.trim();
+        if !matches!(backend, "sql") {
+            return Err(ConfigError::InvalidGraph(format!(
+                "graph.backend \"{}\" is not one of sql (external graph backends are not wired in v1)",
+                self.graph.backend
+            )));
+        }
+        if self.graph.max_depth == 0 {
+            return Err(ConfigError::InvalidGraph(
+                "graph.max_depth must be greater than zero".to_string(),
+            ));
+        }
+        if self.graph.max_width == 0 {
+            return Err(ConfigError::InvalidGraph(
+                "graph.max_width must be greater than zero".to_string(),
+            ));
+        }
+        if self.graph.max_nodes == 0 {
+            return Err(ConfigError::InvalidGraph(
+                "graph.max_nodes must be greater than zero".to_string(),
+            ));
+        }
+        if self.graph.max_edges == 0 {
+            return Err(ConfigError::InvalidGraph(
+                "graph.max_edges must be greater than zero".to_string(),
+            ));
         }
         Ok(())
     }

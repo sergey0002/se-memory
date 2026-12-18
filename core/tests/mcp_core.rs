@@ -1493,6 +1493,7 @@ async fn http_transport_requires_bearer_and_serves_mcp_core_tools() {
             "project_brief",
             "project_recall",
             "search_messages",
+            "semantic_search",
             "session_brief",
             "session_checkpoint",
             "session_expand",

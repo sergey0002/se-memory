@@ -1,6 +1,6 @@
 # Foundation: workspace, конфиг, лог, CLI, bootstrap (задача 01, M0)
 
-**Обновлено:** задача 01 (M0, скелет репозитория); сведения о SQL-слое актуализированы после задачи 02, см. [storage.md](storage.md); задачи 09–11, 13–16 (плагины, AI-очередь/ai_summarizer, MCP core/plugin tools), 18 (сессионный слой/bindings), 19 (JSONL-tailer/протокол сжатия), 21, 23 (модули kv/vectorizer) и 26 (Jira-плагин + polling driver) отражены ниже.
+**Обновлено:** задача 01 (M0, скелет репозитория); сведения о SQL-слое актуализированы после задачи 02, см. [storage.md](storage.md); задачи 09–11, 13–16 (плагины, AI-очередь/ai_summarizer, MCP core/plugin tools), 18 (сессионный слой/bindings), 19 (JSONL-tailer/протокол сжатия), 21, 23 (модули kv/vectorizer), 24 (semantic/graph + SQL relations, спайк Ladybug) и 26 (Jira-плагин + polling driver) отражены ниже.
 Фактическое состояние кода; планы — в `.doc/plan/`, здесь только реализованное
 и явно помеченное нереализованное.
 
@@ -42,7 +42,7 @@
 | `core/src/{transcript,tailer,tool_noise,tokens,session_protocol}.rs` | JSONL-парсер Claude/Codex, polling-tailer с курсорами `core_file_cursors`, tool-noise → `normalized_body`, `TokenEstimator`/salience и HTTP-протокол сжатия (checkpoint/compaction/hook additionalContext); см. [tailer.md](tailer.md). |
 | `tests/cli.rs` | Интеграционные тесты реального бинаря. |
 | `config.yaml` | Конфиг по §17, без секретов (только имена env-переменных). |
-| `core/migrations/{common,sqlite,postgres,mysql}/` | Common core schema (`0001`/`0002` задачи 03, `0003`/`0004` AI-очереди задачи 13, `0005` сессионного слоя задачи 18) и per-backend FTS migrations из задачи 03; раннер миграций реализован в задаче 02. |
+| `core/migrations/{common,sqlite,postgres,mysql}/` | Common core schema (`0001`/`0002` задачи 03, `0003`/`0004` AI-очереди задачи 13, `0005` сессионного слоя задачи 18, `0006` векторов 23, `0007` графовых `relations` 24) и per-backend FTS migrations из задач 03/19; раннер миграций реализован в задаче 02. |
 | `data/`, `logs/`, `plugins/`, `matrix_connectors/` | Runtime-каталоги; в git хранятся только `.gitkeep`, отслеживаемые плагины (`plugins/demo_echo/`, `plugins/ai_summarizer/`, `plugins/jira_connector/`) и `matrix_connectors/telegram/` через negations в `.gitignore`; остальное содержимое не коммитится. Каталоги при необходимости создаёт код (лог — `create_dir_all` родителя). |
 
 Builtin-плагины по аудиту A1 будут жить модулями внутри `core`, а не
@@ -96,13 +96,23 @@ Builtin-плагины по аудиту A1 будут жить модулями
   При включённом `jira` (`reqwest/rustls-no-provider`) ring-провайдер rustls
   устанавливается перед созданием reqwest-клиента в ai, jira и vectorizer.
   Подробности — [kv-vectorizer.md](kv-vectorizer.md).
+- `semantic` (задача 24) = `["vectorizer"]`: `core/src/semantic.rs`
+  компилируется всегда (нормализация/RRF/FTS-fallback без зависимостей),
+  векторный путь (`SemanticRetriever` для `Vectorizer`) — под `cfg`;
+  MCP tool `semantic_search` доступен в core tools всегда и деградирует в
+  FTS (`fts_fallback`); `serve`/`mcp` CLI передают ретривер при
+  `modules.semantic && modules.vectorizer`. `graph = []`: `core/src/graph.rs`
+  под `cfg(feature="graph")`, без бэкенд-крейтов; миграция `relations`
+  common всегда. `cargo tree -e no-dev` без `kuzu`/`ladybug`/`lbug`, default
+  и graph-only без redb/sqlite-vec/qdrant; `semantic,graph` тянет
+  vectorizer/sqlite-vec. Подробности — [semantic-graph.md](semantic-graph.md).
 
 ## Конфиг (`config.yaml`, §17)
 
 Секции: `server` (bind, `server_name` — default `localhost`, три порта, `mcp_bearer_env`), `db` (`driver`,
 `sqlite{path,wal,pool}`, `postgres{url_env,pool}`, `mysql{url_env,pool}`),
-`ai` (enabled, base_url, `api_key_env`, model, `request_timeout_s`, `json_mode`, queue, cache; см. [ai.md](ai.md)), `kv` (`backend: redb`, `path: data/kv.redb`), `vectorizer` (`backend: auto|sqlite-vec|pgvector|qdrant`, `embedding_model`, `request_timeout_s`, `batch_size`, `poll_interval_ms`, `qdrant_url?`, `qdrant_collection`; см. [kv-vectorizer.md](kv-vectorizer.md)), `modules`
-(mcp/kv/vectorizer/semantic/graph/media/graph_backend), `builtin_plugins`
+`ai` (enabled, base_url, `api_key_env`, model, `request_timeout_s`, `json_mode`, queue, cache; см. [ai.md](ai.md)), `kv` (`backend: redb`, `path: data/kv.redb`), `vectorizer` (`backend: auto|sqlite-vec|pgvector|qdrant`, `embedding_model`, `request_timeout_s`, `batch_size`, `poll_interval_ms`, `qdrant_url?`, `qdrant_collection`; см. [kv-vectorizer.md](kv-vectorizer.md)), `graph` (`backend: sql`, `enabled`, `max_depth=4`, `max_width=50`, `max_nodes=500`, `max_edges=1000`; см. [semantic-graph.md](semantic-graph.md)), `modules`
+(mcp/kv/vectorizer/semantic/graph/media; legacy `graph_backend` поле парсится для совместимости), `builtin_plugins`
 (явный opt-in список compiled builtin plugins), `hooks`
 (pre_commit_timeout_ms, default_on_error), `backfill` (cron, batch_pause_ms),
 `logging` (file, level, rotate_mb, keep_files), `tailer` (enabled, poll_interval_ms,
@@ -358,10 +368,12 @@ Ctrl-C/shutdown) покрыты интеграционным smoke с реаль
   `mcp` реализован в задаче 15 (feature `mcp`, rmcp), core tools 11 +
   declarative plugin-tools и проектные фильтры/статистика — в задаче 16,
   session/project MCP-tools (brief/recall/status/notes/checkpoints/summary) —
-  задача 20 ([session-mcp.md](session-mcp.md)), semantic — задача 24; `media` реализован в задаче 25 при
-  `--features media` и `modules.media=true` (см. [media.md](media.md));
-  остальные (`kv`, `vectorizer`, `semantic`, `graph`) — пока feature-флаги
-  и runtime-тогглы конфига (задачи 23/24…).
+  задача 20 ([session-mcp.md](session-mcp.md)), `semantic_search`/`use_vectors`
+  и SQL `graph` (`relations`/`GraphStore`) — задача 24 ([semantic-graph.md](semantic-graph.md));
+  `media` реализован в задаче 25 при `--features media` и `modules.media=true`
+  (см. [media.md](media.md)); `kv`/`vectorizer` — задача 23
+  ([kv-vectorizer.md](kv-vectorizer.md)). Внешний граф (Ladybug/Neo4j) не
+  подключён по решению спайка 24.
 - **Backfill/import orchestration** — backfill API/оркестратор/драйверы/cron
   реализованы задачей 21 ([backfill.md](backfill.md)); Jira polling-коннектор
   (плагин `jira_connector` + builtin driver, feature `jira`) — задача 26
@@ -400,8 +412,9 @@ cron). Проверено: `cargo test --offline --locked --test backfill_jobs`
 `core/src/session_mcp.rs` (детерминированный brief, notes, checkpoints,
 `session_status`/gaps, recall/ranking v1/RRF/diversity, strict budget packing,
 timeline/expand, project_recall/project_brief, `summary_nodes` с AI-lifecycle),
-MCP-регистрация 10 новых tools в `mcp/server.rs` (итого 22 core tool, write
-tools с `readOnlyHint=false`), `AppConfig.session_tools` + валидация и
+MCP-регистрация 10 новых tools в `mcp/server.rs` (итого 22 core tool после
+задачи 20; с `semantic_search` задачи 24 — 23, write tools с
+`readOnlyHint=false`), `AppConfig.session_tools` + валидация и
 корневой `config.yaml`; `session_protocol::{create_agent_checkpoint_with_context,
 rebuild_session_state_with_context, router_with_context}` и tailer fallback
 compaction пересобирают brief/summary_nodes с реальным конфигом и

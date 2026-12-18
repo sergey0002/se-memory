@@ -51,13 +51,22 @@ vectorizer:
   # qdrant_url: http://127.0.0.1:6334
   qdrant_collection: se_memory_messages
 
+# Task 24: graph module over SQL `relations` (source of truth). Ladybug/Kùzu
+# and Neo4j are not wired in v1 after the M6 spike; only backend=sql is valid.
+graph:
+  backend: sql                       # sql (ladybug/neo4j not implemented in v1)
+  enabled: true
+  max_depth: 4
+  max_width: 50
+  max_nodes: 500
+  max_edges: 1000
+
 modules:
   mcp: true
   kv: false
   vectorizer: false
   semantic: false
-  graph: false                       # true -> SQL-relations projection; backend below
-  # graph_backend: sql               # sql | ladybug | neo4j (after M6 validation)
+  graph: false                       # true -> SQL-relations graph module (graph.backend=sql)
   media: true
 
 hooks:

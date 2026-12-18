@@ -178,6 +178,27 @@ pub fn router_with_registry_session_tools_and_ai(
     session_tools: SessionToolsConfig,
     ai_summary: Option<crate::session_mcp::SummaryAiContext>,
 ) -> Router {
+    router_with_registry_session_tools_ai_and_semantic(
+        pool,
+        bearer_token,
+        registry,
+        session_tools,
+        ai_summary,
+        None,
+    )
+}
+
+/// Same as [`router_with_registry_session_tools_and_ai`] plus the optional
+/// semantic vector retriever (task 24). Without a retriever `semantic_search`
+/// and vector-enabled `session_recall` degrade to FTS with fallback markers.
+pub fn router_with_registry_session_tools_ai_and_semantic(
+    pool: Arc<DbPool>,
+    bearer_token: impl Into<String>,
+    registry: PluginToolRegistry,
+    session_tools: SessionToolsConfig,
+    ai_summary: Option<crate::session_mcp::SummaryAiContext>,
+    semantic_retriever: Option<Arc<dyn crate::semantic::SemanticRetriever>>,
+) -> Router {
     let expected: Arc<str> = Arc::from(bearer_token.into());
     let config = StreamableHttpServerConfig::default().with_json_response(true);
     let service_pool = pool.clone();
@@ -186,7 +207,8 @@ pub fn router_with_registry_session_tools_and_ai(
             Ok(
                 ChatSinkMcp::with_registry(service_pool.clone(), registry.clone())
                     .with_session_tools_config(session_tools.clone())
-                    .with_ai_summary_context(ai_summary.clone()),
+                    .with_ai_summary_context(ai_summary.clone())
+                    .with_semantic_retriever(semantic_retriever.clone()),
             )
         },
         Arc::new(LocalSessionManager::default()),
