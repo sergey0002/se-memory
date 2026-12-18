@@ -34,7 +34,11 @@ backend-FTS. Итоговый порядок на чистой SQLite: `0001_com
   API — задача 20), `core_file_cursors` (`source_id,path,device,inode,
   byte_offset,last_uuid,updated_at` — персистентные курсоры tailer’а, аудит
   A5; ядро, без зависимости от optional `kv`).
-- `messages`: `token_count INTEGER NOT NULL DEFAULT 0`, `salience REAL`,
+- `messages`: `token_count INTEGER NOT NULL DEFAULT 0`, `salience` (в common
+  0005 объявлен `REAL`; для PostgreSQL FLOAT4 несовместим с sqlx `f64`,
+  поэтому backend-миграции `00000003_postgres_messages_salience_double.sql` и
+  `00000003_mysql_messages_salience_double.sql` задачи 24 конвертируют колонку
+  в `DOUBLE PRECISION`/`DOUBLE`; SQLite `REAL` — float8 affinity),
   `normalized_body TEXT` (заполнение — задачи 19/20; существующие
   вставки/чтения используют дефолты).
 - Отклонения от буквального DDL (портабельность резервных слов): `trigger`

@@ -36,6 +36,7 @@ const CORE_TOOL_NAMES: &[&str] = &[
     "get_thread",
     "get_project_stats",
     "get_coverage",
+    "semantic_search",
     "list_participants",
     "get_chat_info",
     "session_whoami",

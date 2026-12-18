@@ -1,6 +1,6 @@
 # MCP-сервер, core tools, проекты, plugin-tools и session scope (задачи 15–16, 18, M4)
 
-**Обновлено:** 2026-12-18, задачи 15–16 + 18 (сессионные bindings/scope) + 20 (session/project MCP tools, 22 core tools), ветка `feat/20-session-mcp`.
+**Обновлено:** 2026-12-18, задачи 15–16 + 18 (сессионные bindings/scope) + 20 (session/project MCP tools) + 24 (`semantic_search` и `use_vectors` в recall; 23 core tools), ветка `feat/24-semantic-graph`.
 Фактическое состояние; контракты — `.doc/plan/se-memory/tasks/15-mcp-core-tools.md`
 и `16-projects-stats-plugin-tools.md`, ТЗ §13.2/§15.
 
@@ -66,7 +66,7 @@
   (`serde_json::to_string`), без `structuredContent`/обёрток; ошибки
   аргументов/БД/плагина возвращаются как MCP tool error (`isError`), не паника.
 
-## Core tools (22 шт.: 20 read-only + 2 write session tools; см. также задачу 20)
+## Core tools (23 шт.: 21 read-only + 2 write session tools; см. также задачи 20 и 24)
 
 Лимиты всегда применяются и обрезаются (выше потолка — кламп; `< 1` → 1).
 Время — `origin_server_ts` в мс, фильтры дат включительные. Удалённые
@@ -87,6 +87,7 @@
 | `list_participants` | `chat_id`, `project_id?`, `limit?` ≤ 100 (дефолт 100) | JSON-массив `{id, name, username, bot, role}` из `chat_participants JOIN participants`, порядок `participant_id`; при `project_id` чат должен быть в проекте (иначе `[]`). |
 | `get_chat_info` | `chat_id`, `project_id?` | `{id, source, title, type, topic, archived, last_ts, msg_count, participant_count, cursor, projects}`; `projects` — id из `project_chats`; неизвестный чат/не в проекте → tool error. |
 | `session_whoami` | `session_id?` (игнорируемый hint) | `{bound, scope:{session_id, chat_id, project_id, parent_session_id, harness, agent_kind, status}, binding:{binding_id, transport}}`; скоуп берётся только из binding-токена HTTP/stdio env, без привязки — `{bound:false, scope:null}`. Минимальный introspection задачи 18, полные session-tools — задача 20. |
+| `semantic_search` (задача 24, модуль) | `query`, `project_id?`, `chat_id?`, `k?` ≤ 20 (дефолт 10), `use_vectors?` | `{query, normalized_query, mode:"hybrid"|"fts_fallback", vector_fallback, fallback_reason?, k, rrf_k, fts_fallback, hits:[{event_id, chat_id, project_id, ts, score, source:"fts"|"vector"|"both", fts_rank?, vector_rank?, vector_score?, snippet}]}`; нормализация lowercase/ё→е/стоп-слова (+ FTS-варианты `е↔ё` при промахе), гибрид FTS BM25 + vector kNN (VectorStore 23) и RRF `1/(60+rank)` с дедупом по `event_id`; фильтры project/chat/deleted в SQL (chat_ids allow-list и для vector scope); при выключенном/недоступном векторе, пустом индексе (`empty_index`), нулевых vector-кандидатах (`no_vector_hits`) или ошибке embeddings — FTS-выдача без ошибки с `mode="fts_fallback"`; сниппет ≤ 240 символов, полный текст не отдаётся; read-only hints. Подробности — [semantic-graph.md](semantic-graph.md). |
 
 Курсор канонически `"<origin_server_ts>:<id>"` (id может содержать `:`),
 также принимается JSON-объект `{ts|origin_server_ts, id|event_id|chat_id}`.
@@ -252,7 +253,7 @@
   upgrade сохраняет старую версию/миграции/хуки/старый tool, успешный
   upgrade заменяет tool и применяет миграцию.
 - `tests/cli.rs` (12 тестов): реальный бинарь `se-memory mcp` по stdio
-  отвечает `initialize`/`tools/list` (22 core tool после задачи 20)/`tools/call`,
+  отвечает `initialize`/`tools/list` (23 core tool после задач 20/24)/`tools/call`,
   выходит 0 по EOF; `serve` smoke с bearer.
 - `core/tests/plugins_lifecycle.rs` (24) и `core/tests/demo_plugin.rs` (6)
   проходят; fixture mcp-tool обновлён под обязательный YAML-формат.
@@ -270,9 +271,12 @@
 ## Session MCP tools (задача 20)
 
 Полные session/project tools и движок — в `core/src/session_mcp.rs` и
-[session-mcp.md](session-mcp.md). `tools/list` = 22 core tool (12 из
-15/16/18 + 10 новых); `list_tools/call_tool/get_tool` обрабатывают новые
-tools поверх `resolve_scope` (bindings 18); write tools
+[session-mcp.md](session-mcp.md). `tools/list` = 23 core tool (12 из
+15/16/18 + 10 session/project из 20 + `semantic_search` из 24); `list_tools/call_tool/get_tool`
+обрабатывают session/project tools поверх `resolve_scope` (bindings 18),
+`semantic_search` зарегистрирован через `#[tool]` и читает опциональный
+`semantic_retriever` (`ChatSinkMcp::with_semantic_retriever`, HTTP
+`router_with_registry_session_tools_ai_and_semantic`); write tools
 (`session_note`/`session_checkpoint`) имеют `readOnlyHint=false`, остальные
 read-only. `SessionToolsConfig` (`config.session_tools`, defaults/caps:
 recall 6000, cap 25000, brief max 2000, snippet 500/expand 1200, окно
@@ -280,7 +284,8 @@ summary 40 и т.д.) пробрасывается в `ChatSinkMcp` через s
 (`router_with_registry_session_tools_and_ai`, `run_stdio_with_registry_stdio_and_config`),
 а `SummaryAiContext` (очередь 13 + plugins_dir) — в HTTP/stdio/session-protocol/tailer
 для AI-пути `summary_nodes` (при disabled AI — детерминированный `model=NULL`).
-`plugin_tools::CORE_TOOL_NAMES` расширен всеми новыми именами. `session_*`
+`plugin_tools::CORE_TOOL_NAMES` расширен всеми новыми именами, включая
+`semantic_search` (задача 24). `session_*`
 без session scope возвращают MCP tool error; `project_*` доступны
 session-bound в пределах своего project и global bearer с явным
 `project_id`. Тесты `core/tests/session_mcp.rs` (21 + 2 ignored-бенча, включая
@@ -294,7 +299,10 @@ latency/RAM; детали замеров — [session-mcp.md](session-mcp.md).
 ## Что НЕ реализовано
 
 - Session-tools реализованы задачей 20 ([session-mcp.md](session-mcp.md)); leases P2 (`session_lease_*`) не реализованы; AI-путь summary_nodes через очередь 13 подключён (результат сохраняется в `summary_nodes`), при disabled AI — детерминированный fallback.
-- `semantic_search`, graph tools — задача 24.
+- `semantic_search` и `use_vectors` в `session_recall`/`project_recall`
+  реализованы задачей 24 ([semantic-graph.md](semantic-graph.md)); graph
+  MCP-tools (`graph_neighbors`/knowledge-плагин) — задача 27; отдельного
+  MCP tool поверх `SqlGraphStore` в v1 нет (публичный Rust API).
 - `normalized_body`-выборка для сниппетов сессионных сообщений — задача 19
   (до неё используется `text_body`).
 - Наполнение `gaps` в `get_coverage` остаётся `[]` (задача 21 реализовала jobs/курсоры и cron gap-fill, но поле ответа не расширяла; см. [backfill.md](backfill.md)).

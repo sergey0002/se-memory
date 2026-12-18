@@ -19,6 +19,8 @@ pub mod builtin_plugins;
 pub mod cli;
 pub mod config;
 pub mod db;
+#[cfg(feature = "graph")]
+pub mod graph;
 pub mod hooks;
 pub mod importers;
 pub mod ingest;
@@ -36,6 +38,7 @@ pub mod plugin_tools;
 pub mod plugins;
 pub mod projects;
 pub mod repo;
+pub mod semantic;
 pub mod session_mcp;
 pub mod session_protocol;
 pub mod sessions;
@@ -73,9 +76,20 @@ pub use repo::{
     Hit, MessageFilters, Repository, SearchFilters, SearchMatch, SearchOutcome, SearchProvider,
 };
 
+#[cfg(feature = "graph")]
+pub use graph::{
+    Edge, EdgeRecord, GraphError, GraphNode, GraphPath, GraphQuery, GraphStore, SqlGraphStore,
+    TraverseDirection, store_from_config,
+};
+pub use semantic::{
+    FusedHit, SemanticError, SemanticRetriever, SemanticSearchRequest, SemanticVectorFilter,
+    SemanticVectorHit, normalize_query, normalize_query_text, normalize_text, rrf_fuse,
+    semantic_search,
+};
 pub use session_mcp::{
-    SessionMcpError, project_brief, project_recall, rebuild_brief, rebuild_summary_nodes,
-    session_brief, session_expand, session_note, session_recall, session_status, session_timeline,
+    SessionMcpError, project_brief, project_recall, project_recall_with_retriever, rebuild_brief,
+    rebuild_summary_nodes, session_brief, session_expand, session_note, session_recall,
+    session_recall_with_retriever, session_status, session_timeline,
 };
 pub use session_protocol::{
     CompactionInput, ProtocolError, create_agent_checkpoint, create_pre_compact_checkpoint,

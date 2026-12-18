@@ -234,7 +234,10 @@ scope/locks.
 - AI-очередь и воркеры, реальная постановка `ai_enqueue` реализованы задачей
   13 (`core/src/ai_queue.rs`, см. [ai.md](ai.md)); без подключённой `AiQueue`
   вызов возвращает `ApiError::Config`.
-- Модули `kv` (`KvStore`) и `graph` (`GraphStore`) — задачи 23/24; API отдаёт
+- Модули `kv` (`KvStore`, задача 23) и SQL-граф (`crate::graph::GraphStore`,
+  задача 24, [semantic-graph.md](semantic-graph.md)) реализованы; placeholder
+  трейт `plugin_api::GraphStore::neighbors` (задача 24/27) пока отдельный и
+  подключается к knowledge-плагину в задаче 27; API отдаёт
   `None` без инъекции.
 - Реестр/исполнение declarative plugin MCP-tools реализован задачей 16 в
   отдельном модуле `core/src/plugin_tools.rs` поверх этого движка (свой SQL-

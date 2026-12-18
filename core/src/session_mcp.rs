@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use crate::config::SessionToolsConfig;
 use crate::db::{DbError, DbPool, Dialect};
 use crate::repo::{self, RepoError, SearchFilters, SearchProvider};
+use crate::semantic::{self, SemanticRetriever, SemanticVectorFilter};
 use crate::sessions::{AgentSession, SessionError, SessionRegistry, SessionScope};
 use crate::tokens::{HeuristicTokenEstimator, TokenEstimator};
 
@@ -1564,6 +1565,11 @@ pub struct RecallRequest {
     pub kinds: Option<Vec<String>>,
     pub from_ts: Option<i64>,
     pub to_ts: Option<i64>,
+    /// Opt-in vector participant for the RRF ranking (task 24). `None`/`false`
+    /// keeps the existing FTS+recency behavior; `Some(true)` attempts vector
+    /// retrieval via the supplied retriever and silently falls back to FTS on
+    /// unavailable/error with an explicit `vector_mode` marker.
+    pub use_vectors: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -1580,6 +1586,8 @@ struct RankedItem {
 struct ScopedRanking {
     items: Vec<RankedItem>,
     fallback: bool,
+    vector_mode: Option<&'static str>,
+    vector_fallback_reason: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -2138,10 +2146,78 @@ async fn rank_scope(
     req: &RecallRequest,
     cfg: &SessionToolsConfig,
     max_snippet_chars: usize,
+    retriever: Option<&dyn SemanticRetriever>,
 ) -> Result<ScopedRanking, SessionMcpError> {
     let query = req.query.trim();
     let (fts_hits, fallback) = fts_ranked_hits(pool, target, query, req, cfg).await?;
     let fts_rank: HashMap<String, usize> = fts_hits.into_iter().collect();
+    let mut vector_rank: HashMap<String, usize> = HashMap::new();
+    let mut vector_mode: Option<&'static str> = None;
+    let mut vector_fallback_reason: Option<&'static str> = None;
+    if req.use_vectors == Some(true) && !query.is_empty() {
+        vector_mode = Some("fts_fallback");
+        if let Some(retriever) = retriever {
+            if retriever.index_is_empty().await {
+                vector_fallback_reason = Some("empty_index");
+            } else {
+                let normalized = semantic::normalize_query_text(query);
+                let normalized = if normalized.is_empty() {
+                    query.to_string()
+                } else {
+                    normalized
+                };
+                let filter = match &target.chats {
+                    Some(chats) => {
+                        let mut chat_ids: Vec<String> = chats.iter().cloned().collect();
+                        chat_ids.sort();
+                        SemanticVectorFilter {
+                            chat_id: if chat_ids.len() == 1 {
+                                Some(chat_ids[0].clone())
+                            } else {
+                                None
+                            },
+                            chat_ids: Some(chat_ids),
+                            project_id: None,
+                        }
+                    }
+                    None => SemanticVectorFilter {
+                        chat_id: None,
+                        chat_ids: None,
+                        project_id: target.project_id.clone(),
+                    },
+                };
+                match retriever
+                    .retrieve(&normalized, cfg.recall_candidate_limit as usize, filter)
+                    .await
+                {
+                    Ok(hits) if hits.is_empty() => {
+                        vector_fallback_reason = Some("no_vector_hits");
+                    }
+                    Ok(hits) => {
+                        for hit in hits {
+                            if vector_rank.contains_key(&hit.event_id) {
+                                continue;
+                            }
+                            let rank = vector_rank.len() + 1;
+                            vector_rank.insert(hit.event_id, rank);
+                        }
+                        vector_mode = Some("hybrid");
+                    }
+                    Err(error) => {
+                        vector_fallback_reason = Some("provider_error");
+                        tracing::warn!(
+                            plugin = "core",
+                            module = "semantic",
+                            error = %error,
+                            "session recall vector retrieval failed; using FTS fallback"
+                        );
+                    }
+                }
+            }
+        } else {
+            vector_fallback_reason = Some("vector_unavailable");
+        }
+    }
     let recent = recent_candidate_ids(pool, target, req, cfg).await?;
     let decisions = decision_candidate_ids(pool, target, req, cfg).await?;
     let pinned_events = pinned_evidence_ids(pool, target).await?;
@@ -2153,6 +2229,7 @@ async fn rank_scope(
         .cloned()
         .collect::<Vec<_>>()
         .into_iter()
+        .chain(vector_rank.keys().cloned().collect::<Vec<_>>())
         .chain(recent)
         .chain(decisions)
         .chain(pinned_events.iter().cloned())
@@ -2191,8 +2268,10 @@ async fn rank_scope(
         let is_pinned_event = pinned_events.contains(&row.event_id);
         let is_decision = row.kind == "decision" || row.role == "decision";
         let has_query = !query.is_empty();
+        let has_vector = vector_rank.contains_key(&row.event_id);
         if has_query
             && !fts_rank.contains_key(&row.event_id)
+            && !has_vector
             && !is_pinned_event
             && !is_decision
             && !token_overlap(&row.body, query)
@@ -2205,13 +2284,21 @@ async fn rank_scope(
             1.0 / 60.0
         } else if token_overlap(&row.body, query) {
             1.0 / 360.0
+        } else if has_vector {
+            // Pure vector hit: no lexical contribution, only the vector RRF term.
+            0.0
         } else {
             // Pinned/decision fallback: keep a small deterministic base so
             // these still outrank nothing but never drown FTS matches.
             1.0 / 1200.0
         };
-        // RRF(BM25, vector=0): vector term degenerates to 0 until task 24.
-        let rrf = fts_component;
+        let vector_component = vector_rank
+            .get(&row.event_id)
+            .map(|rank| 1.0 / (60.0 + *rank as f64))
+            .unwrap_or(0.0);
+        // RRF(BM25, vector): the vector term is 0 unless use_vectors=true and
+        // the retriever succeeded (task 24).
+        let rrf = fts_component + vector_component;
         let age_ms = reference_ts.saturating_sub(row.ts).max(0) as f64;
         let half_life_ms = 7.0 * 24.0 * 3600.0 * 1000.0;
         let recency_decay = (0.5_f64.powf(age_ms / half_life_ms)).max(0.05);
@@ -2284,7 +2371,24 @@ async fn rank_scope(
         item.duplicate_key = None;
     }
     let _ = candidate_count;
-    Ok(ScopedRanking { items, fallback })
+    Ok(ScopedRanking {
+        items,
+        fallback,
+        vector_mode,
+        vector_fallback_reason,
+    })
+}
+
+fn insert_vector_extras(extras: &mut Map<String, Value>, ranking: &ScopedRanking) {
+    if let Some(mode) = ranking.vector_mode {
+        extras.insert("vector_mode".into(), json!(mode));
+        if mode == "fts_fallback" {
+            extras.insert("vector_fallback".into(), json!(true));
+        }
+        if let Some(reason) = ranking.vector_fallback_reason {
+            extras.insert("vector_fallback_reason".into(), json!(reason));
+        }
+    }
 }
 
 fn build_recall_value(
@@ -2544,6 +2648,16 @@ pub async fn session_recall(
     req: RecallRequest,
     cfg: &SessionToolsConfig,
 ) -> Result<Value, SessionMcpError> {
+    session_recall_with_retriever(pool, scope, req, cfg, None).await
+}
+
+pub async fn session_recall_with_retriever(
+    pool: &DbPool,
+    scope: &SessionScope,
+    req: RecallRequest,
+    cfg: &SessionToolsConfig,
+    retriever: Option<&dyn SemanticRetriever>,
+) -> Result<Value, SessionMcpError> {
     let requested = req
         .budget_tokens
         .unwrap_or(cfg.default_recall_budget_tokens);
@@ -2573,18 +2687,33 @@ pub async fn session_recall(
     let (ranking, mut scope_label, mut scope_extended, suggestion) = match requested_scope {
         ScopeKind::Auto => {
             let target = resolve_target(pool, scope, ScopeKind::Session, None).await?;
-            let session_rank =
-                rank_scope(pool, &target, &req, cfg, cfg.max_snippet_chars as usize).await?;
+            let session_rank = rank_scope(
+                pool,
+                &target,
+                &req,
+                cfg,
+                cfg.max_snippet_chars as usize,
+                retriever,
+            )
+            .await?;
             let session_hits = session_rank.items.len();
             let project_available = scope.project_id.is_some();
             if session_hits < cfg.auto_project_fallback_min_hits as usize && project_available {
                 let ptarget = resolve_target(pool, scope, ScopeKind::Project, None).await?;
-                let project_rank =
-                    rank_scope(pool, &ptarget, &req, cfg, cfg.max_snippet_chars as usize).await?;
+                let project_rank = rank_scope(
+                    pool,
+                    &ptarget,
+                    &req,
+                    cfg,
+                    cfg.max_snippet_chars as usize,
+                    retriever,
+                )
+                .await?;
                 let mut extras_local = Map::new();
                 extras_local.insert("fallback".into(), json!(project_rank.fallback));
                 extras_local.insert("scope_extended".into(), json!(true));
                 extras_local.insert("requested_scope".into(), json!("auto"));
+                insert_vector_extras(&mut extras_local, &project_rank);
                 extras_local.insert(
                     "suggestion".into(),
                     json!("few session hits; project fallback applied"),
@@ -2609,6 +2738,7 @@ pub async fn session_recall(
             extras.insert("fallback".into(), json!(session_rank.fallback));
             extras.insert("scope_extended".into(), json!(false));
             extras.insert("requested_scope".into(), json!("auto"));
+            insert_vector_extras(&mut extras, &session_rank);
             if project_available {
                 extras.insert(
                     "suggestion".into(),
@@ -2619,9 +2749,17 @@ pub async fn session_recall(
         }
         kind => {
             let target = resolve_target(pool, scope, kind, None).await?;
-            let ranking =
-                rank_scope(pool, &target, &req, cfg, cfg.max_snippet_chars as usize).await?;
+            let ranking = rank_scope(
+                pool,
+                &target,
+                &req,
+                cfg,
+                cfg.max_snippet_chars as usize,
+                retriever,
+            )
+            .await?;
             extras.insert("fallback".into(), json!(ranking.fallback));
+            insert_vector_extras(&mut extras, &ranking);
             if matches!(kind, ScopeKind::Project | ScopeKind::Global) {
                 extras.insert("scope_extended".into(), json!(true));
                 extras.insert("outside_session_scope".into(), json!(true));
@@ -2671,6 +2809,17 @@ pub async fn project_recall(
     project_id: Option<&str>,
     req: RecallRequest,
     cfg: &SessionToolsConfig,
+) -> Result<Value, SessionMcpError> {
+    project_recall_with_retriever(pool, scope, project_id, req, cfg, None).await
+}
+
+pub async fn project_recall_with_retriever(
+    pool: &DbPool,
+    scope: Option<&SessionScope>,
+    project_id: Option<&str>,
+    req: RecallRequest,
+    cfg: &SessionToolsConfig,
+    retriever: Option<&dyn SemanticRetriever>,
 ) -> Result<Value, SessionMcpError> {
     let requested = req
         .budget_tokens
@@ -2736,13 +2885,22 @@ pub async fn project_recall(
         priority: 0.6,
         sessions: project_sessions(pool, &project_id).await?,
     };
-    let ranking = rank_scope(pool, &target, &req, cfg, cfg.max_snippet_chars as usize).await?;
+    let ranking = rank_scope(
+        pool,
+        &target,
+        &req,
+        cfg,
+        cfg.max_snippet_chars as usize,
+        retriever,
+    )
+    .await?;
     let mut extras = Map::new();
     extras.insert("scope_extended".into(), json!(true));
     extras.insert("outside_session_scope".into(), json!(true));
     extras.insert("project_id".into(), json!(project_id));
     extras.insert("explicit_project_scope".into(), json!(true));
     extras.insert("fallback".into(), json!(ranking.fallback));
+    insert_vector_extras(&mut extras, &ranking);
     let mut overview = None;
     if budget >= 10_000 {
         if let Some(scope) = scope {

@@ -424,11 +424,16 @@ fn mcp_stdio_with_session_env(
                 .map_err(|error| format!("invalid stdio session binding: {error}"))?;
             Some(stdio_session)
         };
-        crate::mcp::ChatSinkMcp::run_stdio_with_registry_stdio_and_config(
+        #[cfg(feature = "semantic")]
+        let semantic_retriever = build_semantic_retriever(&pool, &config);
+        #[cfg(not(feature = "semantic"))]
+        let semantic_retriever: Option<Arc<dyn crate::semantic::SemanticRetriever>> = None;
+        crate::mcp::ChatSinkMcp::run_stdio_with_registry_stdio_config_and_semantic(
             Arc::new(pool),
             registry,
             stdio_session,
             config.session_tools.clone(),
+            semantic_retriever,
         )
         .await
     });
@@ -437,6 +442,38 @@ fn mcp_stdio_with_session_env(
         Err(error) => {
             eprintln!("error: {error}");
             1
+        }
+    }
+}
+
+/// Query-only semantic vector retriever for MCP stdio (task 24): needs both
+/// `modules.semantic` and `modules.vectorizer`; any init error degrades to
+/// FTS fallback instead of failing the MCP server start.
+#[cfg(all(feature = "semantic", feature = "mcp"))]
+fn build_semantic_retriever(
+    pool: &crate::db::DbPool,
+    config: &AppConfig,
+) -> Option<Arc<dyn crate::semantic::SemanticRetriever>> {
+    if !config.modules.semantic || !config.modules.vectorizer {
+        return None;
+    }
+    match crate::vectorizer::Vectorizer::from_config(
+        pool.clone(),
+        config,
+        &crate::config::env_lookup,
+    ) {
+        Ok(vectorizer) => {
+            let retriever: Arc<dyn crate::semantic::SemanticRetriever> = Arc::new(vectorizer);
+            Some(retriever)
+        }
+        Err(error) => {
+            tracing::warn!(
+                plugin = "core",
+                module = "semantic",
+                error = %error,
+                "semantic vector retriever unavailable; semantic_search uses FTS fallback"
+            );
+            None
         }
     }
 }
@@ -596,7 +633,7 @@ fn serve(config_path: &std::path::Path) -> i32 {
     // Task 23: optional vectorizer worker + post-commit wake hook. Compiled
     // only with a vectorizer sub-feature; runtime-enabled by modules.vectorizer.
     #[cfg(feature = "vectorizer-base")]
-    let vectorizer_worker = if config.modules.vectorizer {
+    let (vectorizer_worker, _vectorizer_handle) = if config.modules.vectorizer {
         match crate::vectorizer::Vectorizer::from_config(
             pool.clone(),
             &config,
@@ -606,7 +643,7 @@ fn serve(config_path: &std::path::Path) -> i32 {
                 let vectorizer = Arc::new(vectorizer);
                 crate::vectorizer::register_vectorizer_hook(&hooks, vectorizer.clone());
                 let _enter = runtime.enter();
-                Some(vectorizer.start_worker())
+                (Some(vectorizer.start_worker()), Some(vectorizer))
             }
             Err(error) => {
                 eprintln!("error: failed to initialize vectorizer: {error}");
@@ -614,8 +651,20 @@ fn serve(config_path: &std::path::Path) -> i32 {
             }
         }
     } else {
-        None
+        (None, None)
     };
+    #[cfg(all(feature = "mcp", feature = "semantic"))]
+    let semantic_retriever: Option<Arc<dyn crate::semantic::SemanticRetriever>> =
+        if config.modules.semantic && config.modules.vectorizer {
+            _vectorizer_handle.clone().map(|vectorizer| {
+                let retriever: Arc<dyn crate::semantic::SemanticRetriever> = vectorizer;
+                retriever
+            })
+        } else {
+            None
+        };
+    #[cfg(all(feature = "mcp", not(feature = "semantic")))]
+    let semantic_retriever: Option<Arc<dyn crate::semantic::SemanticRetriever>> = None;
     #[cfg(feature = "ai")]
     let ai_queue = Arc::new(crate::ai_queue::AiQueue::from_config(
         pool.clone(),
@@ -851,12 +900,13 @@ fn serve(config_path: &std::path::Path) -> i32 {
     );
     #[cfg(feature = "mcp")]
     let mcp_app = mcp_bearer.map(|token| {
-        crate::mcp::http::router_with_registry_session_tools_and_ai(
+        crate::mcp::http::router_with_registry_session_tools_ai_and_semantic(
             shared_pool.clone(),
             token,
             plugin_tool_registry.clone(),
             config.session_tools.clone(),
             ai_summary_context.clone(),
+            semantic_retriever.clone(),
         )
     });
     let tailer_config = config.tailer.clone();

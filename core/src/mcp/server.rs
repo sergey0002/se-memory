@@ -24,11 +24,12 @@ use crate::mcp::tools::{
     self, GetChatInfoParams, GetContextParams, GetCoverageParams, GetMessagesParams,
     GetProjectStatsParams, GetThreadParams, ListChatsParams, ListParticipantsParams,
     ListProjectsParams, ListSourcesParams, ProjectBriefParams, ProjectRecallParams,
-    SearchMessagesParams, SessionBriefParams, SessionCheckpointParams, SessionExpandParams,
-    SessionNoteParams, SessionRecallParams, SessionResumeParams, SessionStatusParams,
-    SessionTimelineParams, ToolError,
+    SearchMessagesParams, SemanticSearchParams, SessionBriefParams, SessionCheckpointParams,
+    SessionExpandParams, SessionNoteParams, SessionRecallParams, SessionResumeParams,
+    SessionStatusParams, SessionTimelineParams, ToolError,
 };
 use crate::plugin_tools::PluginToolRegistry;
+use crate::semantic::SemanticRetriever;
 use crate::sessions::{SessionError, SessionRegistry, SessionScope, StdioSessionEnv};
 
 const SESSION_WHOAMI_TOOL: &str = "session_whoami";
@@ -40,6 +41,7 @@ pub struct ChatSinkMcp {
     stdio_session: Option<StdioSessionEnv>,
     session_tools: SessionToolsConfig,
     ai_summary: Option<crate::session_mcp::SummaryAiContext>,
+    semantic_retriever: Option<Arc<dyn SemanticRetriever>>,
 }
 
 impl ChatSinkMcp {
@@ -50,6 +52,7 @@ impl ChatSinkMcp {
             stdio_session: None,
             session_tools: SessionToolsConfig::default(),
             ai_summary: None,
+            semantic_retriever: None,
         }
     }
 
@@ -61,6 +64,7 @@ impl ChatSinkMcp {
             stdio_session: None,
             session_tools: SessionToolsConfig::default(),
             ai_summary: None,
+            semantic_retriever: None,
         }
     }
 
@@ -77,6 +81,7 @@ impl ChatSinkMcp {
             stdio_session,
             session_tools: SessionToolsConfig::default(),
             ai_summary: None,
+            semantic_retriever: None,
         }
     }
 
@@ -93,6 +98,17 @@ impl ChatSinkMcp {
         ai_summary: Option<crate::session_mcp::SummaryAiContext>,
     ) -> Self {
         self.ai_summary = ai_summary;
+        self
+    }
+
+    /// Attach the optional purely-query semantic vector retriever (task 24).
+    /// When absent `semantic_search`/vector-enabled `session_recall` degrade to
+    /// FTS with explicit fallback markers.
+    pub fn with_semantic_retriever(
+        mut self,
+        retriever: Option<Arc<dyn SemanticRetriever>>,
+    ) -> Self {
+        self.semantic_retriever = retriever;
         self
     }
 
@@ -144,8 +160,28 @@ impl ChatSinkMcp {
         stdio_session: Option<StdioSessionEnv>,
         session_tools: SessionToolsConfig,
     ) -> Result<(), String> {
+        Self::run_stdio_with_registry_stdio_config_and_semantic(
+            pool,
+            plugin_tools,
+            stdio_session,
+            session_tools,
+            None,
+        )
+        .await
+    }
+
+    /// Serve stdio with explicit session tool budgets and optional semantic
+    /// vector retriever (task 24).
+    pub async fn run_stdio_with_registry_stdio_config_and_semantic(
+        pool: Arc<DbPool>,
+        plugin_tools: PluginToolRegistry,
+        stdio_session: Option<StdioSessionEnv>,
+        session_tools: SessionToolsConfig,
+        semantic_retriever: Option<Arc<dyn SemanticRetriever>>,
+    ) -> Result<(), String> {
         let server = Self::with_registry_and_stdio(pool, plugin_tools, stdio_session)
-            .with_session_tools_config(session_tools);
+            .with_session_tools_config(session_tools)
+            .with_semantic_retriever(semantic_retriever);
         let service = server
             .serve(rmcp::transport::stdio())
             .await
@@ -200,13 +236,15 @@ impl ChatSinkMcp {
                         kinds: params.kinds,
                         from_ts: params.from_ts,
                         to_ts: params.to_ts,
+                        use_vectors: params.use_vectors,
                     };
-                    crate::session_mcp::project_recall(
+                    crate::session_mcp::project_recall_with_retriever(
                         &self.pool,
                         scope,
                         params.project_id.as_deref(),
                         request,
                         cfg,
+                        self.semantic_retriever.as_deref(),
                     )
                     .await
                     .map_err(|error| error.to_string())
@@ -245,8 +283,16 @@ impl ChatSinkMcp {
                     kinds: params.kinds,
                     from_ts: params.from_ts,
                     to_ts: params.to_ts,
+                    use_vectors: params.use_vectors,
                 };
-                crate::session_mcp::session_recall(&self.pool, scope, request, cfg).await
+                crate::session_mcp::session_recall_with_retriever(
+                    &self.pool,
+                    scope,
+                    request,
+                    cfg,
+                    self.semantic_retriever.as_deref(),
+                )
+                .await
             }
             "session_timeline" => {
                 let params = parse_tool_args::<SessionTimelineParams>(arguments)?;
@@ -579,6 +625,26 @@ impl ChatSinkMcp {
     ) -> Result<String, String> {
         Self::render(tools::get_project_stats(&self.pool, params).await)
     }
+
+    #[tool(
+        name = "semantic_search",
+        description = "Hybrid semantic search (FTS BM25 + vector kNN, normalized query, RRF fusion) returning compact ranked hits with score/source/snippet; k clamped to 20; degrades to FTS with mode=fts_fallback when vectors are disabled or unavailable.",
+        annotations(
+            title = "Semantic search",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn semantic_search(
+        &self,
+        Parameters(params): Parameters<SemanticSearchParams>,
+    ) -> Result<String, String> {
+        Self::render(
+            tools::semantic_search(&self.pool, params, self.semantic_retriever.as_deref()).await,
+        )
+    }
 }
 
 const SESSION_TOOL_NAMES: &[&str] = &[
@@ -658,7 +724,8 @@ fn session_tool_definitions() -> Vec<Tool> {
             "scope": {"type": "string", "enum": ["session", "subtree", "project", "global", "auto"]},
             "kinds": {"type": "array", "items": {"type": "string"}},
             "from_ts": {"type": "integer"},
-            "to_ts": {"type": "integer"}
+            "to_ts": {"type": "integer"},
+            "use_vectors": {"type": "boolean", "description": "Enable hybrid vector participant; falls back to FTS with marker."}
         }),
         &["query"],
         true,
@@ -744,7 +811,8 @@ fn session_tool_definitions() -> Vec<Tool> {
             "budget_tokens": {"type": "integer", "minimum": 1},
             "kinds": {"type": "array", "items": {"type": "string"}},
             "from_ts": {"type": "integer"},
-            "to_ts": {"type": "integer"}
+            "to_ts": {"type": "integer"},
+            "use_vectors": {"type": "boolean", "description": "Enable hybrid vector participant; falls back to FTS with marker."}
         }),
         &["query"],
         true,

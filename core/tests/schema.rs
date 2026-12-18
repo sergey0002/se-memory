@@ -241,6 +241,37 @@ async fn run_repository_checks(pool: &DbPool, verify_search: bool, test_fallback
             .await
             .unwrap()
     );
+    // Task 24 review: salience must decode as Option<f64> on all dialects
+    // (PostgreSQL REAL=FLOAT4 was incompatible with sqlx-postgres f64).
+    pool.execute(&format!(
+        "UPDATE messages SET salience = 0.75 WHERE event_id = '{event_id}'"
+    ))
+    .await
+    .unwrap();
+    let salience: Option<f64> = match pool {
+        DbPool::Sqlite(sqlite) => {
+            sqlx::query_scalar("SELECT salience FROM messages WHERE event_id = ?")
+                .bind(&event_id)
+                .fetch_one(sqlite)
+                .await
+                .unwrap()
+        }
+        DbPool::Postgres(pg) => {
+            sqlx::query_scalar("SELECT salience FROM messages WHERE event_id = $1")
+                .bind(&event_id)
+                .fetch_one(pg)
+                .await
+                .unwrap()
+        }
+        DbPool::MySql(mysql) => {
+            sqlx::query_scalar("SELECT salience FROM messages WHERE event_id = ?")
+                .bind(&event_id)
+                .fetch_one(mysql)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(salience, Some(0.75));
     let stored = repo.get_message(&event_id).await.unwrap().unwrap();
     assert_eq!(stored.text_body.as_deref(), Some(body.as_str()));
     assert_eq!(
@@ -406,7 +437,7 @@ async fn sqlite_schema_repositories_fts_and_fallback() {
     let config = sqlite_config(&dir.join("schema.sqlite"));
     let pool = db::connect_with_env(&config, &|_| None).await.unwrap();
     let applied = db::migrate(&pool, &migration_dir()).await.unwrap();
-    assert_eq!(applied.len(), 8);
+    assert_eq!(applied.len(), 9);
     assert_eq!(
         applied,
         [
@@ -416,6 +447,7 @@ async fn sqlite_schema_repositories_fts_and_fallback() {
             "0004_common_ai_queue_locks.sql",
             "0005_common_session_memory.sql",
             "0006_common_embeddings.sql",
+            "0007_common_relations.sql",
             "00000001_sqlite_messages_fts.sql",
             "00000002_sqlite_messages_fts_normalized.sql",
         ]
@@ -431,12 +463,12 @@ async fn sqlite_schema_repositories_fts_and_fallback() {
         unreachable!()
     };
     let tables: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('projects','sources','chats','participants','chat_participants','project_chats','project_sources','project_participants','events','messages','files','attachments','reactions','mentions','core_transactions','core_plugins','core_plugin_migrations','core_plugin_dependencies','core_ai_tasks','core_ai_active_dedup','core_ai_cache','core_backfill_jobs','core_hook_failures','core_appservices','core_send_txns','core_media_map','agent_sessions','session_bindings','compaction_events','session_state','session_notes','session_checkpoints','summary_nodes','session_leases','core_file_cursors','core_embedding_cache','core_embeddings','core_vector_index_meta')",
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('projects','sources','chats','participants','chat_participants','project_chats','project_sources','project_participants','events','messages','files','attachments','reactions','mentions','core_transactions','core_plugins','core_plugin_migrations','core_plugin_dependencies','core_ai_tasks','core_ai_active_dedup','core_ai_cache','core_backfill_jobs','core_hook_failures','core_appservices','core_send_txns','core_media_map','agent_sessions','session_bindings','compaction_events','session_state','session_notes','session_checkpoints','summary_nodes','session_leases','core_file_cursors','core_embedding_cache','core_embeddings','core_vector_index_meta','relations')",
     )
     .fetch_one(sqlite)
     .await
     .unwrap();
-    assert_eq!(tables, 38);
+    assert_eq!(tables, 39);
     let message_schema: String =
         sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type='table' AND name='messages'")
             .fetch_one(sqlite)
@@ -449,6 +481,17 @@ async fn sqlite_schema_repositories_fts_and_fallback() {
             .await
             .unwrap();
     assert_eq!(rowid_fk, 1);
+    let relation_schema: String =
+        sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type='table' AND name='relations'")
+            .fetch_one(sqlite)
+            .await
+            .unwrap();
+    assert!(
+        relation_schema
+            .to_uppercase()
+            .contains("WEIGHT DOUBLE PRECISION"),
+        "relations.weight must be DOUBLE PRECISION for PG/MySQL/SQLite compatibility: {relation_schema}"
+    );
     run_repository_checks(&pool, true, true).await;
 
     pool.close().await;
