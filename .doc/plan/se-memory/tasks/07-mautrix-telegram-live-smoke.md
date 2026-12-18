@@ -2,6 +2,33 @@
 
 **Этап:** M1 · **Порядок:** 7 · **Зависит от:** 05, 06 · **Закрывает:** критерий M1
 
+## Прогресс 2026-12-19 (стенд подготовлен, live-логин ещё заблокирован)
+
+- Выбран maintained bridgev2 Go: `mautrix/telegram` **`v0.2612.0`** (`mautrix-telegram
+  v26.12`, sha256 `e5311399…b97c2b`), пин и `cs_calls` — в `driver.yaml`.
+  Legacy Python mautrix-telegram не используется.
+- Добавлен `matrix_connectors/telegram/stand/` (`prepare.sh`, `run.sh`,
+  `config.bridge.yaml`, `README.md`): скачивание бинаря с проверкой sha256,
+  генерация `config.yaml`/`registration.yaml` штатной командой `-g` в
+  `tmp/telegram-stand/` (каталоги `0700`, файлы `0600`), sink-конфиг с
+  `connectors_dir` в `tmp/`, `encryption.allow: false`, `homeserver.address:
+  http://127.0.0.1:8080`, `domain: localhost`.
+- Фактический старт моста против sink (без Telegram-логина): все стартовые
+  CS-вызовы 200 — `versions`, `register` (`m.login.application_service`),
+  `account/whoami`, `appservice/{id}/ping`, `media/config`,
+  `profile/displayname`, `profile/avatar_url` (аватар отключён пустым
+  `appservice.bot.avatar`, иначе bridge скачивает mxc-аватар и получает 404).
+  Для этого в shim добавлены `whoami`, `media/config`, `avatar_url` (задача 06
+  дореализована по логу моста) и тест
+  `hs_shim.rs::bridge_startup_contract_whoami_media_config_and_avatar`.
+- **Не выполнено (блокер):** реальный тестовый Telegram-аккаунт. В
+  `tmp/telegram-stand.env` пока заглушки `TG_API_ID`/`TG_API_HASH`/`TG_PHONE`
+  (my.telegram.org ранее отдавал `Too many attempts`). Поэтому live-логин,
+  сообщение из Telegram, эдит/удаление, повтор txn на рестарте моста, замер
+  RAM/time и CS-вызовы этапа логина/порталов — все ещё не проверены; чекбоксы
+  ниже не отмечены. Нужно вписать реальные значения в
+  `tmp/telegram-stand.env` и выполнить `stand/prepare.sh` + `stand/run.sh`.
+
 ## Цель
 
 Доказать, что sink работает с реальным мостом: логин, portal-комната, live-сообщенияTelegram → `events`+`messages`. Попутно собрать фактический список CS-вызовов моста и дозакрыть shim (06).

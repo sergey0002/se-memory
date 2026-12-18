@@ -743,3 +743,157 @@ async fn download_with_invalid_media_rows_returns_matrix_404() {
         assert_eq!(response_json(response).await["errcode"], "M_NOT_FOUND");
     }
 }
+
+#[tokio::test]
+async fn bridge_startup_contract_whoami_media_config_and_avatar() {
+    let dir = test_dir("bridge-startup");
+    let pool = Arc::new(setup_pool(&dir).await);
+    add_appservice(&pool).await;
+    let app = router_with_files_dir(pool.clone(), "localhost", dir.join("data/files"));
+
+    // GET /account/whoami: bridgev2 calls this right after /register.
+    let whoami_unauth = app
+        .clone()
+        .oneshot(
+            Request::get("/_matrix/client/v3/account/whoami")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(whoami_unauth.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        response_json(whoami_unauth).await["errcode"],
+        "M_UNKNOWN_TOKEN"
+    );
+
+    let whoami_default = app
+        .clone()
+        .oneshot(authenticated_request(
+            "GET",
+            "/_matrix/client/v3/account/whoami",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(whoami_default.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(whoami_default).await["user_id"],
+        "@bridge:localhost"
+    );
+
+    let whoami_namespaced = app
+        .clone()
+        .oneshot(authenticated_request(
+            "GET",
+            "/_matrix/client/v3/account/whoami?user_id=%40alice%3Alocalhost",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        response_json(whoami_namespaced).await["user_id"],
+        "@alice:localhost"
+    );
+
+    let whoami_forbidden = app
+        .clone()
+        .oneshot(authenticated_request(
+            "GET",
+            "/_matrix/client/v3/account/whoami?user_id=%40mallory%3Alocalhost",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(whoami_forbidden.status(), StatusCode::FORBIDDEN);
+
+    // GET /_matrix/client/v1/media/config: m.upload.size advertises the shim limit.
+    let media_config = app
+        .clone()
+        .oneshot(authenticated_request(
+            "GET",
+            "/_matrix/client/v1/media/config?user_id=%40bridge%3Alocalhost",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(media_config.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(media_config).await["m.upload.size"],
+        20 * 1024 * 1024
+    );
+    let media_config_unauth = app
+        .clone()
+        .oneshot(
+            Request::get("/_matrix/client/v1/media/config")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(media_config_unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // avatar_url: GET reports no avatar (mxc:// media is not mirrored), PUT
+    // accepts a string/null value for the bot profile without persisting it.
+    let avatar_get = app
+        .clone()
+        .oneshot(authenticated_request(
+            "GET",
+            "/_matrix/client/v3/profile/%40bridge%3Alocalhost/avatar_url",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(avatar_get.status(), StatusCode::OK);
+    assert_eq!(response_json(avatar_get).await, json!({}));
+    let avatar_forbidden = app
+        .clone()
+        .oneshot(authenticated_request(
+            "GET",
+            "/_matrix/client/v3/profile/%40mallory%3Alocalhost/avatar_url",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(avatar_forbidden.status(), StatusCode::FORBIDDEN);
+    let avatar_put = app
+        .clone()
+        .oneshot(authenticated_request(
+            "PUT",
+            "/_matrix/client/v3/profile/%40bridge%3Alocalhost/avatar_url",
+            Body::from(r#"{"avatar_url":"mxc://localhost/abc"}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(avatar_put.status(), StatusCode::OK);
+    let avatar_put_clear = app
+        .clone()
+        .oneshot(authenticated_request(
+            "PUT",
+            "/_matrix/client/v3/profile/%40bridge%3Alocalhost/avatar_url",
+            Body::from(r#"{"avatar_url":null}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(avatar_put_clear.status(), StatusCode::OK);
+    let avatar_put_bad_type = app
+        .clone()
+        .oneshot(authenticated_request(
+            "PUT",
+            "/_matrix/client/v3/profile/%40bridge%3Alocalhost/avatar_url",
+            Body::from(r#"{"avatar_url":123}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(avatar_put_bad_type.status(), StatusCode::BAD_REQUEST);
+    let avatar_put_bad_json = app
+        .clone()
+        .oneshot(authenticated_request(
+            "PUT",
+            "/_matrix/client/v3/profile/%40bridge%3Alocalhost/avatar_url",
+            Body::from("{"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(avatar_put_bad_json.status(), StatusCode::BAD_REQUEST);
+}

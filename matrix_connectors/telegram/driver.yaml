@@ -1,8 +1,6 @@
 # Backfill control mode understood by se-memory core (spec §12.1/§21.3).
-# Task 28: no live Telegram/mautrix stand exists in this environment, so the
-# bridge image/version is NOT falsely pinned here; pin it on the task 07 stand
-# (choose either the Go bridgev2 or the legacy Python mautrix-telegram image
-# after checking its CS API call log against core/src/sink/matrix_cs.rs).
+# Task 07: the bridge is pinned to maintained Go bridgev2; live Telegram
+# login/message flow is still blocked on a real test account (see limitations).
 source_id: telegram_main
 mode: config_only
 limitation: >-
@@ -11,12 +9,41 @@ limitation: >-
   toggling it later cannot retroactively export existing rooms. Arbitrary-period
   backfill over existing rooms requires an importer driver (task 22:
   telegram-desktop export). In config_only mode the core returns an explicit
-  UnsupportedMode error rather than pretending to backfill. Live verification
-  is blocked on the task 07 stand.
+  UnsupportedMode error rather than pretending to backfill. The pinned bridge
+  starts against the local HS-shim, but the live Telegram login/message smoke
+  is still blocked on test-account credentials (tmp/telegram-stand.env).
 limitations:
   - "FR-2.5: mautrix backfill only before the first login; no retroactive history"
-  - "live mautrix-telegram/Telegram smoke not executed (task 07 stand)"
-  - "no E2EE: bridge config must keep encryption.allow=false (HS-shim is plaintext)"
+  - "live Telegram login/message smoke not executed (needs real test account credentials; startup against sink verified)"
+  - "no E2EE: bridge config keeps encryption.allow=false (HS-shim is plaintext)"
+  - "profile avatars (mxc) are not mirrored by the HS-shim; stand disables bot avatar update"
 bridge:
   kind: mautrix-telegram
-  version: "not pinned in this environment — pin Go bridgev2 or legacy Python on the task 07 stand"
+  variant: bridgev2-go
+  upstream: https://github.com/mautrix/telegram
+  version: v0.2612.0
+  binary_version: "mautrix-telegram v26.12 (go1.27.5)"
+  sha256_amd64: e531139934eecac58e7286f5534d99e52864d7a5e987660e4177500972b97c2b
+  stand: matrix_connectors/telegram/stand/
+  config:
+    homeserver_url: http://127.0.0.1:8080
+    homeserver_domain: localhost
+    appservice_id: telegram-as
+    appservice_port: 29318
+    encryption_allow: false
+# CS API calls observed from the pinned bridge against the local sink.
+# Verified at bridge startup (2026-12-19, debug log of v0.2612.0). Calls made
+# during Telegram login / portal creation / live messages are still pending
+# credentials; do not treat the list below as the complete live contract.
+cs_calls:
+  startup_verified:
+    - "GET /_matrix/client/versions -> 200"
+    - "POST /_matrix/client/v3/register (m.login.application_service, username=telegrambot; first run only) -> 200"
+    - "GET /_matrix/client/v3/account/whoami?user_id=@telegrambot:localhost -> 200"
+    - "POST /_matrix/client/v1/appservice/telegram-as/ping (HS->AS connectivity check) -> 200"
+    - "GET /_matrix/client/v1/media/config -> 200"
+    - "GET/PUT /_matrix/client/v3/profile/@telegrambot:localhost/displayname -> 200"
+    - "GET/PUT /_matrix/client/v3/profile/@telegrambot:localhost/avatar_url -> 200 (bot avatar disabled in stand config)"
+  pending_live:
+    - "Telegram login flow (bridge management room / provisioning API), sync long-poll"
+    - "portal room creation/state events, ghost profile updates, media upload/download, messages edits/redactions"

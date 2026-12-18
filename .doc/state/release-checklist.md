@@ -1,6 +1,6 @@
 # Чек-лист приёмки v1 (ТЗ §20, M1–M7) — задача 28
 
-**Дата:** 2026-12-18 · **Ветка:** `feat/28-hardening` (main `bab74ff` + задачи 01–27, кроме живой 07).
+**Дата:** 2026-12-19 · **Ветка:** `main` (`954a81f`, задачи 01–28); задача 07 — стенд и старт моста проверены, live-логин ожидает креды.
 Методика замеров и проверок — [release-hardening.md](release-hardening.md); контракт —
 `.doc/plan/se-memory/tasks/28-release-hardening-v1.md`. Обозначения: ✅ выполнено и проверено;
 ⚠️ выполнено на локальных/мок-стендах, live-часть — в Known issues; ❌ не входит/не реализовано.
@@ -10,8 +10,8 @@
 | Критерий ТЗ §20 | Статус | Доказательство / ссылка |
 |---|---|---|
 | sqlx 3 драйвера, миграции | ✅ | `core/src/db.rs`, `core/tests/db_integration.rs` (env-gated PG/MySQL), `core/tests/schema.rs`; драйверы всегда в бинаре; миграции common + per-backend в `core/migrations/`. Живые PG/MySQL локально не запускались — CI job `test-db`. |
-| appservice-приём + HS-shim | ⚠️ (B проверено, A гейт открыт) | `core/src/sink/matrix_cs.rs` (CS send/state/register/media/profile/sync, `as_token` + namespace, `?user_id`, real-token `registration.yaml` 0600/без symlink), `core/tests/cs_ingest.rs` (8), `core/tests/hs_shim.rs` (4); реальный `serve` smoke: `/_matrix/client/versions` 200 на loopback. **Фаза A задачи 06 (спайк по логам живого моста, `cs_calls` в `driver.yaml`) не выполнена** — Known issue (стенд 07, `hs-shim.md`). |
-| TG-сообщение → `events` + `messages` за <50 мс | ⚠️ | Локальный CS HTTP путь: 2000 сообщений через реальный sink за 6.58 с (≈3.3 мс/сообщение в среднем при 8-way concurrency), `events=2000/messages=2000` (release-замер в state). **Живой mautrix-telegram/Telegram (задача 07) не проверялся — Known issue (нет стенда).** |
+| appservice-приём + HS-shim | ⚠️ (B и старт моста проверены, live TG-гейт открыт) | `core/src/sink/matrix_cs.rs` (CS send/state/register/whoami/media-config/profile/avatar/sync, `as_token` + namespace, `?user_id`, real-token `registration.yaml` 0600/без symlink), `core/tests/cs_ingest.rs` (8), `core/tests/hs_shim.rs` (5); реальный `serve` smoke: `/_matrix/client/versions` 200 на loopback; **стенд 07:** пин mautrix-telegram `v0.2612.0` (bridgev2 Go), штатный `-g` registration, старт моста против sink — все стартовые CS-вызовы 200 (список в `driver.yaml`). **Живой TG-логин/сообщение не выполнены** — нет кредов (`tmp/telegram-stand.env`), Known issue. |
+| TG-сообщение → `events` + `messages` за <50 мс | ⚠️ | Локальный CS HTTP путь: 2000 сообщений через реальный sink за 6.58 с (≈3.3 мс/сообщение в среднем при 8-way concurrency), `events=2000/messages=2000` (release-замер в state). **Живой mautrix-telegram/Telegram (задача 07) не проверялся — Known issue: мост стартует против sink, но логин в TG ждёт реальный тестовый аккаунт.** |
 | Повтор txn → без дублей | ✅ | `core/tests/cs_ingest.rs` (idempotent send txn, повторный txnId/event_id, state/reaction/mentions), ручной прогон: 10 повторных txnId не изменили `events=2000/messages=2000`. |
 | RAM ≤30 МБ (SQLite idle) | ✅ | Release `serve`: idle RSS median **16.82 МБ** (контрольный запуск `scripts/rss_smoke.sh`: 25 × `ps -o rss=`, warm-up 2 с, 17 224 КБ; ручной прогон 17.61 МБ); пик на батче 2000 CS: **23.05 МБ** (`VmHWM`/`ru_maxrss`, ручной 23.31 МБ). Скрипт и методика — [release-hardening.md](release-hardening.md). |
 | Переключение sqlite↔pg↔mysql конфигом без правки кода | ✅ (конфиг/CI) | `db.driver` в `config.yaml`; все три sqlx-бэкенда компилируются всегда (`foundation.md`), `db_integration.rs`/`schema.rs` env-gated smoke; CI `.github/workflows/ci.yml` job `test-db` ×3. Локально живой PG/MySQL не поднимался. |
@@ -54,7 +54,7 @@
 | Выгрузка за период идемпотентна при повторе | ✅ | `importers.rs` (повторный импорт inserted=0/skipped=N для всех трёх), `backfill_jobs.rs` (повторный диапазон/checkpoint), `tests/cli.rs` повторный `import` на восстановленной БД `inserted=0 skipped=8`. |
 | Чекпоинт возобновляет | ✅ | `backfill_jobs.rs` (interrupt/resume, курсор `batch:n`, `chats.backfill_cursor`), `importers/driver.rs` `batch:<n>`. |
 | Provenance `live|backfill|import` различим | ✅ | `core/src/ingest.rs` `provenance`, тесты `ingest.rs`, `importers.rs`, `backfill_jobs.rs`; `get_provenance`/coverage/stats учитывают. |
-| Живой mautrix/Telegram и реальные экспорты | ⚠️ Known issue | Задача 07 стенд не поднимался; `driver.yaml` `mode: config_only` + FR-2.5 ограничение (backfill до первого логина); **гейт фазы A задачи 06 (`cs_calls` лог не записан, см. `.doc/state/hs-shim.md`/`tasks/06-hs-shim-and-media-cas.md`) открыт**; реальные архивы не проверялись. |
+| Живой mautrix/Telegram и реальные экспорты | ⚠️ Known issue | Стенд 07 подготовлен (`matrix_connectors/telegram/stand/`, пин mautrix-telegram `v0.2612.0`), мост стартует против sink — все стартовые CS-вызовы 200 и записаны в `driver.yaml` (`cs_calls.startup_verified`); **live TG-логин/сообщение и вызовы этапа логина не проверены — нет реального тестового аккаунта** (`tmp/telegram-stand.env` с заглушками). `driver.yaml` `mode: config_only` + FR-2.5 ограничение (backfill до первого логина); реальные экспорты не проверялись. |
 
 ## M6 — Отключаемые модули
 
@@ -78,7 +78,7 @@
 
 ## Сводка Known issues (не выдавать за выполненное)
 
-1. **M1 live:** живой mautrix-telegram/Telegram smoke и пин версии моста — задача 07 (блокер стенда); **гейт спайка фазы A задачи 06 (`cs_calls` не записан)** тоже открыт до стенда; реальное время TG→события <50 мс не измерено (локальный CS-путь укладывается).
+1. **M1 live:** живой mautrix-telegram/Telegram smoke — стенд 07 подготовлен и пин `v0.2612.0` проверен (мост стартует против sink, стартовые `cs_calls` в `driver.yaml`), но **live TG-логин/сообщение и вызовы этапа логина не выполнены** — нет реальных `TG_API_ID`/`TG_API_HASH`/`TG_PHONE` в `tmp/telegram-stand.env`; реальное время TG→события <50 мс не измерено (локальный CS-путь укладывается).
 2. **Живые внешние системы:** PostgreSQL/MySQL (только env-gated CI), Qdrant/pgvector, Jira/HTTPS, LLM/эмбеддинги — не проверялись локально; PG-партиционирование >10M отложено до живого PG-бенчмарка.
 3. **Функциональные границы v1:** нет federation/E2EE/UI; backfill mautrix до первого логина; multi-project knowledge — только первый проект; leases P2; cross-encoder; внешний граф Ladybug/Neo4j; media video duration/транскрипция/ffmpeg; CLI `backfill` — заглушка; PG/MySQL backup — документированные команды, не CLI; webhook Jira.
 4. **Инфраструктура/среда:** `/usr/bin/time` и `sqlite3` CLI отсутствуют — использованы эквивалентные `VmHWM`/`ru_maxrss` и Rust/sqlx `VACUUM INTO`; `cargo metadata --offline` неполон из-за Windows/Redox-only `bitflags 1.3.2` — лицензии собраны из crate-манифестов с явной пометкой пробела.

@@ -1,0 +1,43 @@
+# Minimal bridgev2 config template for the pinned mautrix-telegram stand.
+# `stand/prepare.sh` substitutes __API_ID__, __API_HASH__ and __STAND_DIR__,
+# then runs `mautrix-telegram -g` which expands defaults and writes the
+# generated as_token/hs_token back into the local (0600) copy in tmp/.
+# Secrets (api_id/api_hash/tokens) are never committed.
+
+network:
+    api_id: __API_ID__
+    api_hash: __API_HASH__
+
+database:
+    type: sqlite3-fk-wal
+    uri: file:__STAND_DIR__/bridge/mautrix.db?_txlock=immediate
+
+homeserver:
+    # Our sink: server.bind:appservice_port from the repo config.yaml.
+    address: http://127.0.0.1:8080
+    domain: localhost
+    software: standard
+
+appservice:
+    address: http://127.0.0.1:29318
+    hostname: 127.0.0.1
+    port: 29318
+    id: telegram-as
+    bot:
+        username: telegrambot
+        # Empty = leave avatar as-is. The HS-shim does not mirror mxc:// media,
+        # so the default mxc avatar would cause a failing download request.
+        avatar: ""
+    # Filled by `-g` (registration generation).
+    as_token: ""
+    hs_token: ""
+
+bridge:
+    permissions:
+        "*": user
+        "localhost": admin
+
+# Audit X-B4: the HS-shim is plaintext; the bridge must not enable E2EE.
+encryption:
+    allow: false
+    default: false

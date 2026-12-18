@@ -267,13 +267,18 @@ api_port=8085 mcp_port=8090`), SIGINT → строка shutdown, код 0.
 
 ## Тесты
 
-Актуальный полный прогон после задачи 28 (2026-12-18, ветка `feat/28-hardening`,
-`--offline --locked`, CARGO_TARGET_DIR=`tmp/shared-target`):
+Актуальный полный прогон после задачи 28 и стенда задачи 07 (2026-12-19, `main`
++ подготовка 07, `--offline --locked`, `CARGO_TARGET_DIR=target`):
 
-- `cargo test --offline --locked --quiet` (default `ai+mcp+jira`) — **469 passed, 5 ignored,
-  0 failed**; `cargo test --offline --locked --quiet --features media` — **489 passed,
+- `cargo test --offline --locked --quiet` (default `ai+mcp+jira`) — **470 passed, 5 ignored,
+  0 failed**; `cargo test --offline --locked --quiet --features media` — **490 passed,
   5 ignored, 0 failed**; `cargo test --offline --locked --release --quiet` — **469 passed,
-  5 ignored, 0 failed**.
+  5 ignored, 0 failed** (release-прогон выполнен после задачи 28; +1 тест задачи 07 в
+  release не перезапускался).
+- Задача 07 (стартовая часть): +1 тест
+  `hs_shim.rs::bridge_startup_contract_whoami_media_config_and_avatar` (`whoami`,
+  `media/config`, `avatar_url` PUT/GET, namespace/sender-правила) и реализация этих
+  маршрутов в `matrix_cs.rs` под фактические вызовы mautrix-telegram v0.2612.0.
 - Учтены новые тесты задачи 28 (с учётом ревью-исправлений): `core/tests/release_hardening.rs` —
   15 passed + 3 ignored perf-бенча (loopback bind/non-loopback bearer, URL secrets,
   registration 0600/0400/оба placeholder/mixed/missing hs_token/symlink, DDL-guard регрессии,
@@ -283,7 +288,7 @@ api_port=8085 mcp_port=8090`), SIGINT → строка shutdown, код 0.
   (1000 сообщений после рестарта); +1 unit `backup::tests` (manifest/path validation);
   +2 unit `importers::common::tests` (sanitize); +1 CLI
   `backup_and_restore_cli_roundtrip_sqlite_and_cas`; +20 media-тестов/юнитов при `--features media`
-  (483 → 489 после +6 новых default-тестов). Ignored: 3 бенча `release_hardening` (synthetic
+  (483 → 489 после +6 новых default-тестов; затем +1 тест 07 → 490). Ignored: 3 бенча `release_hardening` (synthetic
   batch ingest, SQLite scale 10k/100k, multi-project JOIN vs materialized) + 2 bench-теста
   `session_mcp`.
 - `cargo fmt --all -- --check` и `cargo clippy --offline --locked --all-targets -- -D warnings`
