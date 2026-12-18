@@ -3539,6 +3539,39 @@ pub async fn project_brief(
             }
         }
     }
+    // Important facts from the optional knowledge_extractor plugin (task 27).
+    // When the plugin is absent, disabled or uninstalled the table is not
+    // queried and summary nodes / the empty placeholder remain as before.
+    if crate::knowledge::knowledge_plugin_active(pool).await {
+        let sql = format!(
+            "SELECT fact_id, kind, fact_text, summary, event_id FROM knowledge_extractor_facts WHERE project_id = {} ORDER BY created_at DESC, fact_id ASC LIMIT 5",
+            ph(dialect, 1)
+        );
+        let rows: Vec<(String, String, String, Option<String>, String)> = fetch_all_tup!(
+            pool,
+            &sql,
+            (String, String, String, Option<String>, String),
+            [&project_id]
+        );
+        for (fact_id, kind, fact_text, summary, event_id) in rows {
+            let body = summary
+                .as_deref()
+                .map(clean_line)
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| clean_line(&fact_text));
+            if !body.is_empty() {
+                fact_lines.push(format!(
+                    "- [{}] {} [fact:{}] [event:{}]",
+                    kind,
+                    truncate_chars(&body, 400),
+                    fact_id,
+                    event_id
+                ));
+                references.push(format!("fact:{fact_id}"));
+                references.push(format!("event:{event_id}"));
+            }
+        }
+    }
     // Summary nodes (project + session level) become important facts and
     // recent changes.
     if let Ok(nodes) = project_overview_nodes(pool, &project_id).await {

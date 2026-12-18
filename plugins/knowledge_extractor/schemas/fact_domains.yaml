@@ -1,0 +1,13 @@
+# Many-to-many fact <-> domain link (insert-if-absent). Both ids and
+# project_id are computed by the core pipeline from trusted context.
+table: knowledge_extractor_fact_domains
+on_conflict: ignore
+conflict_key: [fact_id, domain_id]
+validation:
+  type: object
+  additionalProperties: false
+mapping:
+  fact_id: {from: context, key: fact_id, type: text, required: true}
+  domain_id: {from: context, key: domain_id, type: text, required: true}
+  project_id: {from: context, key: project_id, type: text, required: true}
+  created_at: {from: system, key: now_iso, type: text}

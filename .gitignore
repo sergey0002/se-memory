@@ -13,6 +13,8 @@
 !/plugins/ai_summarizer/**
 !/plugins/jira_connector/
 !/plugins/jira_connector/**
+!/plugins/knowledge_extractor/
+!/plugins/knowledge_extractor/**
 /matrix_connectors/*
 !/matrix_connectors/.gitkeep
 !/matrix_connectors/telegram/

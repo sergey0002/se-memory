@@ -1,6 +1,6 @@
 # Core schema, repositories, and search (задача 03, M1)
 
-**Обновлено:** 2026-12-18, задачи 03–05 + 13 (поля/локи AI-очереди, миграции 0003–0004) + 16 (проектные привязки/статистика) + 18 (сессионный слой, миграция 0005) + 19 (FTS-миграции 00000002) + 21 (backfill store) + 23 (векторные/кэш-таблицы, миграция 0006) + 24 (графовые рёбра `relations`, миграция 0007), ветка `feat/24-semantic-graph`.
+**Обновлено:** 2026-12-19, задачи 03–05 + 13 (поля/локи AI-очереди, миграции 0003–0004) + 16 (проектные привязки/статистика) + 18 (сессионный слой, миграция 0005) + 19 (FTS-миграции 00000002) + 21 (backfill store) + 23 (векторные/кэш-таблицы, миграция 0006) + 24 (графовые рёбра `relations`, миграция 0007) + 27 (плагинные таблицы knowledge_extractor — вне core-миграций, stats/brief требуют все 4 таблицы), ветка `feat/27-knowledge`.
 Фактическое состояние реализации; roadmap — `.doc/plan/se-memory/`.
 
 ## Миграции и таблицы
@@ -174,3 +174,15 @@ UNIQUE(source_id, external_id), без изменения DDL (см.
 - Тесты: `core/tests/mcp_projects.rs` (пересчёт single/multi/none, hook,
   фильтры, stats vs ручной SQL, бюджет). Решение §21.4 — оставляем JOIN,
   `message_projects` не материализуем (замер на синтетике — задача 28).
+
+## Плагинные таблицы knowledge_extractor (задача 27)
+
+- В core-миграции не входят: 4 таблицы создаются `install.sql` плагина
+  `knowledge_extractor` (`knowledge_extractor_domains/facts/fact_domains/
+  relations`) и удаляются только `uninstall.sql` (prefix-guard AST проверяет
+  таблицы/индексы с префиксом плагина). Поэтому счётчик core-таблиц
+  `schema.rs` (39) не меняется. Детали DDL (self-FK иерархии доменов,
+  `UNIQUE(project_id, domain_key)`, `facts.event_id/event_ts/prompt_hash`,
+  polymorphic relations с `evidence_event_id NOT NULL` и natural UNIQUE,
+  индексы с префиксом `knowledge_extractor_`) — в
+  [knowledge-extractor.md](knowledge-extractor.md).

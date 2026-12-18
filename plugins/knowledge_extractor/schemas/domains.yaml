@@ -1,0 +1,29 @@
+# Row schema for normalized knowledge domains. The core pipeline normalizes
+# names (trim/lowercase/ё->е/collapse spaces) and computes a deterministic
+# domain_id/domain_key per (project_id, normalized name), so repeated batches
+# and different letter cases upsert the same row instead of creating clones.
+table: knowledge_extractor_domains
+on_conflict: upsert
+conflict_key: [domain_id]
+# Repeated batches must not erase existing hierarchy/description or creation
+# time: created_at is never rewritten; parent_id/description update only when
+# a non-NULL value is supplied (missing/null preserves the stored value).
+preserve_columns: [created_at]
+coalesce_columns: [parent_id, description]
+validation:
+  type: object
+  required: [name]
+  additionalProperties: false
+  properties:
+    name: {type: string, minLength: 1}
+    parent_id: {type: [string, "null"]}
+    description: {type: [string, "null"]}
+mapping:
+  domain_id: {from: context, key: domain_id, type: text, required: true}
+  project_id: {from: context, key: project_id, type: text, required: true}
+  name: {path: "$.name", type: text, required: true}
+  domain_key: {from: context, key: domain_key, type: text, required: true}
+  parent_id: {path: "$.parent_id", type: text}
+  description: {path: "$.description", type: text}
+  created_at: {from: system, key: now_iso, type: text}
+  updated_at: {from: system, key: now_iso, type: text}

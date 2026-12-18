@@ -1,0 +1,36 @@
+# Row schema for a single extracted fact. The fact_id and all identifiers
+# (project_id, chat_id, event_id, author_id, model, prompt_hash) come from the
+# trusted per-row TaskContext built by the core pipeline; the model only
+# supplies text/summary/kind/confidence/source_indices.
+table: knowledge_extractor_facts
+on_conflict: upsert
+conflict_key: [fact_id]
+validation:
+  type: object
+  required: [text, source_indices]
+  additionalProperties: false
+  properties:
+    text: {type: string, minLength: 1}
+    summary: {type: [string, "null"]}
+    kind: {type: string, enum: [fact, decision, task]}
+    confidence: {type: [number, "null"], minimum: 0.0, maximum: 1.0}
+    source_indices:
+      type: array
+      minItems: 1
+      items: {type: integer, minimum: 0}
+mapping:
+  fact_id: {from: context, key: fact_id, type: text, required: true}
+  project_id: {from: context, key: project_id, type: text, required: true}
+  chat_id: {from: context, key: chat_id, type: text}
+  event_id: {from: context, key: event_id, type: text, required: true}
+  kind: {path: "$.kind", type: text, transform: "default:fact"}
+  fact_text: {path: "$.text", type: text, required: true}
+  summary: {path: "$.summary", type: text}
+  confidence: {path: "$.confidence", type: real}
+  author_id: {from: context, key: author_id, type: text}
+  source_indices: {path: "$.source_indices", type: json, required: true, transform: json_encode}
+  event_ts: {from: context, key: event_ts, type: bigint}
+  model: {from: context, key: model, type: text}
+  prompt_hash: {from: context, key: prompt_hash, type: text}
+  created_at: {from: system, key: now_iso, type: text}
+  updated_at: {from: system, key: now_iso, type: text}

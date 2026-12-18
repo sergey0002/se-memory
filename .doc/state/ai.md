@@ -450,3 +450,39 @@ VARCHAR. Таблицы задачи 03 (`core_ai_tasks`, `core_ai_active_dedup`
 - TLS/HTTPS-транспорт: `reqwest` собран без TLS-фич (endpoint §11.1
   локальный HTTP); при необходимости внешнего HTTPS — отдельное решение с
   добавлением TLS-стека.
+
+## Knowledge extraction pipeline (задача 27)
+
+- `mapper_context` задачи 13 дополнен `prompt_hash` из `TaskRow`/request
+  (нужен facts-схеме knowledge_extractor; существующие схемы его игнорируют).
+- `handle_hook_event`/`tick_cron` отдают приоритет effective-config `mode`
+  над дефолтом hook YAML (`mode` в yaml — fallback), поэтому per-source/chat/
+  project override `mode` применяется; плагины без config `mode` сохраняют
+  прежнее поведение.
+- Для multi-project чата задача очереди берёт только первый гидрированный
+  `project_id` (`project_ids[0]`); knowledge-плагин наследует это ограничение
+  (фанаута по проектам нет).
+- Cache-hit путь `serve_cache_hit` выполняет валидацию/pipeline-запись (или
+  обычный `insert_mapped_in_tx`) и `pending→done` в одной TX; ошибка
+  откатывает задачу/строки, удаляет cache-entry и возвращает ошибку enqueue
+  (следующая попытка идёт через модель), поэтому `done` без данных не
+  остаётся. Валидный cache-hit переписывает строки из кэша и переиспользует
+  существующую done-задачу без HTTP.
+- При `result_schema` с `CompiledSchema::pipeline() == Some("knowledge_graph")`
+  `apply_and_finish` (и cache-hit путь `apply_mapped_result`) вместо
+  одиночного `insert_mapped` вызывает `Tx::apply_knowledge_document`:
+  валидация `schemas/extraction.yaml` → `Tx::fetch_domain_hierarchy` +
+  `knowledge::normalize_document_with_existing` (индексы батча→
+  `event_id`/sender/ts, нормализация доменов с учётом существующей
+  БД-иерархии, лимиты из effective config плагина, детерминированные id) →
+  запись каждой строки
+  через `insert_mapped_in_tx` в той же TX задачи (`domains`, `facts`,
+  `fact_domains`, `relations`). Ошибки валидации/индексов →
+  `ApiError::SchemaValidation` → retry/backoff→failed без частичных строк;
+  невалидный JSON модели — как в задаче 14.
+- После успешного коммита (включая cache-hit) `AiQueue` при
+  `cfg(feature="graph")` и `modules.graph && graph.enabled` дублирует рёбра
+  через `SqlGraphStore::upsert_edge` (best-effort: ошибка `warn`-лог, задача
+  остаётся `done`); без graph feature/config SQL plugin relations —
+  единственный граф. Подробности и тесты — [knowledge-extractor.md](
+  knowledge-extractor.md).

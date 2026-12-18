@@ -610,7 +610,7 @@ impl ChatSinkMcp {
 
     #[tool(
         name = "get_project_stats",
-        description = "Get project contribution stats (participants, characters, first/last activity, top chats) for an optional inclusive time range; deleted messages are excluded.",
+        description = "Get project contribution stats (participants with additive knowledge facts/decisions/tasks when the knowledge_extractor plugin is installed and enabled, characters, first/last activity, top chats) for an optional inclusive time range; deleted messages are excluded.",
         annotations(
             title = "Get project stats",
             read_only_hint = true,

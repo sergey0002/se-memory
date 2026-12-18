@@ -349,6 +349,19 @@ struct RawSchema {
     conflict_key: Vec<String>,
     validation: serde_yaml::Value,
     mapping: BTreeMap<String, RawMapping>,
+    /// Optional core result pipeline handling a multi-table document instead
+    /// of a single row insert (task 27: `knowledge_graph`). Ordinary schemas
+    /// leave this unset and keep the single-row mapper behavior.
+    #[serde(default)]
+    pipeline: Option<String>,
+    /// Columns excluded from the ON CONFLICT/ON DUPLICATE KEY UPDATE set
+    /// (for example `created_at` must not be rewritten on repeated upserts).
+    #[serde(default)]
+    preserve_columns: Vec<String>,
+    /// Nullable columns updated as `COALESCE(new, existing)` on upsert so
+    /// missing/NULL values never wipe previously stored data.
+    #[serde(default)]
+    coalesce_columns: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -386,6 +399,9 @@ pub struct CompiledSchema {
     conflict_key: Vec<String>,
     validator: jsonschema::Validator,
     mapping: BTreeMap<String, ColumnMapping>,
+    pipeline: Option<String>,
+    preserve_columns: BTreeSet<String>,
+    coalesce_columns: BTreeSet<String>,
 }
 
 impl fmt::Debug for CompiledSchema {
@@ -419,6 +435,22 @@ impl CompiledSchema {
 
     pub fn columns(&self) -> Vec<&str> {
         self.mapping.keys().map(String::as_str).collect()
+    }
+
+    /// Optional declarative document pipeline name (task 27).
+    pub fn pipeline(&self) -> Option<&str> {
+        self.pipeline.as_deref()
+    }
+
+    /// Validate a model JSON document against this schema's JSON Schema and
+    /// return the parsed value (string fence stripping included). Used by the
+    /// core knowledge pipeline before any mapper writes.
+    pub fn validate_document(&self, input: &Value) -> Result<Value, ApiError> {
+        let parsed = parse_model_json(input)?;
+        self.validator
+            .validate(&parsed)
+            .map_err(|error| ApiError::SchemaValidation(error.to_string()))?;
+        Ok(parsed)
     }
 }
 
@@ -572,6 +604,53 @@ fn compile_schema(
             "on_conflict: upsert requires a non-empty conflict_key".into(),
         ));
     }
+    if let Some(pipeline) = raw.pipeline.as_deref()
+        && pipeline != "knowledge_graph"
+    {
+        return Err(invalid(format!(
+            "unknown schema pipeline '{pipeline}' (expected knowledge_graph)"
+        )));
+    }
+    let validate_upsert_columns = |field: &str, columns: &[String]| -> Result<(), ApiError> {
+        let mut seen = HashSet::new();
+        for column in columns {
+            if !valid_identifier(column) {
+                return Err(invalid(format!(
+                    "{field} column '{column}' is not a valid SQL identifier"
+                )));
+            }
+            if !mapping.contains_key(column) {
+                return Err(invalid(format!(
+                    "{field} column '{column}' is not present in mapping"
+                )));
+            }
+            if raw.conflict_key.iter().any(|key| key == column) {
+                return Err(invalid(format!(
+                    "{field} column '{column}' must not be part of conflict_key"
+                )));
+            }
+            if !seen.insert(column.clone()) {
+                return Err(invalid(format!(
+                    "{field} contains duplicate column '{column}'"
+                )));
+            }
+        }
+        if !columns.is_empty() && raw.on_conflict != OnConflict::Upsert {
+            return Err(invalid(format!(
+                "{field} is only supported with on_conflict: upsert"
+            )));
+        }
+        Ok(())
+    };
+    validate_upsert_columns("preserve_columns", &raw.preserve_columns)?;
+    validate_upsert_columns("coalesce_columns", &raw.coalesce_columns)?;
+    for column in &raw.coalesce_columns {
+        if raw.preserve_columns.iter().any(|item| item == column) {
+            return Err(invalid(format!(
+                "column '{column}' cannot be both preserved and coalesced on upsert"
+            )));
+        }
+    }
     Ok(CompiledSchema {
         name: name.to_string(),
         table: raw.table,
@@ -579,6 +658,9 @@ fn compile_schema(
         conflict_key: raw.conflict_key,
         validator,
         mapping,
+        pipeline: raw.pipeline,
+        preserve_columns: raw.preserve_columns.into_iter().collect(),
+        coalesce_columns: raw.coalesce_columns.into_iter().collect(),
     })
 }
 
@@ -1327,7 +1409,10 @@ fn append_conflict_clause<DB: sqlx::Database>(
         .mapping
         .keys()
         .map(String::as_str)
-        .filter(|column| !schema.conflict_key.iter().any(|key| key == column))
+        .filter(|column| {
+            !schema.conflict_key.iter().any(|key| key == column)
+                && !schema.preserve_columns.contains(*column)
+        })
         .collect::<Vec<_>>();
     let clause = match schema.on_conflict {
         OnConflict::Error => String::new(),
@@ -1361,6 +1446,28 @@ fn append_conflict_clause<DB: sqlx::Database>(
                             .join(", ");
                         format!(" ON CONFLICT ({cols}) DO NOTHING")
                     }
+                } else if !schema.coalesce_columns.is_empty() {
+                    let cols = conflict_cols
+                        .iter()
+                        .map(|column| quote_identifier(dialect, column))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let table_quoted = quote_identifier(dialect, &schema.table);
+                    let sets = update_cols
+                        .iter()
+                        .map(|column| {
+                            let quoted = quote_identifier(dialect, column);
+                            if schema.coalesce_columns.contains(*column) {
+                                format!(
+                                    "{quoted} = COALESCE(excluded.{quoted}, {table_quoted}.{quoted})"
+                                )
+                            } else {
+                                format!("{quoted} = excluded.{quoted}")
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(" ON CONFLICT ({cols}) DO UPDATE SET {sets}")
                 } else {
                     let (_, clause) = dialect
                         .upsert_clause(&conflict_cols, &update_cols, false)
@@ -1378,6 +1485,23 @@ fn append_conflict_clause<DB: sqlx::Database>(
                     })?;
                     let quoted = quote_identifier(dialect, key);
                     format!(" AS new ON DUPLICATE KEY UPDATE {quoted} = `new`.`{key}`")
+                } else if !schema.coalesce_columns.is_empty() {
+                    let table_quoted = quote_identifier(dialect, &schema.table);
+                    let sets = update_cols
+                        .iter()
+                        .map(|column| {
+                            let quoted = quote_identifier(dialect, column);
+                            if schema.coalesce_columns.contains(*column) {
+                                format!(
+                                    "{quoted} = COALESCE(`new`.{quoted}, {table_quoted}.{quoted})"
+                                )
+                            } else {
+                                format!("{quoted} = `new`.{quoted}")
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(" AS new ON DUPLICATE KEY UPDATE {sets}")
                 } else {
                     let (_, clause) = dialect
                         .upsert_clause(&conflict_cols, &update_cols, false)
@@ -2290,6 +2414,16 @@ impl PluginApi {
 
     pub fn schema(&self, name: &str) -> Option<&CompiledSchema> {
         self.schemas.get(name)
+    }
+
+    /// Validate a model document against a named plugin schema (task 27
+    /// pipeline entry point) without writing anything.
+    pub fn validate_document(&self, schema: &str, value: &Value) -> Result<Value, ApiError> {
+        let compiled = self
+            .schemas
+            .get(schema)
+            .ok_or_else(|| ApiError::UnknownSchema(schema.to_string()))?;
+        compiled.validate_document(value)
     }
 
     /// Mapped write in its own transaction (or nested inside the caller's
@@ -3367,6 +3501,34 @@ mapping:
             "table: notes_items\nvalidation: {type: object}\nmapping:\n  a: {path: \"$.a\", type: text, transform: {a: 1, b: 2}}\n"
         )
         .is_err());
+    }
+
+    #[test]
+    fn upsert_preserve_and_coalesce_columns_generation() {
+        let schema = compile(
+            "table: notes_items\non_conflict: upsert\nconflict_key: [a]\npreserve_columns: [created_at]\ncoalesce_columns: [parent_id, description]\nvalidation: {type: object}\nmapping:\n  a: {path: \"$.a\", type: text, required: true}\n  parent_id: {path: \"$.parent_id\", type: text}\n  description: {path: \"$.description\", type: text}\n  created_at: {path: \"$.created_at\", type: text}\n  updated_at: {path: \"$.updated_at\", type: text}\n",
+        )
+        .unwrap();
+        let sqlite = build_insert_sql(&schema, Dialect::Sqlite).unwrap();
+        assert!(sqlite.contains(
+            "ON CONFLICT (\"a\") DO UPDATE SET \"description\" = COALESCE(excluded.\"description\", \"notes_items\".\"description\"), \"parent_id\" = COALESCE(excluded.\"parent_id\", \"notes_items\".\"parent_id\"), \"updated_at\" = excluded.\"updated_at\""
+        ), "{sqlite}");
+        assert!(!sqlite.contains("\"created_at\" = excluded"));
+        let pg = build_insert_sql(&schema, Dialect::Postgres).unwrap();
+        assert!(pg.contains("COALESCE(excluded.\"parent_id\", \"notes_items\".\"parent_id\")"));
+        let mysql = build_insert_sql(&schema, Dialect::MySql).unwrap();
+        assert!(mysql.contains(
+            "AS new ON DUPLICATE KEY UPDATE `description` = COALESCE(`new`.`description`, `notes_items`.`description`), `parent_id` = COALESCE(`new`.`parent_id`, `notes_items`.`parent_id`), `updated_at` = `new`.`updated_at`"
+        ), "{mysql}");
+        assert!(!mysql.contains("`created_at` ="));
+        for bad in [
+            "table: notes_items\non_conflict: upsert\nconflict_key: [a]\npreserve_columns: [missing]\nvalidation: {type: object}\nmapping:\n  a: {path: \"$.a\", type: text}\n",
+            "table: notes_items\non_conflict: upsert\nconflict_key: [a]\ncoalesce_columns: [a]\nvalidation: {type: object}\nmapping:\n  a: {path: \"$.a\", type: text}\n",
+            "table: notes_items\non_conflict: upsert\nconflict_key: [a]\npreserve_columns: [b]\ncoalesce_columns: [b]\nvalidation: {type: object}\nmapping:\n  a: {path: \"$.a\", type: text}\n  b: {path: \"$.b\", type: text}\n",
+            "table: notes_items\non_conflict: ignore\nconflict_key: [a]\npreserve_columns: [b]\nvalidation: {type: object}\nmapping:\n  a: {path: \"$.a\", type: text}\n  b: {path: \"$.b\", type: text}\n",
+        ] {
+            assert!(compile(bad).is_err(), "expected invalid schema: {bad}");
+        }
     }
 
     #[test]

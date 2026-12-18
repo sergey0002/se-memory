@@ -1,6 +1,6 @@
 # Foundation: workspace, конфиг, лог, CLI, bootstrap (задача 01, M0)
 
-**Обновлено:** задача 01 (M0, скелет репозитория); сведения о SQL-слое актуализированы после задачи 02, см. [storage.md](storage.md); задачи 09–11, 13–16 (плагины, AI-очередь/ai_summarizer, MCP core/plugin tools), 18 (сессионный слой/bindings), 19 (JSONL-tailer/протокол сжатия), 21, 23 (модули kv/vectorizer), 24 (semantic/graph + SQL relations, спайк Ladybug) и 26 (Jira-плагин + polling driver) отражены ниже.
+**Обновлено:** 2026-12-19, ветка `feat/27-knowledge`: задача 01 (M0, скелет репозитория); сведения о SQL-слое актуализированы после задачи 02, см. [storage.md](storage.md); задачи 09–11, 13–16 (плагины, AI-очередь/ai_summarizer, MCP core/plugin tools), 18 (сессионный слой/bindings), 19 (JSONL-tailer/протокол сжатия), 21, 23 (модули kv/vectorizer), 24 (semantic/graph + SQL relations, спайк Ladybug), 26 (Jira-плагин + polling driver) и 27 (knowledge_extractor pipeline/tools/stats/brief, mapper preserve/coalesce, cache-hit TX) отражены ниже.
 Фактическое состояние кода; планы — в `.doc/plan/`, здесь только реализованное
 и явно помеченное нереализованное.
 
@@ -33,6 +33,7 @@
 | `core/src/plugin_api.rs` | Plugin API, declarative mapper `schemas/*.yaml`, template query engine `TemplateQuery` задачи 10; см. [plugin-api.md](plugin-api.md). |
 | `core/src/ai_queue.rs` | Персистентная AI-очередь и воркеры задачи 13 (`ai_enqueue`, дедуп/кэш, dialect claim, token bucket, retry/backoff, persistent batch/cron, declarative hooks); задача 14 добавила per-source config/`enabled` для declarative hooks и лог enqueue; см. [ai.md](ai.md). |
 | `core/src/plugin_tools.rs` | Declarative plugin MCP-tools (`mcp/*.yaml`, exact `LIMIT :limit`, обязательный bounded limit), preflight дублей/core-tool имён и общий `PluginToolRegistry` задачи 16; см. [mcp.md](mcp.md). |
+| `core/src/knowledge.rs` | Core pipeline knowledge_extractor задачи 27: валидация документа/индексы батча→`event_id`, нормализация/иерархия доменов, детерминированные id фактов/связей, `GraphEdgeSpec`, `knowledge_plugin_active`/`table_exists` для stats/brief; см. [knowledge-extractor.md](knowledge-extractor.md). |
 | `core/src/projects.rs` | Привязки проектов (`ProjectRepository`) и пересчёт `messages.project_id`/hook `project.assigned` задачи 16; см. [mcp.md](mcp.md). |
 | `core/src/sessions.rs` | Реестр сессий/`agent_sessions`, bindings (CSPRNG-токен → sha256, transport http/stdio/matrix, revoke/audit), `SessionScope` и резолв B/C/A задачи 18; см. [sessions.md](sessions.md). |
 | `core/src/mcp/` | rmcp-сервер (stdio + Streamable HTTP с bearer и per-session bindings `/mcp/s/{token}`), read-only core tools v1 (12 шт., включая `session_whoami`), `get_project_stats`, динамические plugin-tools, read-side SQL/SearchProvider-интеграция задач 15–16/18; см. [mcp.md](mcp.md) и [sessions.md](sessions.md). |
@@ -43,7 +44,7 @@
 | `tests/cli.rs` | Интеграционные тесты реального бинаря. |
 | `config.yaml` | Конфиг по §17, без секретов (только имена env-переменных). |
 | `core/migrations/{common,sqlite,postgres,mysql}/` | Common core schema (`0001`/`0002` задачи 03, `0003`/`0004` AI-очереди задачи 13, `0005` сессионного слоя задачи 18, `0006` векторов 23, `0007` графовых `relations` 24) и per-backend FTS migrations из задач 03/19; раннер миграций реализован в задаче 02. |
-| `data/`, `logs/`, `plugins/`, `matrix_connectors/` | Runtime-каталоги; в git хранятся только `.gitkeep`, отслеживаемые плагины (`plugins/demo_echo/`, `plugins/ai_summarizer/`, `plugins/jira_connector/`) и `matrix_connectors/telegram/` через negations в `.gitignore`; остальное содержимое не коммитится. Каталоги при необходимости создаёт код (лог — `create_dir_all` родителя). |
+| `data/`, `logs/`, `plugins/`, `matrix_connectors/` | Runtime-каталоги; в git хранятся только `.gitkeep`, отслеживаемые плагины (`plugins/demo_echo/`, `plugins/ai_summarizer/`, `plugins/jira_connector/`, `plugins/knowledge_extractor/`) и `matrix_connectors/telegram/` через negations в `.gitignore`; остальное содержимое не коммитится. Каталоги при необходимости создаёт код (лог — `create_dir_all` родителя). |
 
 Builtin-плагины по аудиту A1 будут жить модулями внутри `core`, а не
 отдельными крейтами — структура выше это уже предполагает.
@@ -60,7 +61,10 @@ Builtin-плагины по аудиту A1 будут жить модулями
   фич `sqlite/postgres/mysql` нет; `bootstrap::compiled_modules()` их никогда
   не перечисляет (это проверено тестом).
 - **Настоящие feature flags — только не-SQL модули:**
-  `ai`, `mcp`, `jira`, `kv`, `vectorizer`, `semantic` (зависит от `vectorizer`), `graph`, `media`.
+  `ai`, `mcp`, `jira`, `kv`, `vectorizer`, `semantic` (зависит от `vectorizer`), `graph`, `media`. Плагин
+  `knowledge_extractor` требует только `ai`; его опциональная graph-проекция
+  включается feature `graph` + `modules.graph`/`graph.enabled` (см.
+  [knowledge-extractor.md](knowledge-extractor.md)).
   Default в обоих пакетах: **`ai` + `mcp` + `jira`**; `jira` (задача 26) делит optional `reqwest` с `ai` (`json`+`query`) и добавляет `reqwest/rustls-no-provider` + `rustls` (провайдер `ring`) только для Jira; `--no-default-features` не компилирует модуль и не тянет reqwest/rustls.
 - Корневой пакет пробрасывает флаги в core (`ai = ["se-memory-core/ai"]` и т.д.),
   зависимость объявлена с `default-features = false`, поэтому набор бинаря
@@ -80,8 +84,10 @@ Builtin-плагины по аудиту A1 будут жить модулями
   `features = ["json", "query"]`; TLS-фича подключается только feature `jira`,
   в AI-only сборке без TLS/ML): конфиг `ai.*`, клиент
   OpenAI-compatible, prompt pipeline, персистентная очередь/воркеры и
-  declarative плагин `plugins/ai_summarizer/` (`requires_modules: [ai]`;
-  тесты `core/tests/ai_summarizer.rs` под `#![cfg(feature = "ai")]`); при
+  declarative плагины `plugins/ai_summarizer/` и `plugins/knowledge_extractor/`
+  (`requires_modules: [ai]`; тесты `core/tests/ai_summarizer.rs` под
+  `#![cfg(feature = "ai")]`, knowledge e2e — `#![cfg(all(feature = "ai",
+  feature = "mcp"))]`); при
   выключенной фиче модули и зависимость не компилируются (см. [ai.md](ai.md)).
 - `mcp` гейтит `rmcp` и `core/src/mcp/` (задача 15): CLI `mcp`, HTTP MCP в
   `serve`.

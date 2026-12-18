@@ -1019,6 +1019,9 @@ pub async fn get_project_stats(
                 "chars": participant.chars,
                 "first_ts": participant.first_ts,
                 "last_ts": participant.last_ts,
+                "facts": participant.facts,
+                "decisions": participant.decisions,
+                "tasks": participant.tasks,
             })
         })
         .collect();
